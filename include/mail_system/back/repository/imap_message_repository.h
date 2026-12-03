@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,7 +26,8 @@ class IImapMessageRepository {
 public:
     using Lease = std::shared_ptr<pr::ScopedConnection>;
     using Complete = std::function<void(bool)>;
-    using LinkComplete = std::function<void(bool, uint64_t)>;
+    // A committed link can succeed even if its APPENDUID could not be read.
+    using LinkComplete = std::function<void(bool, std::optional<ImapAppendUid>)>;
     using MailComplete = std::function<void(bool, MailboxMailInfo)>;
     using AddressComplete = std::function<void(std::string)>;
     using RecipientsComplete = std::function<void(std::vector<std::string>)>;

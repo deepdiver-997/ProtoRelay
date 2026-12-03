@@ -59,29 +59,32 @@ void inbox_fallback_keeps_lease() {
     db->fire_query(rows({{{"id", "7"}}}));
     assert(calls == 1 && lease.expired() && pool.returns == 1);
 }
-void uidnext_order_and_error_defaults() {
+void uid_state_reads_never_synthesize_defaults() {
     auto repository = repository::make_sql_mailbox_repository();
     TrackingPool pool; auto db = pool.mock_conn();
     auto conn = pool.acquire_connection(); std::weak_ptr<pr::ScopedConnection> lease = conn;
     int calls = 0;
-    repository->get_mailbox_uidnext_async(conn, 7, 41, [&](uint64_t value) { assert(value == 99); ++calls; });
-    conn.reset(); assert(!lease.expired() && db->has_pending_execute() && !db->has_pending_query());
-    assert((db->last_query_params() == std::vector<std::string>{"7", "7", "7"}));
-    // Preserve established semantics: even a failed advance still reads the
-    // persisted high-water mark rather than fabricating a smaller UIDNEXT.
-    db->fire_execute(false);
-    assert(!calls && !lease.expired() && db->has_pending_query());
+    repository->get_mailbox_uid_state_async(conn, 7, [&](std::optional<ImapUidState> state) {
+        assert(state && state->uidvalidity == 9001 && state->uidnext == 99); ++calls;
+    });
+    conn.reset(); assert(!lease.expired() && !db->has_pending_execute() && db->has_pending_query());
     assert(db->last_query_params() == std::vector<std::string>{"7"});
-    db->fire_query(rows({{{"uidnext", "99"}}}));
+    db->fire_query(rows({{{"uidvalidity", "9001"}, {"uidnext", "99"}}}));
     assert(calls == 1 && lease.expired() && pool.returns == 1);
+    for (auto invalid : {rows(), rows({{{"uidvalidity", "0"}, {"uidnext", "1"}}}),
+                         rows({{{"uidvalidity", "9"}, {"uidnext", "4294967296"}}})}) {
+        repository->get_mailbox_uid_state_async(pool.acquire_connection(), 7,
+            [](std::optional<ImapUidState> state) { assert(!state); });
+        db->fire_query(invalid);
+    }
     repository->get_mailbox_count_async(pool.acquire_connection(), 7, 41, [&](size_t count) { assert(count == 5); ++calls; });
     assert((db->last_query_params() == std::vector<std::string>{"7", "41"}));
     db->fire_query(rows({{{"cnt", "5"}}}));
     repository->get_mailbox_unseen_count_async(pool.acquire_connection(), 7, 41, [&](size_t count) { assert(count == 0); ++calls; });
     assert((db->last_query_params() == std::vector<std::string>{"41", "7", "41"}));
     db->fire_query(nullptr);
-    repository->get_mailbox_uidnext_async(pr::ScopedConnection::invalid(), 7, 41,
-        [&](uint64_t value) { assert(value == 1); ++calls; });
+    repository->get_mailbox_uid_state_async(pr::ScopedConnection::invalid(), 7,
+        [&](std::optional<ImapUidState> state) { assert(!state); ++calls; });
     repository->get_mailboxes_async({}, 41, [&](bool ok, std::vector<MailboxSummary> value) {
         assert(!ok && value.empty()); ++calls;
     });
@@ -89,6 +92,6 @@ void uidnext_order_and_error_defaults() {
 }
 } // namespace
 int main() {
-    list_and_message_mapping(); inbox_fallback_keeps_lease(); uidnext_order_and_error_defaults();
+    list_and_message_mapping(); inbox_fallback_keeps_lease(); uid_state_reads_never_synthesize_defaults();
     std::cout << "Mailbox repository contracts passed\n";
 }

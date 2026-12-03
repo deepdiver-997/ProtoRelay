@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 namespace mail_system {
@@ -16,7 +17,7 @@ struct ImapAppendRequest {
 struct ImapAppendResult {
     bool ok = false;
     uint64_t mail_id = 0;
-    uint64_t uid = 0;
+    std::optional<ImapAppendUid> append_uid;
     std::string body_key, address, error;
     bool cleanup_complete = true;
 };

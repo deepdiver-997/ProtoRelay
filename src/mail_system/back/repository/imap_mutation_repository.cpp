@@ -89,7 +89,8 @@ struct CopyMoveOperation : std::enable_shared_from_this<CopyMoveOperation> {
         }
         auto self = shared_from_this();
         (*connection)->async_execute(
-            "INSERT IGNORE INTO mail_mailbox (mail_id, mailbox_id, user_id, is_starred, is_important, is_deleted) VALUES " + values,
+            "INSERT INTO mail_mailbox (mail_id, mailbox_id, user_id, is_starred, is_important, is_deleted) VALUES "
+                + values + " ON DUPLICATE KEY UPDATE id = mail_mailbox.id",
             [self](bool ok) {
                 if (!ok) { self->after_copy(); return; }
                 // ROW_COUNT belongs to this INSERT and must use this same

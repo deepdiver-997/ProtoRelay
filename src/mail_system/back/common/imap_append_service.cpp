@@ -99,12 +99,12 @@ struct AppendOperation : std::enable_shared_from_this<AppendOperation> {
             link.mailbox_id = self->request.mailbox_id;
             link.sender = link.recipient = self->address;
             link.status = self->request.initial_status;
-            self->messages->link_mail_async(self->lease, std::move(link), [self](bool linked, uint64_t uid) {
+            self->messages->link_mail_async(self->lease, std::move(link), [self](bool linked, std::optional<ImapAppendUid> uid) {
                 if (linked) {
                     ImapAppendResult result;
                     result.ok = true;
                     result.mail_id = self->mail_id;
-                    result.uid = uid;
+                    result.append_uid = uid;
                     result.body_key = self->body_key;
                     result.address = self->address;
                     auto callback = std::move(self->complete);
@@ -127,8 +127,8 @@ public:
         : worker_(std::move(worker)), messages_(std::move(messages)) {}
     void append_async(Lease lease, std::shared_ptr<pr::storage::IStorageProvider> storage,
                       ImapAppendRequest request, Complete complete) override {
-        if (!lease || !lease->is_valid()) { if (complete) complete({false, 0, 0, {}, {}, "DB connection failed", true}); return; }
-        if (!worker_) { if (complete) complete({false, 0, 0, {}, {}, "Server not ready", true}); return; }
+        if (!lease || !lease->is_valid()) { if (complete) complete({false, 0, {}, {}, {}, "DB connection failed", true}); return; }
+        if (!worker_) { if (complete) complete({false, 0, {}, {}, {}, "Server not ready", true}); return; }
         auto operation = std::make_shared<AppendOperation>();
         operation->lease = std::move(lease);
         operation->storage = std::move(storage);

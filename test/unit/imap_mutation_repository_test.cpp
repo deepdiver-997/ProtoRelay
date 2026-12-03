@@ -90,7 +90,8 @@ void failed_insert_never_marks_move_source() {
     assert(db->last_query_sql().find("(5,11,41,0,0,0),(9,11,41,0,0,0)") != std::string::npos);
     db->fire_execute(false);
     assert(calls == 1 && pool.returns == 1 && !db->has_pending_query() && !db->has_pending_execute());
-    assert(db->last_query_sql().find("INSERT IGNORE") == 0);
+    assert(db->last_query_sql().find("INSERT INTO mail_mailbox") == 0);
+    assert(db->last_query_sql().find("ON DUPLICATE KEY UPDATE id = mail_mailbox.id") != std::string::npos);
 }
 void failed_count_never_marks_move_source() {
     for (auto result : std::vector<std::shared_ptr<pr::IDBResult>>{

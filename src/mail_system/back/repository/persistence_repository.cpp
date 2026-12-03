@@ -152,9 +152,12 @@ struct PrimaryOperation : std::enable_shared_from_this<PrimaryOperation> {
             const auto recipient = message.to[mailbox_index++];
             const auto recipient_domain = domain(recipient);
             if (recipient_domain.empty() || recipient_domain != lower(request.options.local_domain)) continue;
-            // Preserve the existing non-critical local INBOX relation policy.
-            // These execute synchronously only after the prior driver completion.
-            connection()->execute(db::sql::build_insert_mailbox_for_recipient(message.id, recipient, connection()));
+            // A zero-row insert is valid for a recipient owned by another shard;
+            // an actual insert error must roll back the mail and its UID allocation.
+            if (!connection()->execute(db::sql::build_insert_mailbox_for_recipient(message.id, recipient, connection()))) {
+                fail("Failed to insert recipient mailbox");
+                return;
+            }
         }
         insert_attachments();
     }

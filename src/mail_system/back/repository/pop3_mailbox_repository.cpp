@@ -30,9 +30,8 @@ public:
         auto done = std::make_shared<detail::Pop3Completion<bool, std::vector<MailboxMailInfo>>>(std::move(complete));
         if (!context || !context->valid()) { done->finish(false, {}); return; }
         try {
-            // Same rows/order as IMailboxRepository; POP3 only needs its message
-            // identity/body subset. Keep mapping guarded inside this boundary.
-            (*context->lease)->async_query(db::sql::build_imap_get_mailbox_mails(),
+            // POP3 retains storage IDs/order independently of IMAP UID allocation.
+            (*context->lease)->async_query(db::sql::build_pop3_get_mailbox_mails(),
                 {std::to_string(mailbox), std::to_string(user)},
                 [context, done](std::shared_ptr<pr::IDBResult> rows) {
                     bool ok = false; std::vector<MailboxMailInfo> messages;

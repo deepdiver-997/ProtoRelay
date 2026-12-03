@@ -527,7 +527,7 @@ TEST(fetch_full_path_with_storage) {
 
     db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
         std::vector<std::map<std::string, std::string>>{{
-            {"id", "42"}, {"sender", "a@t.local"}, {"recipient", "b@t.local"},
+            {"uid", "12"}, {"id", "42"}, {"sender", "a@t.local"}, {"recipient", "b@t.local"},
             {"subject", "hi"}, {"body_path", body_path},
             {"is_starred", "0"}, {"is_deleted", "0"}, {"is_important", "0"},
             {"status", "1"}, {"send_time", "1700000000"}}}));
@@ -616,7 +616,7 @@ TEST(fetch_body_part_number) {
 
     db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
         std::vector<std::map<std::string, std::string>>{{
-            {"id", "43"}, {"sender", "a@t.local"}, {"recipient", "b@t.local"},
+            {"uid", "13"}, {"id", "43"}, {"sender", "a@t.local"}, {"recipient", "b@t.local"},
             {"subject", "mime"}, {"body_path", body_path},
             {"is_starred", "0"}, {"is_deleted", "0"}, {"is_important", "0"},
             {"status", "1"}, {"send_time", "1700000000"}}}));
@@ -667,7 +667,7 @@ TEST(fetch_body_part_number) {
     // mock DB 结果是队列：第二个 session 的邮箱查询需要再压一份同样的结果
     db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
         std::vector<std::map<std::string, std::string>>{{
-            {"id", "43"}, {"sender", "a@t.local"}, {"recipient", "b@t.local"},
+            {"uid", "13"}, {"id", "43"}, {"sender", "a@t.local"}, {"recipient", "b@t.local"},
             {"subject", "mime"}, {"body_path", body_path},
             {"is_starred", "0"}, {"is_deleted", "0"}, {"is_important", "0"},
             {"status", "1"}, {"send_time", "1700000000"}}}));
@@ -735,7 +735,7 @@ TEST(fetch_many_mails_no_stack_overflow) {
     for (int i = 1; i <= N; ++i) {
         std::string bp = test_support::temp_path("imaps_fetch_many/mail_") + std::to_string(i);
         { std::ofstream f(bp, std::ios::binary); f << "Subject: m" << i << "\r\n\r\nbody" << i; }
-        rows.push_back({{"id", std::to_string(1000 + i)}, {"sender", "a@t.local"},
+        rows.push_back({{"uid", std::to_string(i + 1)}, {"id", std::to_string(1000 + i)}, {"sender", "a@t.local"},
             {"recipient", "b@t.local"}, {"subject", "m"}, {"body_path", bp},
             {"is_starred", "0"}, {"is_deleted", "0"}, {"is_important", "0"},
             {"status", "1"}, {"send_time", "1700000000"}});
@@ -1190,7 +1190,7 @@ public:
     void get_mailbox_mails_async(Lease, uint64_t, uint64_t, MessagesCallback cb) override { cb(true, {}); }
     void get_mailbox_count_async(Lease, uint64_t, uint64_t, std::function<void(size_t)> cb) override { cb(exists.load()); }
     void get_mailbox_unseen_count_async(Lease, uint64_t, uint64_t, std::function<void(size_t)> cb) override { cb(0); }
-    void get_mailbox_uidnext_async(Lease, uint64_t, uint64_t, std::function<void(uint64_t)> cb) override { cb(1); }
+    void get_mailbox_uid_state_async(Lease, uint64_t, UidStateCallback cb) override { cb(ImapUidState{143, 1}); }
 };
 
 // 独立 router/FSM：带 MockDbPool（真实 SELECT 有租约有效性预检），仓储注入假读取。
@@ -1509,7 +1509,7 @@ TEST(idle_push_poll_no_leak_on_idle_disconnect) {
     std::cout << "  [PASS] idle_push_poll_no_leak_on_idle_disconnect" << std::endl;
 }
 
-// ========== UIDNEXT 高水位（原子推进，防并发撞值/expunge 回退） ==========
+// ========== Authoritative mailbox UID state ==========
 // An application repository can replace SQL-backed reads without changing the
 // protocol FSM, including modified UTF-7 decoding before the repository call.
 class FakeMailboxRepository final : public repository::IMailboxRepository {
@@ -1522,7 +1522,7 @@ public:
     void get_mailbox_mails_async(Lease, uint64_t, uint64_t, MessagesCallback cb) override { cb(true, {}); }
     void get_mailbox_count_async(Lease, uint64_t, uint64_t, std::function<void(size_t)> cb) override { cb(4); }
     void get_mailbox_unseen_count_async(Lease, uint64_t, uint64_t, std::function<void(size_t)> cb) override { cb(2); }
-    void get_mailbox_uidnext_async(Lease, uint64_t, uint64_t, std::function<void(uint64_t)> cb) override { cb(88); }
+    void get_mailbox_uid_state_async(Lease, uint64_t, UidStateCallback cb) override { cb(ImapUidState{321, 88}); }
 };
 TEST(mailbox_repository_injection) {
     auto injected = std::make_shared<FakeMailboxRepository>();
@@ -1536,7 +1536,9 @@ TEST(mailbox_repository_injection) {
         assert(id == 77); ++calls;
     });
     assert(injected->found_name == "收件箱");
-    fx.fsm->get_mailbox_uidnext_async({}, 77, 41, [&](uint64_t value) { assert(value == 88); ++calls; });
+    fx.fsm->get_mailbox_uid_state_async({}, 77, [&](std::optional<ImapUidState> value) {
+        assert(value && value->uidnext == 88 && value->uidvalidity == 321); ++calls;
+    });
     assert(calls == 3);
     fx.fsm->set_mailbox_repository(original);
     std::cout << "  [PASS] mailbox repository injection and protocol name decoding" << std::endl;
@@ -1559,7 +1561,7 @@ public:
     }
     void get_mailbox_count_async(Lease, uint64_t, uint64_t, std::function<void(size_t)> cb) override { cb(2); }
     void get_mailbox_unseen_count_async(Lease, uint64_t, uint64_t, std::function<void(size_t)> cb) override { cb(1); }
-    void get_mailbox_uidnext_async(Lease, uint64_t, uint64_t, std::function<void(uint64_t)> cb) override { cb(503); }
+    void get_mailbox_uid_state_async(Lease, uint64_t, UidStateCallback cb) override { cb(ImapUidState{7301, 503}); }
 };
 class DelayedMutationRepository final : public repository::IImapMutationRepository {
 public:
@@ -1747,7 +1749,8 @@ TEST(mutation_repository_same_mailbox_move_is_rejected) {
         if (move) {
             assert(db->last_query_sql().empty() && !db->has_pending_execute() && !db->has_pending_query());
         } else {
-            assert(db->last_query_sql().find("INSERT IGNORE") == 0 && db->has_pending_execute());
+            assert(db->last_query_sql().find("INSERT INTO mail_mailbox") == 0 && db->has_pending_execute());
+            assert(HAS(db->last_query_sql(), "ON DUPLICATE KEY UPDATE id = mail_mailbox.id"));
             db->fire_execute(true);
             db->fire_query(std::make_shared<test::MockDbResult>(
                 std::vector<std::map<std::string, std::string>>{{{"affected", "0"}}}));
@@ -1818,7 +1821,7 @@ public:
     void get_recipients_async(Lease, uint64_t, RecipientsComplete cb) override { cb({"recipient@test"}); }
     void get_user_address_async(Lease, uint64_t, AddressComplete cb) override { cb("owner@test"); }
     void insert_mail_async(Lease, repository::ImapMailRecord, Complete cb) override { cb(true); }
-    void link_mail_async(Lease, repository::ImapMailLink, LinkComplete cb) override { cb(true, 0); }
+    void link_mail_async(Lease, repository::ImapMailLink, LinkComplete cb) override { cb(true, std::nullopt); }
     void remove_mail_async(Lease, uint64_t, Complete cb) override { cb(true); }
 };
 class InjectedImapFolders final : public repository::IImapFolderRepository {
@@ -1893,7 +1896,8 @@ TEST(folder_repository_protocol_injection) {
     std::cout << "  [PASS] decoded folder requests and typed failures remain in the protocol adapter" << std::endl;
 }
 TEST(append_service_protocol_injection) {
-    for (bool ok : {true, false}) {
+    for (unsigned variant : {0, 1, 2, 3}) {
+        const bool ok = variant != 0;
         MutationProtocolFixture fixture(fx);
         auto append = std::make_shared<InjectedAppendService>(); fixture.fsm->set_append_service(append);
         auto h = fixture.make_session();
@@ -1905,56 +1909,19 @@ TEST(append_service_protocol_injection) {
         assert(append->request.body == body && append->request.initial_status == 1);
         assert(append->request.authenticated_address == "owner@test.local");
         assert(append->request.subject.find("injected") == 0);
-        ImapAppendResult result; result.ok = ok; result.mail_id = ok ? 901 : 0; result.uid = ok ? 901 : 0;
+        ImapAppendResult result; result.ok = ok; result.mail_id = ok ? 2128477049055084544ULL : 0;
+        if (variant == 1) result.append_uid = ImapAppendUid{7301, 901};
+        if (variant == 3) result.append_uid = ImapAppendUid{7301, 0};
         if (!ok) result.error = "Insert mail record failed";
         append->finish(std::move(result));
         assert(h.conn->written().empty() && fixture.has_list(77));
         h.conn->pump_executor();
         assert(!fixture.has_list(77) && !fixture.has_stats(77));
-        if (ok) assert(HAS(h.conn->written(), "P1 OK [APPENDUID 77 901] APPEND completed"));
+        if (variant == 1) assert(HAS(h.conn->written(), "P1 OK [APPENDUID 7301 901] APPEND completed"));
+        else if (ok) assert(HAS(h.conn->written(), "P1 OK APPEND completed"));
         else assert(HAS(h.conn->written(), "P1 NO [SERVERBUG] APPEND failed: Insert mail record failed"));
     }
     std::cout << "  [PASS] APPEND parser delegates a stable business request and resumes on its executor" << std::endl;
-}
-
-TEST(uidnext_advance_read) {
-    // 剧情：SELECT/STATUS 报告 UIDNEXT。新实现 = 原子推进高水位(advance,写)
-    // + 读(advance 后的 mailbox_uidnext 行)。mock 同步模式下 advance 的
-    // async_execute 不消耗结果，read 的 async_query 弹出一个 uidnext 值。
-    auto io = std::make_shared<pr::IOThreadPool>(1); io->start();
-    auto wk = std::make_shared<pr::WorkerThreadPool>(2); wk->start();
-    auto db = std::make_shared<test::MockDbPool>();
-    db->mock_conn()->set_deferred(false);   // 同步模式
-    auto router = std::make_shared<router::StaticShardRouter>(
-        std::vector<std::pair<std::string, int>>{},
-        0,
-        std::vector<std::shared_ptr<DBPool>>{db},
-        std::vector<std::shared_ptr<storage::IStorageProvider>>{});
-    ServerConfig cfg2;
-    cfg2.perf_mode = true; cfg2.apply_perf_mode();
-    cfg2.use_database = false; cfg2.system_domain = "test.local";
-    cfg2.storage.local.mail_path = test_support::temp_path("imaps_uidnext_test_mail");
-    cfg2.storage.local.attachment_path = test_support::temp_path("imaps_uidnext_test_att");
-    auto server = std::shared_ptr<TestServer>(new TestServer(cfg2, io, wk, router));
-    auto fsm = std::make_shared<TraditionalImapsFsm<MockConnection>>(io, wk, router);
-
-    // read 的 async_query 弹出一个 {uidnext: 42}；advance 的 async_execute 不消耗
-    db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
-        std::vector<std::map<std::string, std::string>>{{{"uidnext", "42"}}}));
-    auto conn = db->acquire_connection();
-    uint64_t v = 0;
-    fsm->get_mailbox_uidnext_async(conn, 5001, 1001, [&v](uint64_t x) { v = x; });
-    assert(v == 42);
-    std::cout << "  [PASS] uidnext_advance_read (uidnext=" << v << ")" << std::endl;
-}
-
-TEST(uidnext_no_db_default) {
-    // 无 DB（fixture 的空 router）→ 优雅回调 1，不崩溃
-    auto conn = fx.fsm->acquire_connection(0);
-    uint64_t v = 0;
-    fx.fsm->get_mailbox_uidnext_async(conn, 5001, 1001, [&v](uint64_t x) { v = x; });
-    assert(v == 1);
-    std::cout << "  [PASS] uidnext_no_db_default" << std::endl;
 }
 
 TEST(stats_flight_dedup_concurrent) {
@@ -1994,21 +1961,17 @@ TEST(stats_flight_dedup_concurrent) {
     assert(db->mock_conn()->has_pending_query());
     assert(!cb1_done && !cb2_done);   // 两者都还在等待 owner 完成
 
-    // 逐步触发 owner 链：count → unseen → advance(execute, 不消耗结果) → read
+    // Trigger the owner counts chain: count → unseen.
     db->mock_conn()->fire_query(std::make_shared<test::MockDbResult>(
         std::vector<std::map<std::string, std::string>>{{{"cnt", "5"}}}));
     assert(!cb1_done && !cb2_done);
     db->mock_conn()->fire_query(std::make_shared<test::MockDbResult>(
         std::vector<std::map<std::string, std::string>>{{{"cnt", "3"}}}));
-    db->mock_conn()->fire_execute(true);
-    db->mock_conn()->fire_query(std::make_shared<test::MockDbResult>(
-        std::vector<std::map<std::string, std::string>>{{{"uidnext", "42"}}}));
 
     // 完成后 owner + waiter 都拿到同一份结果，无一挂起
     assert(cb1_done && cb2_done);
     assert(r1.exists == 5 && r2.exists == 5);
     assert(r1.unseen == 3 && r2.unseen == 3);
-    assert(r1.uidnext == 42 && r2.uidnext == 42);
 
     // 缓存已写回：下一次直接命中，不再查库
     db->mock_conn()->clear_pending();
@@ -2016,7 +1979,7 @@ TEST(stats_flight_dedup_concurrent) {
     bool cb3_done = false;
     fsm->get_mailbox_stats_cached_async(conn, 1001, 5001,
         [&](MailboxCacheEntry e, bool, bool) { r3 = e; cb3_done = true; });
-    assert(cb3_done && r3.exists == 5 && r3.uidnext == 42);
+    assert(cb3_done && r3.exists == 5);
     assert(!db->mock_conn()->has_pending_query());   // 缓存命中，未发查询
 
     std::cout << "  [PASS] stats_flight_dedup_concurrent (1 query, both resumed, cache hit)" << std::endl;
@@ -2072,13 +2035,9 @@ TEST(stats_flight_concurrent_threads) {
         std::vector<std::map<std::string, std::string>>{{{"cnt", "7"}}}));
     db->mock_conn()->fire_query(std::make_shared<test::MockDbResult>(
         std::vector<std::map<std::string, std::string>>{{{"cnt", "2"}}}));
-    db->mock_conn()->fire_execute(true);
-    db->mock_conn()->fire_query(std::make_shared<test::MockDbResult>(
-        std::vector<std::map<std::string, std::string>>{{{"uidnext", "99"}}}));
     assert(a_done && b_done);
     assert(ra.exists == 7 && rb.exists == 7);
     assert(ra.unseen == 2 && rb.unseen == 2);
-    assert(ra.uidnext == 99 && rb.uidnext == 99);
 
     std::cout << "  [PASS] stats_flight_concurrent_threads (2 threads, 1 query, no hang)" << std::endl;
 }
@@ -2155,7 +2114,7 @@ TEST(fetch_rfc822_sections) {
 
     db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
         std::vector<std::map<std::string, std::string>>{{
-            {"id", "77"}, {"sender", "probe@scut.email"}, {"recipient", "leger@scut.email"},
+            {"uid", "17"}, {"id", "77"}, {"sender", "probe@scut.email"}, {"recipient", "leger@scut.email"},
             {"subject", "rfc822 probe"}, {"body_path", body_path},
             {"is_starred", "0"}, {"is_deleted", "0"}, {"is_important", "0"},
             {"status", "1"}, {"send_time", "1700000000"}}}));
@@ -2367,9 +2326,10 @@ TEST(append_metadata_body_path) {
     db->mock_conn()->fire_execute(true);
     db->mock_conn()->fire_execute(true);
     db->mock_conn()->fire_query(std::make_shared<test::MockDbResult>(
-        std::vector<std::map<std::string, std::string>>{{{"id", "777"}}}));
+        std::vector<std::map<std::string, std::string>>{{{"uid", "777"}, {"uidvalidity", "1009"}}}));
     assert(output.ok && output.mail_id == std::stoull(params[0])
-           && output.uid == 777 && output.body_key == key);
+           && output.append_uid && output.append_uid->uid == 777 && output.append_uid->uidvalidity == 1009
+           && output.body_key == key);
     std::filesystem::remove_all(root);
     std::cout << "  [PASS] append_metadata_body_path (SQL path == storage key == callback path)" << std::endl;
 }
@@ -2507,11 +2467,11 @@ TEST(append_fail_then_select_responds) {
     db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
         std::vector<std::map<std::string, std::string>>{{{"id", "9"}}}));   // 找邮箱
     db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
+        std::vector<std::map<std::string, std::string>>{{{"uidvalidity", "12345"}, {"uidnext", "42"}}}));
+    db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
         std::vector<std::map<std::string, std::string>>{{{"cnt", "3"}}}));  // count
     db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
         std::vector<std::map<std::string, std::string>>{{{"cnt", "1"}}}));  // unseen
-    db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
-        std::vector<std::map<std::string, std::string>>{{{"uidnext", "42"}}}));  // uidnext
     session->handle_read("A2 SELECT INBOX\r\n");
     session->process_read();
     bool responded = false;
@@ -2596,7 +2556,7 @@ TEST(append_success_then_select_responds) {
         db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
             std::vector<std::map<std::string, std::string>>{{{"mail_address", "owner@test.local"}}})); // get_user_address
         db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
-            std::vector<std::map<std::string, std::string>>{{{"id", "9"}}}));   // LAST_INSERT_ID (UID)
+            std::vector<std::map<std::string, std::string>>{{{"uid", "42"}, {"uidvalidity", "12345"}}}));
         db->mock_conn()->push_execute_result(true); // mails
         db->mock_conn()->push_execute_result(true); // mail_recipients
         db->mock_conn()->push_execute_result(true); // mail_mailbox
@@ -2608,7 +2568,7 @@ TEST(append_success_then_select_responds) {
             feed(part);
             literal_bytes += part.size();
             // 分段 CRLF 明确晚于 tagged OK，确定性还原生产挂死时序。
-            if (literal_bytes >= 5) assert(wait_for("A1 OK [APPENDUID 9 "));
+            if (literal_bytes >= 5) assert(wait_for("A1 OK [APPENDUID 12345 42] APPEND completed"));
         }
         if (slow_write) {
             assert(conn->has_pending_write());
@@ -2622,13 +2582,14 @@ TEST(append_success_then_select_responds) {
         db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
             std::vector<std::map<std::string, std::string>>{{{"id", "9"}}}));
         db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
+            std::vector<std::map<std::string, std::string>>{{{"uidnext", "43"}, {"uidvalidity", "12345"}}}));
+        db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
             std::vector<std::map<std::string, std::string>>{{{"cnt", "4"}}}));
         db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
             std::vector<std::map<std::string, std::string>>{{{"cnt", "2"}}}));
-        db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
-            std::vector<std::map<std::string, std::string>>{{{"uidnext", "43"}}}));
         feed("A2 SELECT INBOX\r\n");
         assert(wait_for("A2 OK [READ-WRITE] SELECT completed"));
+        assert(HAS(conn->written(), "* OK [UIDVALIDITY 12345]") && HAS(conn->written(), "* OK [UIDNEXT 43]"));
         feed("A3 LOGOUT\r\n");
         assert(wait_for("A3 OK LOGOUT completed"));
         finish_session(session);
@@ -2672,20 +2633,18 @@ TEST(append_literal_excess_not_swallowed) {
 // SELECTED 态 STATUS 其他邮箱 → OK 且计数正确（修复前 SELECTED 态未注册 → BAD）
 TEST(status_in_selected_other_mailbox_ok) {
     MutationProtocolFixture fixture(fx);
-    // 覆写 (41,77) 的统计缓存条目，让断言拿到非零的正确计数
-    MailboxCacheEntry stats77;
-    stats77.exists = 3; stats77.unseen = 1; stats77.uidnext = 42;
-    fixture.stats->put(mbox_cache_key(41, 77), stats77);
+    // Neither cached counts nor selected INBOX state should leak into STATUS.
+    fixture.stats->put(mbox_cache_key(41, 77), {99, 99});
     auto h = fixture.make_session();   // SELECTED，选中 INBOX(id=7)
     h.session->handle_read("ST1 STATUS Archive (MESSAGES UNSEEN UIDNEXT UIDVALIDITY)\r\n");
     h.session->process_read();
     h.conn->pump_executor();
     auto w = h.conn->written();
     assert(HAS(w, "* STATUS"));
-    assert(HAS(w, "MESSAGES 3"));
+    assert(HAS(w, "MESSAGES 2"));
     assert(HAS(w, "UNSEEN 1"));
-    assert(HAS(w, "UIDNEXT 42"));
-    assert(HAS(w, "UIDVALIDITY 1000000077"));   // find_mailbox_id → 77
+    assert(HAS(w, "UIDNEXT 503"));
+    assert(HAS(w, "UIDVALIDITY 7301"));
     assert(HAS(w, "ST1 OK STATUS completed"));
     assert(h.session->get_current_state() == static_cast<int>(ImapState::SELECTED));
     std::cout << "  [PASS] status_in_selected_other_mailbox_ok" << std::endl;
@@ -2812,7 +2771,7 @@ public:
     void get_mailbox_mails_async(Lease, uint64_t, uint64_t, MessagesCallback cb) override { cb(true, mails); }
     void get_mailbox_count_async(Lease, uint64_t, uint64_t, std::function<void(size_t)> cb) override { cb(exists.load()); }
     void get_mailbox_unseen_count_async(Lease, uint64_t, uint64_t, std::function<void(size_t)> cb) override { cb(0); }
-    void get_mailbox_uidnext_async(Lease, uint64_t, uint64_t, std::function<void(uint64_t)> cb) override { cb(100); }
+    void get_mailbox_uid_state_async(Lease, uint64_t, UidStateCallback cb) override { cb(ImapUidState{5555, 100}); }
 };
 TEST(noop_announces_new_mail_in_selected) {
     MutationProtocolFixture fixture(fx);
@@ -2923,7 +2882,7 @@ int main() {
         test_fetch_many_mails_no_stack_overflow(fx);
         test_literal_too_large_rejected(fx);
 
-        // ── UIDNEXT 高水位 ──
+        // ── Mailbox UID state and count cache ──
         test_mailbox_repository_injection(fx);
         test_mutation_repository_store_and_expunge_injection(fx);
         test_mutation_repository_copy_move_failures(fx);
@@ -2933,8 +2892,6 @@ int main() {
         test_message_repository_read_facades_are_injectable(fx);
         test_folder_repository_protocol_injection(fx);
         test_append_service_protocol_injection(fx);
-        test_uidnext_advance_read(fx);
-        test_uidnext_no_db_default(fx);
 
         // ── 统计 single-flight 去重（并发 SELECT 同邮箱） ──
         test_stats_flight_dedup_concurrent(fx);

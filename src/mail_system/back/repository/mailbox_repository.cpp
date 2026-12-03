@@ -13,7 +13,7 @@ public:
     void get_mailbox_mails_async(Lease, uint64_t, uint64_t, MessagesCallback) override;
     void get_mailbox_count_async(Lease, uint64_t, uint64_t, std::function<void(size_t)>) override;
     void get_mailbox_unseen_count_async(Lease, uint64_t, uint64_t, std::function<void(size_t)>) override;
-    void get_mailbox_uidnext_async(Lease, uint64_t, uint64_t, std::function<void(uint64_t)>) override;
+    void get_mailbox_uid_state_async(Lease, uint64_t, UidStateCallback) override;
 };
 void SqlMailboxRepository::get_mailboxes_async(
     std::shared_ptr<pr::ScopedConnection> conn, uint64_t user_id,
@@ -69,11 +69,16 @@ void SqlMailboxRepository::get_mailbox_mails_async(
         {std::to_string(mailbox_id), std::to_string(user_id)},
         [conn, cb = std::move(cb)](std::shared_ptr<pr::IDBResult> result) mutable {
             std::vector<MailboxMailInfo> mails;
-            if (!result) { cb(false, std::move(mails)); return; }
+            if (!result) { cb(false, {}); return; }
+            uint32_t previous_uid = 0;
             for (size_t i = 0; i < result->get_row_count(); ++i) {
                 MailboxMailInfo info;
                 info.mail_id = safe_stoull(result->get_value(i, "id"));
-                info.uid = safe_stoull(result->get_value(i, "uid"));
+                info.uid = parse_imap_nz_number(result->get_value(i, "uid"));
+                // Never present a partial list: dropping an unmapped row would
+                // shift sequence numbers and could target the wrong message.
+                if (!info.mail_id || info.uid <= previous_uid) { cb(false, {}); return; }
+                previous_uid = info.uid;
                 info.sender = result->get_value(i, "sender");
                 info.recipient = result->get_value(i, "recipient");
                 info.subject = result->get_value(i, "subject");
@@ -117,26 +122,18 @@ void SqlMailboxRepository::get_mailbox_unseen_count_async(
         });
 }
 
-void SqlMailboxRepository::get_mailbox_uidnext_async(
-    std::shared_ptr<pr::ScopedConnection> conn, uint64_t mailbox_id, uint64_t user_id,
-    std::function<void(uint64_t)> cb)
+void SqlMailboxRepository::get_mailbox_uid_state_async(Lease conn, uint64_t mailbox_id, UidStateCallback cb)
 {
-    (void)user_id;   // mailbox_id 是 mailboxes 主键，全局唯一，无需 user_id 过滤
-    if (!conn || !conn->is_valid()) { if (cb) cb(1); return; }
-    // 原子推进高水位：行锁串行化并发/跨实例读者，GREATEST 防 expunge 后回退；
-    // 推进后再读取（advance 是写，read 才是值）
-    (*conn)->async_execute(db::sql::build_imap_uidnext_advance(),
-        {std::to_string(mailbox_id), std::to_string(mailbox_id), std::to_string(mailbox_id)},
-        [conn, mailbox_id, cb = std::move(cb)](bool) mutable {
-            (*conn)->async_query(db::sql::build_imap_uidnext_read(),
-                {std::to_string(mailbox_id)},
-                // ⚠ 持 conn：外层回调返回后链上只剩此捕获撑住 ScopedConnection，
-                // 漏捕 = advance 查询完成瞬间连接带飞归池（2026-09-24 crash 根因）
-                [conn, cb = std::move(cb)](std::shared_ptr<pr::IDBResult> result) mutable {
-                    if (result && result->get_row_count() > 0)
-                        cb(safe_stoull(result->get_value(0, "uidnext")));
-                    else cb(1);
-                });
+    if (!cb) return;
+    if (!conn || !conn->is_valid()) { cb(std::nullopt); return; }
+    (*conn)->async_query(db::sql::build_imap_read_uid_state(), {std::to_string(mailbox_id)},
+        [conn, cb = std::move(cb)](std::shared_ptr<pr::IDBResult> result) {
+            if (result && result->get_row_count() == 1) {
+                const ImapUidState state{parse_imap_nz_number(result->get_value(0, "uidvalidity")),
+                                         parse_imap_nz_number(result->get_value(0, "uidnext"))};
+                if (state.uidvalidity && state.uidnext) { cb(state); return; }
+            }
+            cb(std::nullopt);
         });
 }
 

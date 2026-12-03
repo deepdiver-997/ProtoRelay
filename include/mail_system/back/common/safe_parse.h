@@ -40,6 +40,12 @@ inline bool parse_uint(std::string_view s, uint64_t& out) {
     return ec == std::errc() && ptr == last;
 }
 
+// IMAP nz-number: reject missing, malformed, zero and out-of-range values.
+inline uint32_t parse_imap_nz_number(std::string_view s) {
+    uint64_t value = 0;
+    return parse_uint(s, value) && value <= UINT32_MAX ? static_cast<uint32_t>(value) : 0;
+}
+
 } // namespace mail_system
 
 #endif // MAIL_SYSTEM_SAFE_PARSE_H

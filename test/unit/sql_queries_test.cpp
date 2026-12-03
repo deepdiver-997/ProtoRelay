@@ -284,8 +284,13 @@ void test_build_imap_get_mailbox_mails() {
     check_contains("imap_mails_join_mm", sql, "FROM mail_mailbox mm");
     check_contains("imap_mails_join_m", sql, "JOIN mails m");
     check_contains("imap_mails_join_mr", sql, "JOIN mail_recipients mr");
-    check_contains("imap_mails_order", sql, "ORDER BY mm.id ASC");
-    check_contains("imap_mails_uid", sql, "mm.id AS uid");
+    check_contains("imap_mails_order", sql, "ORDER BY mu.uid ASC");
+    check_contains("imap_mails_uid", sql, "mu.uid AS uid");
+    check_contains("imap_mails_keeps_unmapped_rows", sql, "LEFT JOIN imap_mailbox_uid mu");
+    const auto pop3 = mail_system::db::sql::build_pop3_get_mailbox_mails();
+    check_contains("pop3_mails_order", pop3, "ORDER BY m.send_time DESC");
+    check("pop3_mails_no_imap_mapping", pop3.find("imap_mailbox_uid") == std::string::npos,
+          "POP3 does not depend on IMAP UID migration");
 }
 
 void test_build_imap_mailbox_unseen_count() {
@@ -295,17 +300,13 @@ void test_build_imap_mailbox_unseen_count() {
 }
 
 void test_build_imap_uidnext() {
-    std::string adv = mail_system::db::sql::build_imap_uidnext_advance();
-    check_contains("uidnext_advance_into", adv, "INSERT INTO mailbox_uidnext");
-    check_contains("uidnext_advance_greatest", adv, "GREATEST(");
-    check_contains("uidnext_advance_self_heal", adv, "4294967295");
-    check_contains("uidnext_advance_max", adv, "MAX(mm.id)");
-    check_contains("uidnext_advance_dup", adv, "ON DUPLICATE KEY UPDATE");
-    std::string rd = mail_system::db::sql::build_imap_uidnext_read();
-    check_contains("uidnext_read_select", rd, "SELECT uidnext FROM mailbox_uidnext");
-    // 高水位语义：推进必须含 GREATEST（防 expunge 最大 mail_id 后回退）
-    check("uidnext_no_plain_max", adv.find("MAX(mm.id)") < adv.find("GREATEST"),
-          "advance SQL 应先用 MAX 播种再 GREATEST 兜高水位");
+    const auto read = mail_system::db::sql::build_imap_read_uid_state();
+    check_contains("uidnext_read_select", read, "SELECT s.uidvalidity, s.uidnext FROM imap_mailbox_state s");
+    check_contains("uidnext_read_ready", read, "us.ready = 1");
+    check_contains("uidnext_read_mailbox", read, "WHERE s.mailbox_id = ?");
+    const auto appended = mail_system::db::sql::build_imap_lookup_append_uid();
+    check_contains("append_uid_lookup", appended, "SELECT s.uidvalidity, mu.uid");
+    check_contains("append_uid_owner", appended, "WHERE mm.mail_id = ? AND mm.mailbox_id = ? AND mm.user_id = ?");
 }
 
 void test_build_imap_append_queries() {
