@@ -504,7 +504,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_select(
             ctx->selected_mailbox_id = mailbox_id;
             ctx->read_only = false;
             // Generate UIDVALIDITY (use mailbox_id as validity)
-            ctx->uid_validity = mailbox_id;
+            ctx->uid_validity = mailbox_id + kImapUidValidityOffset;
 
             this->get_mailbox_stats_cached_async(
                 conn, user_id, mailbox_id,
@@ -588,7 +588,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_examine(
             ctx->selected_mailbox_name = mailbox_name;
             ctx->selected_mailbox_id = mailbox_id;
             ctx->read_only = true;
-            ctx->uid_validity = mailbox_id;
+            ctx->uid_validity = mailbox_id + kImapUidValidityOffset;
 
             this->get_mailbox_stats_cached_async(
                 conn, user_id, mailbox_id,
@@ -809,7 +809,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_status(
                     size_t messages = stats.exists;
                     size_t unseen = stats.unseen;
                     uint64_t uidnext = stats.uidnext;
-                    uint64_t uidvalidity = mailbox_id;
+                    uint64_t uidvalidity = mailbox_id + kImapUidValidityOffset;
 
                     std::transform(status_attrs.begin(), status_attrs.end(), status_attrs.begin(), ::toupper);
 
@@ -1260,7 +1260,7 @@ void TraditionalImapsFsm<ConnectionType>::fetch_drive(
 
         ctx->cur = "* " + std::to_string(ctx->cur_seq) + " FETCH (";
         if (ctx->want_uid) {
-            ctx->cur += "UID " + std::to_string(mail_info.mail_id) + " ";
+            ctx->cur += "UID " + std::to_string(mail_info.uid) + " ";
         }
         if (ctx->want_flags) {
             std::string flags = build_flags_string(
@@ -2041,7 +2041,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_append(
                             } else {
                                 transition->finish(entry_state,
                                     tag + " OK [APPENDUID " + std::to_string(mailbox_id)
-                                        + " " + std::to_string(result.mail_id) + "] APPEND completed");
+                                        + " " + std::to_string(result.uid) + "] APPEND completed");
                             }
                         });
                 });
@@ -2278,7 +2278,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_search(
                 else if (search_seen) match = (m.status == 0);
                 if (search_deleted) match = m.is_deleted;
                 if (has_uid_range)
-                    match = match && (m.mail_id >= uid_lo && m.mail_id <= uid_hi);
+                    match = match && (m.uid >= uid_lo && m.uid <= uid_hi);
                 if (match && !header_keys.empty())
                     match = match && mail_matches_header_keys(storage, m, header_keys);
                 return match;
@@ -2289,7 +2289,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_search(
                 try {
                     response = "* SEARCH";
                     for (size_t i = 0; i < mails.size(); ++i) {
-                        if (matches(mails[i])) response += " " + std::to_string(is_uid ? mails[i].mail_id : (i + 1));
+                        if (matches(mails[i])) response += " " + std::to_string(is_uid ? mails[i].uid : (i + 1));
                     }
                     response += "\r\n" + tag + " OK SEARCH completed\r\n";
                 } catch (const std::exception& error) {
@@ -2371,7 +2371,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_uid(
                 // 构建 UID → seq 映射
                 std::unordered_map<uint64_t, uint64_t> uid_to_seq;
                 for (size_t i = 0; i < mails.size(); ++i)
-                    uid_to_seq[mails[i].mail_id] = i + 1;
+                    uid_to_seq[mails[i].uid] = i + 1;
 
                 // 找到 args 中的空格（分割 序列号 和 属性）
                 size_t sp = subargs.find(' ');
@@ -2404,7 +2404,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_uid(
                     uint64_t end_uid = (u2 == "*") ? UINT64_MAX : safe_stoull(u2);
                     std::string collected;
                     for (size_t i = 0; i < mails.size(); ++i) {
-                        if (mails[i].mail_id >= start_uid && mails[i].mail_id <= end_uid) {
+                        if (mails[i].uid >= start_uid && mails[i].uid <= end_uid) {
                             if (!collected.empty()) collected += ",";
                             collected += std::to_string(i + 1);
                         }
@@ -2989,7 +2989,7 @@ void TraditionalImapsFsm<ConnectionType>::get_mailbox_stats_cached_async(
                             entry.exists = exists;
                             entry.unseen = unseen;
                             entry.uidnext = uidnext;
-                            entry.uidvalidity = mailbox_id;
+                            entry.uidvalidity = mailbox_id + kImapUidValidityOffset;
                             finish(entry);
                         });
                 });

@@ -57,18 +57,28 @@ public:
              record.body_key, std::to_string(record.timestamp)},
             [lease, complete = std::move(complete)](bool ok) { if (complete) complete(ok); });
     }
-    void link_mail_async(Lease lease, ImapMailLink link, Complete complete) override {
-        if (!lease || !lease->is_valid()) { if (complete) complete(false); return; }
+    void link_mail_async(Lease lease, ImapMailLink link, LinkComplete complete) override {
+        if (!lease || !lease->is_valid()) { if (complete) complete(false, 0); return; }
         auto recipient_id = algorithm::get_snowflake_generator().next_id();
         // Parameters are materialized before moving the link into a callback.
         const std::vector<std::string> params{std::to_string(recipient_id), std::to_string(link.mail_id), link.sender,
                                                link.recipient, std::to_string(link.status)};
         (*lease)->async_execute(db::sql::build_imap_append_mail_recipient(), params,
             [lease, link = std::move(link), complete = std::move(complete)](bool ok) mutable {
-                if (!ok) { if (complete) complete(false); return; }
+                if (!ok) { if (complete) complete(false, 0); return; }
                 (*lease)->async_execute(db::sql::build_imap_append_mailbox(),
                     {std::to_string(link.mail_id), std::to_string(link.mailbox_id), std::to_string(link.user_id)},
-                    [lease, complete = std::move(complete)](bool linked) { if (complete) complete(linked); });
+                    [lease, complete = std::move(complete)](bool linked) mutable {
+                        if (!linked) { if (complete) complete(false, 0); return; }
+                        // mail_mailbox.id 是 IMAP UID（32 位安全范围内），
+                        // 不是 64 位 snowflake mail_id。
+                        (*lease)->async_query("SELECT LAST_INSERT_ID() AS id",
+                            [lease, complete = std::move(complete)](std::shared_ptr<pr::IDBResult> rows) mutable {
+                                const uint64_t uid = rows && rows->get_row_count()
+                                    ? safe_stoull(rows->get_value(0, "id")) : 0;
+                                if (complete) complete(true, uid);
+                            });
+                    });
             });
     }
     void remove_mail_async(Lease lease, uint64_t id, Complete complete) override {

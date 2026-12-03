@@ -34,13 +34,13 @@ void list_and_message_mapping() {
         [&](bool ok, std::vector<MailboxMailInfo> mails) {
             assert(ok && mails.size() == 1);
             const auto& m = mails[0];
-            assert(m.mail_id == 9 && m.sender == "from@test" && m.recipient == "to@test");
+            assert(m.mail_id == 9 && m.uid == 10 && m.sender == "from@test" && m.recipient == "to@test");
             assert(m.subject == "subject" && m.body_path == "objects/9.eml");
             assert(m.is_starred && !m.is_deleted && m.is_important && m.status == 0 && m.send_time == 123);
             ++calls;
         });
     assert((db->last_query_params() == std::vector<std::string>{"7", "41"}));
-    db->fire_query(rows({{{"id", "9"}, {"sender", "from@test"}, {"recipient", "to@test"},
+    db->fire_query(rows({{{"uid", "10"}, {"id", "9"}, {"sender", "from@test"}, {"recipient", "to@test"},
                           {"subject", "subject"}, {"body_path", "objects/9.eml"},
                           {"is_starred", "1"}, {"is_deleted", "0"}, {"is_important", "1"}, {"send_time", "123"}}}));
     assert(calls == 2 && pool.returns == 2);

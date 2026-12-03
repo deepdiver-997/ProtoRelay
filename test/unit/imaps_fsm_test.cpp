@@ -1818,7 +1818,7 @@ public:
     void get_recipients_async(Lease, uint64_t, RecipientsComplete cb) override { cb({"recipient@test"}); }
     void get_user_address_async(Lease, uint64_t, AddressComplete cb) override { cb("owner@test"); }
     void insert_mail_async(Lease, repository::ImapMailRecord, Complete cb) override { cb(true); }
-    void link_mail_async(Lease, repository::ImapMailLink, Complete cb) override { cb(true); }
+    void link_mail_async(Lease, repository::ImapMailLink, LinkComplete cb) override { cb(true, 0); }
     void remove_mail_async(Lease, uint64_t, Complete cb) override { cb(true); }
 };
 class InjectedImapFolders final : public repository::IImapFolderRepository {
@@ -1905,7 +1905,7 @@ TEST(append_service_protocol_injection) {
         assert(append->request.body == body && append->request.initial_status == 1);
         assert(append->request.authenticated_address == "owner@test.local");
         assert(append->request.subject.find("injected") == 0);
-        ImapAppendResult result; result.ok = ok; result.mail_id = ok ? 901 : 0;
+        ImapAppendResult result; result.ok = ok; result.mail_id = ok ? 901 : 0; result.uid = ok ? 901 : 0;
         if (!ok) result.error = "Insert mail record failed";
         append->finish(std::move(result));
         assert(h.conn->written().empty() && fixture.has_list(77));
@@ -2243,7 +2243,7 @@ TEST(search_header_criteria) {
     for (int i = 0; i < 3; ++i) {
         auto bp = test_support::temp_path("imaps_search_test/mail_") + std::to_string(2001 + i);
         { std::ofstream f(bp, std::ios::binary); f << bodies[i]; }
-        rows.push_back({{"id", std::to_string(2001 + i)}, {"sender", "a@t.local"},
+        rows.push_back({{"uid", std::to_string(2001 + i)}, {"id", std::to_string(2001 + i)}, {"sender", "a@t.local"},
             {"recipient", "b@t.local"}, {"subject", "s"}, {"body_path", bp},
             {"is_starred", "0"}, {"is_deleted", "0"}, {"is_important", "0"},
             {"status", i == 1 ? "0" : "1"}, {"send_time", "1700000000"}});
@@ -2366,7 +2366,10 @@ TEST(append_metadata_body_path) {
     db->mock_conn()->fire_query(std::make_shared<test::MockDbResult>());
     db->mock_conn()->fire_execute(true);
     db->mock_conn()->fire_execute(true);
-    assert(output.ok && output.mail_id == std::stoull(params[0]) && output.body_key == key);
+    db->mock_conn()->fire_query(std::make_shared<test::MockDbResult>(
+        std::vector<std::map<std::string, std::string>>{{{"id", "777"}}}));
+    assert(output.ok && output.mail_id == std::stoull(params[0])
+           && output.uid == 777 && output.body_key == key);
     std::filesystem::remove_all(root);
     std::cout << "  [PASS] append_metadata_body_path (SQL path == storage key == callback path)" << std::endl;
 }
@@ -2589,7 +2592,11 @@ TEST(append_success_then_select_responds) {
         assert(session->get_current_state() == static_cast<int>(ImapState::AUTHENTICATED));
 
         db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
-            std::vector<std::map<std::string, std::string>>{{{"id", "9"}}}));
+            std::vector<std::map<std::string, std::string>>{{{"id", "9"}}}));   // find mailbox
+        db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
+            std::vector<std::map<std::string, std::string>>{{{"mail_address", "owner@test.local"}}})); // get_user_address
+        db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
+            std::vector<std::map<std::string, std::string>>{{{"id", "9"}}}));   // LAST_INSERT_ID (UID)
         db->mock_conn()->push_execute_result(true); // mails
         db->mock_conn()->push_execute_result(true); // mail_recipients
         db->mock_conn()->push_execute_result(true); // mail_mailbox
@@ -2678,7 +2685,7 @@ TEST(status_in_selected_other_mailbox_ok) {
     assert(HAS(w, "MESSAGES 3"));
     assert(HAS(w, "UNSEEN 1"));
     assert(HAS(w, "UIDNEXT 42"));
-    assert(HAS(w, "UIDVALIDITY 77"));   // find_mailbox_id → 77
+    assert(HAS(w, "UIDVALIDITY 1000000077"));   // find_mailbox_id → 77
     assert(HAS(w, "ST1 OK STATUS completed"));
     assert(h.session->get_current_state() == static_cast<int>(ImapState::SELECTED));
     std::cout << "  [PASS] status_in_selected_other_mailbox_ok" << std::endl;
@@ -2733,7 +2740,7 @@ TEST(search_subject_shorthand_criteria) {
     for (int i = 0; i < 2; ++i) {
         auto bp = test_support::temp_path("imaps_search_subject/mail_") + std::to_string(3001 + i);
         { std::ofstream f(bp, std::ios::binary); f << bodies[i]; }
-        rows.push_back({{"id", std::to_string(3001 + i)}, {"sender", "a@t.local"},
+        rows.push_back({{"uid", std::to_string(3001 + i)}, {"id", std::to_string(3001 + i)}, {"sender", "a@t.local"},
             {"recipient", "b@t.local"}, {"subject", "s"}, {"body_path", bp},
             {"is_starred", "0"}, {"is_deleted", "0"}, {"is_important", "0"},
             {"status", i == 0 ? "1" : "0"}, {"send_time", "1700000000"}});

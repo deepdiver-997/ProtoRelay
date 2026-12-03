@@ -73,6 +73,7 @@ void SqlMailboxRepository::get_mailbox_mails_async(
             for (size_t i = 0; i < result->get_row_count(); ++i) {
                 MailboxMailInfo info;
                 info.mail_id = safe_stoull(result->get_value(i, "id"));
+                info.uid = safe_stoull(result->get_value(i, "uid"));
                 info.sender = result->get_value(i, "sender");
                 info.recipient = result->get_value(i, "recipient");
                 info.subject = result->get_value(i, "subject");

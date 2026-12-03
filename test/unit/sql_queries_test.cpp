@@ -284,7 +284,8 @@ void test_build_imap_get_mailbox_mails() {
     check_contains("imap_mails_join_mm", sql, "FROM mail_mailbox mm");
     check_contains("imap_mails_join_m", sql, "JOIN mails m");
     check_contains("imap_mails_join_mr", sql, "JOIN mail_recipients mr");
-    check_contains("imap_mails_order", sql, "ORDER BY m.send_time DESC");
+    check_contains("imap_mails_order", sql, "ORDER BY mm.id ASC");
+    check_contains("imap_mails_uid", sql, "mm.id AS uid");
 }
 
 void test_build_imap_mailbox_unseen_count() {
@@ -296,13 +297,14 @@ void test_build_imap_mailbox_unseen_count() {
 void test_build_imap_uidnext() {
     std::string adv = mail_system::db::sql::build_imap_uidnext_advance();
     check_contains("uidnext_advance_into", adv, "INSERT INTO mailbox_uidnext");
-    check_contains("uidnext_advance_greatest", adv, "GREATEST(uidnext");
-    check_contains("uidnext_advance_max", adv, "MAX(mm.mail_id)");
+    check_contains("uidnext_advance_greatest", adv, "GREATEST(");
+    check_contains("uidnext_advance_self_heal", adv, "4294967295");
+    check_contains("uidnext_advance_max", adv, "MAX(mm.id)");
     check_contains("uidnext_advance_dup", adv, "ON DUPLICATE KEY UPDATE");
     std::string rd = mail_system::db::sql::build_imap_uidnext_read();
     check_contains("uidnext_read_select", rd, "SELECT uidnext FROM mailbox_uidnext");
     // 高水位语义：推进必须含 GREATEST（防 expunge 最大 mail_id 后回退）
-    check("uidnext_no_plain_max", adv.find("MAX(mm.mail_id)") < adv.find("GREATEST"),
+    check("uidnext_no_plain_max", adv.find("MAX(mm.id)") < adv.find("GREATEST"),
           "advance SQL 应先用 MAX 播种再 GREATEST 兜高水位");
 }
 

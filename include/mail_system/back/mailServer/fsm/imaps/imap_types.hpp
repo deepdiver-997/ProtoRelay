@@ -11,6 +11,11 @@
 
 namespace mail_system {
 
+// UID 迁移（64-bit snowflake → mail_mailbox.id）必须改变 UIDVALIDITY，
+// 否则已缓存旧 UID 的客户端会拒绝重同步。偏移值本身只需稳定且 < 2^32。
+inline constexpr uint64_t kImapUidValidityOffset = 1000000000ULL;
+
+
 // ====================================================================
 // IMAP 状态枚举 (RFC 3501 §3 基本状态)
 // ====================================================================

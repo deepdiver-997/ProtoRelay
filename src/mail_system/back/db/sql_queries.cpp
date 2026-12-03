@@ -415,7 +415,7 @@ std::string build_imap_get_inbox_id() {
 }
 
 std::string build_imap_get_mailbox_mails() {
-    return "SELECT m.id, COALESCE(mr.sender,'') as sender, COALESCE(mr.recipient,'') as recipient, "
+    return "SELECT mm.id AS uid, m.id, COALESCE(mr.sender,'') as sender, COALESCE(mr.recipient,'') as recipient, "
            "m.subject, m.body_path, "
            "mm.is_starred, mm.is_deleted, mm.is_important, "
            "COALESCE(mr.status,0) as status, UNIX_TIMESTAMP(m.send_time) AS send_time "
@@ -423,7 +423,7 @@ std::string build_imap_get_mailbox_mails() {
            "JOIN mails m ON mm.mail_id = m.id "
            "LEFT JOIN mail_recipients mr ON mr.mail_id = m.id "
            "WHERE mm.mailbox_id = ? AND mm.user_id = ? "
-           "ORDER BY m.send_time DESC";
+           "ORDER BY mm.id ASC";
 }
 
 std::string build_imap_mailbox_exists_count() {
@@ -444,11 +444,12 @@ std::string build_imap_uidnext_advance() {
     //   - GREATEST 保证 expunge 掉最大 mail_id 后不回退
     // 空邮箱时聚合查询仍返回一行 uidnext=1（INSERT...SELECT 兜底建行）。
     return "INSERT INTO mailbox_uidnext (mailbox_id, uidnext) "
-           "SELECT ?, COALESCE(MAX(mm.mail_id), 0) + 1 "
+           "SELECT ?, COALESCE(MAX(mm.id), 0) + 1 "
            "FROM mail_mailbox mm WHERE mm.mailbox_id = ? "
            "ON DUPLICATE KEY UPDATE "
-           "  uidnext = GREATEST(uidnext, "
-           "    (SELECT COALESCE(MAX(mm.mail_id), 0) + 1 FROM mail_mailbox mm WHERE mm.mailbox_id = ?))";
+           "  uidnext = GREATEST("
+           "    CASE WHEN uidnext > 4294967295 THEN 0 ELSE uidnext END, "
+           "    (SELECT COALESCE(MAX(mm.id), 0) + 1 FROM mail_mailbox mm WHERE mm.mailbox_id = ?))";
 }
 
 std::string build_imap_uidnext_read() {

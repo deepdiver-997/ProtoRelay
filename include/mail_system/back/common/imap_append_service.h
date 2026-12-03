@@ -16,6 +16,7 @@ struct ImapAppendRequest {
 struct ImapAppendResult {
     bool ok = false;
     uint64_t mail_id = 0;
+    uint64_t uid = 0;
     std::string body_key, address, error;
     bool cleanup_complete = true;
 };

@@ -151,7 +151,8 @@ void append_success_and_stable_body_key() {
     db->fire_execute(true);
     assert((db->last_query_params() == std::vector<std::string>{params[0], "7", "41"}));
     db->fire_execute(true);
-    assert(calls == 1 && output.ok && output.mail_id == std::stoull(params[0]) && output.body_key == params[2]);
+    db->fire_query(rows({{{"id", "555"}}}));
+    assert(calls == 1 && output.ok && output.mail_id == std::stoull(params[0]) && output.uid == 555 && output.body_key == params[2]);
     assert(pool.returns == 1 && storage->removes == 0);
 }
 void append_metadata_failure_cleans_on_worker() {
