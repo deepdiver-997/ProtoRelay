@@ -84,9 +84,9 @@ void TraditionalImapsFsm<ConnectionType>::register_handlers() {
     // handle_fetch / handle_search 带 is_uid 实参（默认 false）
     auto add_uid = [this](ImapState s, ImapEvent e,
                           void (TraditionalImapsFsm::*handler)(
-                              std::shared_ptr<pr::SessionBase<ConnectionType>>, bool)) {
+                              std::shared_ptr<pr::SessionBase<ConnectionType>>, bool, std::string)) {
         engine_.add_handler(s, e, [this, handler](std::shared_ptr<pr::SessionBase<ConnectionType>> session) {
-            (this->*handler)(std::move(session), false);
+            (this->*handler)(std::move(session), false, {});
         });
     };
 
@@ -133,7 +133,8 @@ void TraditionalImapsFsm<ConnectionType>::register_handlers() {
 
     // SELECTED
     add_uid(ImapState::SELECTED, ImapEvent::FETCH, &TraditionalImapsFsm::handle_fetch);
-    add(ImapState::SELECTED, ImapEvent::STORE, &TraditionalImapsFsm::handle_store);
+    engine_.add_handler(ImapState::SELECTED, ImapEvent::STORE,
+        [this](std::shared_ptr<pr::SessionBase<ConnectionType>> session) { handle_store(std::move(session)); });
     add_uid(ImapState::SELECTED, ImapEvent::SEARCH, &TraditionalImapsFsm::handle_search);
     add(ImapState::SELECTED, ImapEvent::COPY, &TraditionalImapsFsm::handle_copy);
     add(ImapState::SELECTED, ImapEvent::MOVE, &TraditionalImapsFsm::handle_move);
@@ -455,166 +456,85 @@ void TraditionalImapsFsm<ConnectionType>::handle_logout(
     );
 }
 
-// ---------- SELECT ----------
+// ---------- SELECT / EXAMINE ----------
 template <typename ConnectionType>
 void TraditionalImapsFsm<ConnectionType>::handle_select(
     std::shared_ptr<pr::SessionBase<ConnectionType>> session)
 {
-    auto* ctx = static_cast<ImapContext*>(session->get_context());
-    std::string tag = ctx ? ctx->current_tag : "*";
-
-    std::string mailbox_name = session->get_last_command_args();
-    if (!mailbox_name.empty() && mailbox_name[0] == '"') {
-        size_t end = mailbox_name.find('"', 1);
-        if (end != std::string::npos)
-            mailbox_name = mailbox_name.substr(1, end - 1);
-    }
-    mailbox_name = imap_utils::decode_mailbox_name(mailbox_name);
-
-    if (!ctx || !ctx->is_authenticated) {
-        send_tagged(session, tag, "BAD", "Not authenticated");
-        return;
-    }
-
-    auto conn = this->acquire_connection(ctx->shard_index);
-    if (!conn->is_valid()) {
-        send_tagged(session, tag, "NO", "Server database unavailable");
-        return;
-    }
-    session->set_paused(true);
-    auto self = session->shared_from_this();
-    uint64_t user_id = ctx->user_id;
-
-    // CPS 链：找邮箱 id → 统计（缓存感知）→ 组装 SELECT 响应
-    TraditionalImapsFsm<ConnectionType>::find_mailbox_id_async(
-        conn, user_id, mailbox_name,
-        [this, self, tag = std::move(tag), conn, user_id,
-         mailbox_name = mailbox_name](uint64_t mailbox_id) mutable {
-            if (!self || self->is_closed()) return;
-            auto* ctx = static_cast<ImapContext*>(self->get_context());
-            if (mailbox_id == 0) {
-                send_tagged(self, tag, "NO", "Mailbox not found: " + mailbox_name);
-                self->drain_buffered_commands();
-                return;
-            }
-
-            // Save selected mailbox info
-            ctx->mailbox_selected = true;
-            ctx->selected_mailbox_name = mailbox_name;
-            ctx->selected_mailbox_id = mailbox_id;
-            ctx->read_only = false;
-            // Generate UIDVALIDITY (use mailbox_id as validity)
-            ctx->uid_validity = mailbox_id;
-
-            this->get_mailbox_stats_cached_async(
-                conn, user_id, mailbox_id,
-                [self, tag = std::move(tag), ctx](MailboxCacheEntry stats, bool, bool) {
-                    if (!self || self->is_closed()) return;
-                    size_t count = stats.exists;
-                    size_t unseen = stats.unseen;
-                    uint64_t uidnext = stats.uidnext;
-
-                    self->set_current_state(static_cast<int>(ImapState::SELECTED));
-                    // EXISTS 基线：SELECT 响应宣告了 "* count EXISTS"，NOOP 的增量
-                    // 宣告与 IDLE 推送都以此为界，只补发增量
-                    ctx->announced_exists = count;
-
-                    // Build SELECT response (RFC 3501: [READ-WRITE]/[READ-ONLY] on tagged OK)
-                    std::string response;
-                    response += "* " + std::to_string(count) + " EXISTS\r\n";
-                    // 我们没有跟踪 \Recent 标志（自上次访问后到达的邮件），报告 0。
-                    // 之前用 count - unseen（已读数量）是错的：只要有已读邮件就恒 > 0，
-                    // 导致客户端一直认为有新邮件而反复重同步。
-                    response += "* 0 RECENT\r\n";
-                    if (unseen > 0) {
-                        response += "* OK [UNSEEN " + std::to_string(count - unseen + 1) + "]\r\n";
-                    }
-                    response += "* OK [UIDVALIDITY " + std::to_string(ctx->uid_validity) + "]\r\n";
-                    response += "* OK [UIDNEXT " + std::to_string(uidnext) + "]\r\n";
-                    response += tag + " OK [";
-                    response += ctx->read_only ? "READ-ONLY" : "READ-WRITE";
-                    response += "] SELECT completed\r\n";
-
-                    self->do_async_write(response, [](auto s, auto& ec) { if (!ec) s->do_async_read(); });
-                    self->drain_buffered_commands();
-                });
-        });
+    select_mailbox(session, false);
 }
 
-// ---------- EXAMINE ----------
 template <typename ConnectionType>
 void TraditionalImapsFsm<ConnectionType>::handle_examine(
     std::shared_ptr<pr::SessionBase<ConnectionType>> session)
 {
+    select_mailbox(session, true);
+}
+
+template <typename ConnectionType>
+void TraditionalImapsFsm<ConnectionType>::select_mailbox(
+    std::shared_ptr<pr::SessionBase<ConnectionType>> session, bool read_only)
+{
     auto* ctx = static_cast<ImapContext*>(session->get_context());
     std::string tag = ctx ? ctx->current_tag : "*";
-
-    std::string mailbox_name = session->get_last_command_args();
-    if (!mailbox_name.empty() && mailbox_name[0] == '"') {
-        size_t end = mailbox_name.find('"', 1);
-        if (end != std::string::npos) {
-            mailbox_name = mailbox_name.substr(1, end - 1);
-        }
-    }
-
     if (!ctx || !ctx->is_authenticated) {
         send_tagged(session, tag, "BAD", "Not authenticated");
         return;
     }
 
-    auto conn = this->acquire_connection(ctx->shard_index);
+    std::string mailbox_name = session->get_last_command_args();
+    if (!mailbox_name.empty() && mailbox_name[0] == '"') {
+        size_t end = mailbox_name.find('"', 1);
+        if (end != std::string::npos) mailbox_name = mailbox_name.substr(1, end - 1);
+    }
+    mailbox_name = imap_utils::decode_mailbox_name(mailbox_name);
+
+    const int shard = ctx->shard_index;
+    auto conn = this->acquire_connection(shard);
     if (!conn->is_valid()) {
         send_tagged(session, tag, "NO", "Server database unavailable");
         return;
     }
     session->set_paused(true);
-    auto self = session->shared_from_this();
-    uint64_t user_id = ctx->user_id;
-
-    // CPS 链：找邮箱 id → 统计 → 组装 EXAMINE 响应
-    TraditionalImapsFsm<ConnectionType>::find_mailbox_id_async(
-        conn, user_id, mailbox_name,
-        [this, self, tag = std::move(tag), conn, user_id,
-         mailbox_name = mailbox_name](uint64_t mailbox_id) mutable {
-            if (!self || self->is_closed()) return;
-            auto* ctx = static_cast<ImapContext*>(self->get_context());
+    const uint64_t user_id = ctx->user_id;
+    this->find_mailbox_id_async(conn, user_id, mailbox_name,
+        [this, session, tag = std::move(tag), conn, user_id, mailbox_name, read_only]
+        (uint64_t mailbox_id) mutable {
+            if (session->is_closed()) return;
             if (mailbox_id == 0) {
-                send_tagged(self, tag, "NO", "Mailbox not found: " + mailbox_name);
-                self->drain_buffered_commands();
+                send_tagged(session, tag, "NO", "Mailbox not found: " + mailbox_name);
+                session->drain_buffered_commands();
                 return;
             }
-
-            ctx->mailbox_selected = true;
-            ctx->selected_mailbox_name = mailbox_name;
-            ctx->selected_mailbox_id = mailbox_id;
-            ctx->read_only = true;
-            ctx->uid_validity = mailbox_id;
-
-            this->get_mailbox_stats_cached_async(
-                conn, user_id, mailbox_id,
-                [self, tag = std::move(tag), ctx](MailboxCacheEntry stats, bool, bool) {
-                    if (!self || self->is_closed()) return;
-                    size_t count = stats.exists;
-                    size_t unseen = stats.unseen;
-                    uint64_t uidnext = stats.uidnext;
-
-                    self->set_current_state(static_cast<int>(ImapState::SELECTED));
-                    // EXISTS 基线：EXAMINE 同样宣告 "* count EXISTS"（见 handle_select）
-                    ctx->announced_exists = count;
-
-                    std::string response;
-                    response += "* " + std::to_string(count) + " EXISTS\r\n";
-                    response += "* 0 RECENT\r\n";
-                    if (unseen > 0) {
-                        response += "* OK [UNSEEN " + std::to_string(count - unseen + 1) + "]\r\n";
+            this->get_mailbox_status_async(conn, user_id, mailbox_id,
+                [session, tag = std::move(tag), mailbox_name = std::move(mailbox_name), mailbox_id, read_only]
+                (MailboxCacheEntry stats, std::optional<ImapUidState> state) {
+                    if (session->is_closed()) return;
+                    if (!state) {
+                        send_tagged(session, tag, "NO", "Mailbox UID state unavailable");
+                        session->drain_buffered_commands();
+                        return;
                     }
-                    response += "* OK [UIDVALIDITY " + std::to_string(ctx->uid_validity) + "]\r\n";
-                    response += "* OK [UIDNEXT " + std::to_string(uidnext) + "]\r\n";
-                    response += "* OK [READ-ONLY]\r\n";
-                    response += tag + " OK EXAMINE completed\r\n";
 
-                    self->do_async_write(response, [](auto s, auto& ec) { if (!ec) s->do_async_read(); });
-                    self->drain_buffered_commands();
+                    auto* ctx = static_cast<ImapContext*>(session->get_context());
+                    ctx->mailbox_selected = true;
+                    ctx->selected_mailbox_name = mailbox_name;
+                    ctx->selected_mailbox_id = mailbox_id;
+                    ctx->read_only = read_only;
+                    ctx->uid_validity = state->uidvalidity;
+                    ctx->announced_exists = stats.exists;
+                    session->set_current_state(static_cast<int>(ImapState::SELECTED));
+
+                    std::string response = "* " + std::to_string(stats.exists) + " EXISTS\r\n* 0 RECENT\r\n";
+                    if (stats.unseen > 0 && stats.unseen <= stats.exists) {
+                        response += "* OK [UNSEEN " + std::to_string(stats.exists - stats.unseen + 1) + "]\r\n";
+                    }
+                    response += "* OK [UIDVALIDITY " + std::to_string(state->uidvalidity) + "]\r\n";
+                    response += "* OK [UIDNEXT " + std::to_string(state->uidnext) + "]\r\n";
+                    if (read_only) response += "* OK [READ-ONLY]\r\n" + tag + " OK EXAMINE completed\r\n";
+                    else response += tag + " OK [READ-WRITE] SELECT completed\r\n";
+                    session->do_async_write(response, [](auto s, auto& ec) { if (!ec) s->do_async_read(); });
+                    session->drain_buffered_commands();
                 });
         });
 }
@@ -793,7 +713,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_status(
     TraditionalImapsFsm<ConnectionType>::find_mailbox_id_async(
         conn, user_id, mailbox_name,
         [this, self, tag = std::move(tag), conn, user_id,
-         mailbox_name = mailbox_name,
+         mailbox_name,
          status_attrs = std::move(status_attrs)](uint64_t mailbox_id) mutable {
             if (!self || self->is_closed()) return;
             if (mailbox_id == 0) {
@@ -801,30 +721,31 @@ void TraditionalImapsFsm<ConnectionType>::handle_status(
                 self->drain_buffered_commands();
                 return;
             }
-            this->get_mailbox_stats_cached_async(
+            this->get_mailbox_status_async(
                 conn, user_id, mailbox_id,
-                [self, tag = std::move(tag), mailbox_id, mailbox_name = std::move(mailbox_name),
-                 status_attrs = std::move(status_attrs)](MailboxCacheEntry stats, bool, bool) mutable {
+                [self, tag = std::move(tag), mailbox_name = std::move(mailbox_name),
+                 status_attrs = std::move(status_attrs)](MailboxCacheEntry stats, std::optional<ImapUidState> state) mutable {
                     if (!self || self->is_closed()) return;
-                    size_t messages = stats.exists;
-                    size_t unseen = stats.unseen;
-                    uint64_t uidnext = stats.uidnext;
-                    uint64_t uidvalidity = mailbox_id;
+                    if (!state) {
+                        send_tagged(self, tag, "NO", "Mailbox UID state unavailable");
+                        self->drain_buffered_commands();
+                        return;
+                    }
 
                     std::transform(status_attrs.begin(), status_attrs.end(), status_attrs.begin(), ::toupper);
 
                     std::string response = "* STATUS " + quote_string(encode_mailbox_name(mailbox_name)) + " (";
                     if (status_attrs.find("MESSAGES") != std::string::npos || status_attrs.empty()) {
-                        response += "MESSAGES " + std::to_string(messages) + " ";
+                        response += "MESSAGES " + std::to_string(stats.exists) + " ";
                     }
                     if (status_attrs.find("UNSEEN") != std::string::npos || status_attrs.empty()) {
-                        response += "UNSEEN " + std::to_string(unseen) + " ";
+                        response += "UNSEEN " + std::to_string(stats.unseen) + " ";
                     }
                     if (status_attrs.find("UIDNEXT") != std::string::npos || status_attrs.empty()) {
-                        response += "UIDNEXT " + std::to_string(uidnext) + " ";
+                        response += "UIDNEXT " + std::to_string(state->uidnext) + " ";
                     }
                     if (status_attrs.find("UIDVALIDITY") != std::string::npos || status_attrs.empty()) {
-                        response += "UIDVALIDITY " + std::to_string(uidvalidity) + " ";
+                        response += "UIDVALIDITY " + std::to_string(state->uidvalidity) + " ";
                     }
                     // Remove trailing space and close
                     if (response.back() == ' ') response.pop_back();
@@ -837,10 +758,43 @@ void TraditionalImapsFsm<ConnectionType>::handle_status(
         });
 }
 
+namespace {
+// Resolve directly against the same UID-ordered snapshot the command will
+// consume. A second list read (or a stale cache) can shift seqs after EXPUNGE.
+inline std::string imap_uids_to_seqs(const std::string& set, const std::vector<MailboxMailInfo>& mails)
+{
+    if (mails.empty()) return "0";
+    std::string seqs;
+    std::istringstream input(set);
+    for (std::string item; std::getline(input, item, ',');) {
+        const auto colon = item.find(':');
+        uint32_t lo, hi;
+        if (colon == std::string::npos) {
+            lo = hi = item == "*" ? mails.back().uid : parse_imap_nz_number(item);
+        } else {
+            const auto first = item.substr(0, colon), last = item.substr(colon + 1);
+            lo = first == "*" ? mails.back().uid : parse_imap_nz_number(first);
+            hi = last == "*" ? mails.back().uid : parse_imap_nz_number(last);
+        }
+        if (!lo || !hi) continue;
+        if (lo > hi) std::swap(lo, hi);
+        auto first = std::lower_bound(mails.begin(), mails.end(), lo,
+            [](const MailboxMailInfo& m, uint32_t uid) { return m.uid < uid; });
+        auto last = std::upper_bound(first, mails.end(), hi,
+            [](uint32_t uid, const MailboxMailInfo& m) { return uid < m.uid; });
+        if (first == last) continue;
+        if (!seqs.empty()) seqs += ',';
+        seqs += std::to_string(first - mails.begin() + 1);
+        if (first + 1 != last) seqs += ':' + std::to_string(last - mails.begin());
+    }
+    return seqs.empty() ? "0" : seqs;
+}
+} // namespace
+
 // ---------- FETCH ----------
 template <typename ConnectionType>
 void TraditionalImapsFsm<ConnectionType>::handle_fetch(
-    std::shared_ptr<pr::SessionBase<ConnectionType>> session, bool is_uid)
+    std::shared_ptr<pr::SessionBase<ConnectionType>> session, bool is_uid, std::string uid_args)
 {
     LOG_IMAP_INFO("FETCH ENTER args=[{}]", session->get_last_command_args());
     auto* ctx = static_cast<ImapContext*>(session->get_context());
@@ -852,7 +806,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_fetch(
     }
 
     // Parse: <sequence-set> <message-data-item-names>
-    auto args = (ctx && ctx->is_uid_command) ? ctx->uid_overridden_args : session->get_last_command_args();
+    auto args = is_uid ? std::move(uid_args) : session->get_last_command_args();
     size_t space = args.find(' ');
     if (space == std::string::npos) {
         send_tagged(session, tag, "BAD", "FETCH requires arguments");
@@ -874,10 +828,12 @@ void TraditionalImapsFsm<ConnectionType>::handle_fetch(
     // 读路径快表：列表缓存命中（TTL 内且未被写命令失效）→ 整个 FETCH 免查库。
     // 无 DB 段所以无需 pause；fetch_finalize 自带 drain + 续读，与非 pause 兼容。
     // 失效语义见 MailboxListCache 注释（写命令显式失效 + TTL 兜底）。
-    if (m_mailboxListCache) {
+    const auto key = mbox_cache_key(user_id, mailbox_id, ctx->shard_index);
+    const auto uidvalidity = ctx->uid_validity;
+    if (!is_uid && m_mailboxListCache) {
         MailboxListEntry lentry;
         bool lstale = false;
-        if (m_mailboxListCache->get(mbox_cache_key(user_id, mailbox_id), lentry, lstale) && !lstale) {
+        if (m_mailboxListCache->get(key, lentry, lstale) && !lstale && lentry.uidvalidity == uidvalidity) {
             fetch_from_mails(session, std::move(tag), is_uid,
                              std::move(seq_set), std::move(attrs), std::move(lentry.mails));
             return;
@@ -897,20 +853,20 @@ void TraditionalImapsFsm<ConnectionType>::handle_fetch(
         conn, mailbox_id, user_id,
         [this, self, conn, tag = std::move(tag), is_uid,
          seq_set = std::move(seq_set), attrs = std::move(attrs),
-         mailbox_id, user_id](
+         key, uidvalidity](
             bool ok, std::vector<MailboxMailInfo> mails) mutable {
             if (!self || self->is_closed()) return;
             if (!ok || mails.empty()) {
-                send_tagged(self, tag, "OK", "FETCH completed (empty)");
+                send_tagged(self, tag, ok ? "OK" : "NO", ok ? "FETCH completed (empty)" : "Mailbox UID list unavailable");
                 self->drain_buffered_commands();
                 return;
             }
             // 回填列表缓存：TTL + 写命令显式失效保证一致性；大列表不缓存
             //（单条 MB 级会撑爆 LRU），超大邮箱维持每轮查库。
             if (m_mailboxListCache && mails.size() <= kMailboxListCacheMaxMails) {
-                m_mailboxListCache->put(mbox_cache_key(user_id, mailbox_id),
-                                        MailboxListEntry{mails});
+                m_mailboxListCache->put(key, MailboxListEntry{mails, uidvalidity});
             }
+            if (is_uid) seq_set = imap_uids_to_seqs(seq_set, mails);
             fetch_from_mails(self, std::move(tag), is_uid,
                              std::move(seq_set), std::move(attrs), std::move(mails));
         });
@@ -1006,12 +962,12 @@ void TraditionalImapsFsm<ConnectionType>::fetch_from_mails(
 
 template <typename ConnectionType>
 void TraditionalImapsFsm<ConnectionType>::invalidate_mailbox_list(
-    uint64_t user_id, uint64_t mailbox_id)
+    uint64_t user_id, uint64_t mailbox_id, int shard)
 {
     // flags 变化与删信都不推进 uidnext，列表及统计缓存靠写命令显式失效保一致；
     // TTL 只兜跨节点/跨协议改库（SMTP 投递、POP3 DELE）的底。
-    if (m_mailboxListCache) m_mailboxListCache->invalidate(mbox_cache_key(user_id, mailbox_id));
-    if (m_mailboxStatsCache) m_mailboxStatsCache->invalidate(mbox_cache_key(user_id, mailbox_id));
+    if (m_mailboxListCache) m_mailboxListCache->invalidate(mbox_cache_key(user_id, mailbox_id, shard));
+    if (m_mailboxStatsCache) m_mailboxStatsCache->invalidate(mbox_cache_key(user_id, mailbox_id, shard));
 }
 
 // ---------- FETCH 续作链 ----------
@@ -1260,7 +1216,7 @@ void TraditionalImapsFsm<ConnectionType>::fetch_drive(
 
         ctx->cur = "* " + std::to_string(ctx->cur_seq) + " FETCH (";
         if (ctx->want_uid) {
-            ctx->cur += "UID " + std::to_string(mail_info.mail_id) + " ";
+            ctx->cur += "UID " + std::to_string(mail_info.uid) + " ";
         }
         if (ctx->want_flags) {
             std::string flags = build_flags_string(
@@ -1331,7 +1287,7 @@ void TraditionalImapsFsm<ConnectionType>::fetch_finalize(
 // ---------- STORE ----------
 template <typename ConnectionType>
 void TraditionalImapsFsm<ConnectionType>::handle_store(
-    std::shared_ptr<pr::SessionBase<ConnectionType>> session)
+    std::shared_ptr<pr::SessionBase<ConnectionType>> session, std::optional<std::string> uid_args)
 {
     auto* ctx = static_cast<ImapContext*>(session->get_context());
     std::string tag = ctx ? ctx->current_tag : "*";
@@ -1344,8 +1300,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_store(
     // Parse: <sequence-set> <data-item> <value>
     // e.g. "1:* +FLAGS (\\Seen \\Flagged)"
     //      "2:4 FLAGS (\\Deleted)"
-    auto* ctx_store = static_cast<ImapContext*>(session->get_context());
-    auto args = (ctx_store && ctx_store->is_uid_command) ? ctx_store->uid_overridden_args : session->get_last_command_args();
+    auto args = uid_args ? *uid_args : session->get_last_command_args();
     size_t space1 = args.find(' ');
     if (space1 == std::string::npos) {
         send_tagged(session, tag, "BAD", "STORE requires arguments");
@@ -1415,7 +1370,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_store(
         conn, mailbox_id, user_id,
         [this, self, conn, tag = std::move(tag), seq_set = std::move(seq_set),
          flag_seen, flag_flagged, flag_deleted, add, remove, silent,
-         mailbox_id, user_id, recipient_fallback = ctx->username](bool ok, std::vector<MailboxMailInfo> mails) mutable {
+         mailbox_id, user_id, is_uid = uid_args.has_value(), recipient_fallback = ctx->username](bool ok, std::vector<MailboxMailInfo> mails) mutable {
             if (!self || self->is_closed()) return;
             if (!ok || mails.empty()) {
                 self->get_connection().executor()->post([self, tag = std::move(tag), ok] {
@@ -1428,7 +1383,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_store(
 
             // Parse sequence ranges（支持逗号分隔）
             std::vector<std::pair<uint64_t, uint64_t>> ranges;
-            expand_seq_set(seq_set, mails.size(), ranges);
+            expand_seq_set(is_uid ? imap_uids_to_seqs(seq_set, mails) : seq_set, mails.size(), ranges);
             if (ranges.empty()) {
                 self->get_connection().executor()->post([self, tag = std::move(tag)] {
                     if (self->is_closed()) return;
@@ -1469,7 +1424,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_store(
                         [this, self, tag = std::move(tag), response = std::move(response),
                          mailbox_id, user_id, result]() mutable {
                             if (self->is_closed()) return;
-                            invalidate_mailbox_list(user_id, mailbox_id);
+                            invalidate_mailbox_list(user_id, mailbox_id, static_cast<ImapContext*>(self->get_context())->shard_index);
                             if (!result.ok) {
                                 send_tagged(self, tag, "NO", "STORE failed: database error");
                                 self->drain_buffered_commands();
@@ -1539,7 +1494,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_expunge(
                         [this, self, tag = std::move(tag), expunged_seqs = std::move(expunged_seqs),
                          mailbox_id, user_id, result]() mutable {
                             if (self->is_closed()) return;
-                            invalidate_mailbox_list(user_id, mailbox_id);
+                            invalidate_mailbox_list(user_id, mailbox_id, static_cast<ImapContext*>(self->get_context())->shard_index);
                             if (!result.ok) {
                                 send_tagged(self, tag, "NO", "EXPUNGE failed: database error");
                                 self->drain_buffered_commands();
@@ -1600,7 +1555,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_close(
                     if (self->is_closed()) return;
                     self->get_connection().executor()->post([this, self, finish, tag, mailbox_id, user_id, result] {
                         if (self->is_closed()) return;
-                        invalidate_mailbox_list(user_id, mailbox_id);
+                        invalidate_mailbox_list(user_id, mailbox_id, static_cast<ImapContext*>(self->get_context())->shard_index);
                         if (!result.ok) {
                             send_tagged(self, tag, "NO", "CLOSE failed: database error");
                             self->drain_buffered_commands();
@@ -1651,7 +1606,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_noop(
                     response += tag + " OK NOOP completed\r\n";
                     self->do_async_write(response, [](auto s, auto& ec) { if (!ec) s->do_async_read(); });
                     self->drain_buffered_commands();
-                });
+                }, ctx->shard_index);
             return;
         }
     }
@@ -1789,7 +1744,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_delete(
                     if (self->is_closed()) return;
                     self->get_connection().executor()->post([this, self, tag = std::move(tag), mailbox_id, user_id, result] {
                         if (self->is_closed()) return;
-                        if (result.may_have_changed) invalidate_mailbox_list(user_id, mailbox_id);
+                        if (result.may_have_changed) invalidate_mailbox_list(user_id, mailbox_id, static_cast<ImapContext*>(self->get_context())->shard_index);
                         using Status = repository::ImapFolderStatus;
                         if (result.status == Status::ok) send_tagged(self, tag, "OK", "DELETE completed");
                         else if (result.status == Status::protected_mailbox) send_tagged(self, tag, "NO", "Cannot delete system mailbox");
@@ -1868,7 +1823,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_rename(
                     if (self->is_closed()) return;
                     self->get_connection().executor()->post([this, self, tag = std::move(tag), user_id, mailbox_id, result] {
                         if (self->is_closed()) return;
-                        if (result.may_have_changed) invalidate_mailbox_list(user_id, mailbox_id);
+                        if (result.may_have_changed) invalidate_mailbox_list(user_id, mailbox_id, static_cast<ImapContext*>(self->get_context())->shard_index);
                         if (result.status == repository::ImapFolderStatus::ok) send_tagged(self, tag, "OK", "RENAME completed");
                         else send_tagged(self, tag, "NO", "RENAME failed");
                         self->drain_buffered_commands();
@@ -2030,7 +1985,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_append(
                         [this, self, transition, tag = std::move(tag), user, mailbox_id, entry_state,
                          result = std::move(result)]() mutable {
                             if (self->is_closed()) return;
-                            invalidate_mailbox_list(user, mailbox_id);
+                            invalidate_mailbox_list(user, mailbox_id, static_cast<ImapContext*>(self->get_context())->shard_index);
                             if (!result.ok) {
                                 if (!result.cleanup_complete) LOG_IMAP_ERROR("APPEND: rollback incomplete, orphan may remain");
                                 if (result.error == "Server not ready")
@@ -2039,9 +1994,12 @@ void TraditionalImapsFsm<ConnectionType>::handle_append(
                                     transition->fail(tag + " NO [SERVERBUG] APPEND failed" +
                                         (result.error.empty() ? std::string{} : ": " + result.error));
                             } else {
-                                transition->finish(entry_state,
-                                    tag + " OK [APPENDUID " + std::to_string(mailbox_id)
-                                        + " " + std::to_string(result.mail_id) + "] APPEND completed");
+                                std::string reply = tag + " OK ";
+                                if (result.append_uid && result.append_uid->uidvalidity && result.append_uid->uid) {
+                                    reply += "[APPENDUID " + std::to_string(result.append_uid->uidvalidity)
+                                        + " " + std::to_string(result.append_uid->uid) + "] ";
+                                }
+                                transition->finish(entry_state, reply + "APPEND completed");
                             }
                         });
                 });
@@ -2196,7 +2154,7 @@ bool mail_matches_header_keys(const std::shared_ptr<storage::IStorageProvider>& 
 
 template <typename ConnectionType>
 void TraditionalImapsFsm<ConnectionType>::handle_search(
-    std::shared_ptr<pr::SessionBase<ConnectionType>> session, bool is_uid)
+    std::shared_ptr<pr::SessionBase<ConnectionType>> session, bool is_uid, std::string uid_args)
 {
     auto* ctx = static_cast<ImapContext*>(session->get_context());
     std::string tag = ctx ? ctx->current_tag : "*";
@@ -2206,8 +2164,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_search(
         return;
     }
 
-    const std::string raw_args = ctx->is_uid_command
-        ? ctx->uid_overridden_args : session->get_last_command_args();
+    const std::string raw_args = is_uid ? std::move(uid_args) : session->get_last_command_args();
     const auto criteria = parse_search_criteria(raw_args);
     const auto& header_keys = criteria.headers;
     const auto& tokens = criteria.keys;
@@ -2278,7 +2235,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_search(
                 else if (search_seen) match = (m.status == 0);
                 if (search_deleted) match = m.is_deleted;
                 if (has_uid_range)
-                    match = match && (m.mail_id >= uid_lo && m.mail_id <= uid_hi);
+                    match = match && (m.uid >= uid_lo && m.uid <= uid_hi);
                 if (match && !header_keys.empty())
                     match = match && mail_matches_header_keys(storage, m, header_keys);
                 return match;
@@ -2289,7 +2246,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_search(
                 try {
                     response = "* SEARCH";
                     for (size_t i = 0; i < mails.size(); ++i) {
-                        if (matches(mails[i])) response += " " + std::to_string(is_uid ? mails[i].mail_id : (i + 1));
+                        if (matches(mails[i])) response += " " + std::to_string(is_uid ? mails[i].uid : (i + 1));
                     }
                     response += "\r\n" + tag + " OK SEARCH completed\r\n";
                 } catch (const std::exception& error) {
@@ -2344,114 +2301,11 @@ void TraditionalImapsFsm<ConnectionType>::handle_uid(
 
     LOG_IMAP_INFO("UID subcmd={} args={}", subcmd, subargs);
 
-    // UID FETCH/STORE/COPY: 把 UID 序列号映射为 mails 数组下标+1（CPS 查邮件列表）
-    if (subcmd == "FETCH" || subcmd == "STORE" || subcmd == "COPY") {
-        auto conn = this->acquire_connection(ctx->shard_index);
-        if (!conn->is_valid()) {
-            send_tagged(session, tag, "NO", "Server database unavailable");
-            return;
-        }
-        session->set_paused(true);
-        auto self = session->shared_from_this();
-        uint64_t mailbox_id = ctx->selected_mailbox_id;
-        uint64_t user_id = ctx->user_id;
-        std::string scmd = subcmd;
-
-        TraditionalImapsFsm<ConnectionType>::get_mailbox_mails_async(
-            conn, mailbox_id, user_id,
-            [this, self, tag = std::move(tag), scmd = std::move(scmd),
-             subargs = std::move(subargs)](bool ok,
-                 std::vector<MailboxMailInfo> mails) mutable {
-                if (!self || self->is_closed()) return;
-                if (!ok || mails.empty()) {
-                    send_tagged(self, tag, "OK", scmd + " completed (empty)");
-                    self->drain_buffered_commands();
-                    return;
-                }
-                // 构建 UID → seq 映射
-                std::unordered_map<uint64_t, uint64_t> uid_to_seq;
-                for (size_t i = 0; i < mails.size(); ++i)
-                    uid_to_seq[mails[i].mail_id] = i + 1;
-
-                // 找到 args 中的空格（分割 序列号 和 属性）
-                size_t sp = subargs.find(' ');
-                std::string uid_set = (sp != std::string::npos) ? subargs.substr(0, sp) : subargs;
-                std::string rest    = (sp != std::string::npos) ? subargs.substr(sp) : "";
-
-                // UID set → seq set
-                std::string seq_set;
-                if (uid_set.find(',') != std::string::npos) {
-                    // 逗号分隔的 UID 列表，逐个映射为 seq（保持原顺序）
-                    std::istringstream us(uid_set);
-                    std::string tok;
-                    while (std::getline(us, tok, ',')) {
-                        if (tok.empty()) continue;
-                        auto it = uid_to_seq.find(safe_stoull(tok));
-                        uint64_t s = (it != uid_to_seq.end()) ? it->second : 0;
-                        if (s > 0) {
-                            if (!seq_set.empty()) seq_set += ",";
-                            seq_set += std::to_string(s);
-                        }
-                    }
-                    if (seq_set.empty()) seq_set = "0";
-                } else if (uid_set.find(':') != std::string::npos) {
-                    // UID 范围：>= start 且 <= end（* 表示无穷）。
-                    // 之前要求起止 UID 精确匹配某封邮件，客户端发 "UID <last>:*" 且 <last>
-                    // 不是确切 UID 时映射成 0:* → 全量拉取，导致客户端永远重拉。
-                    size_t c = uid_set.find(':');
-                    std::string u1 = uid_set.substr(0, c), u2 = uid_set.substr(c + 1);
-                    uint64_t start_uid = (u1 == "*") ? 0 : safe_stoull(u1);
-                    uint64_t end_uid = (u2 == "*") ? UINT64_MAX : safe_stoull(u2);
-                    std::string collected;
-                    for (size_t i = 0; i < mails.size(); ++i) {
-                        if (mails[i].mail_id >= start_uid && mails[i].mail_id <= end_uid) {
-                            if (!collected.empty()) collected += ",";
-                            collected += std::to_string(i + 1);
-                        }
-                    }
-                    seq_set = collected.empty() ? "0" : collected;
-                } else if (uid_set == "*") {
-                    seq_set = "*";
-                } else {
-                    auto it = uid_to_seq.find(safe_stoull(uid_set));
-                    seq_set = std::to_string(it != uid_to_seq.end() ? it->second : 0);
-                }
-                std::string mapped_args = seq_set + rest;
-
-                auto* c = static_cast<ImapContext*>(self->get_context());
-                c->is_uid_command = true;
-                c->uid_overridden_args = mapped_args;
-
-                if (scmd == "FETCH") {
-                    handle_fetch(self, true);
-                } else if (scmd == "STORE") {
-                    handle_store(self);
-                } else if (scmd == "COPY") {
-                    handle_copy(self);
-                } else {
-                    send_tagged(self, tag, "BAD", "Unknown UID subcommand");
-                    self->drain_buffered_commands();
-                }
-
-                c->is_uid_command = false;
-                c->uid_overridden_args.clear();
-                LOG_IMAP_INFO("UID subcmd done: {}", scmd);
-            });
-        return;
-    }
-
-    ctx->is_uid_command = true;
-    ctx->uid_overridden_args = subargs;
-
-    if (subcmd == "SEARCH") {
-        handle_search(session, true);
-    } else {
-        send_tagged(session, tag, "BAD", "Unknown UID subcommand");
-    }
-
-    ctx->is_uid_command = false;
-    ctx->uid_overridden_args.clear();
-    LOG_IMAP_INFO("UID subcmd done: {}", subcmd);
+    if (subcmd == "FETCH") handle_fetch(session, true, std::move(subargs));
+    else if (subcmd == "STORE") handle_store(session, std::move(subargs));
+    else if (subcmd == "COPY") handle_copy_move(session, false, std::move(subargs));
+    else if (subcmd == "SEARCH") handle_search(session, true, std::move(subargs));
+    else send_tagged(session, tag, "BAD", "Unknown UID subcommand");
 }
 
 // ---------- COPY / MOVE (共享实现) ----------
@@ -2459,7 +2313,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_uid(
 template <typename ConnectionType>
 void TraditionalImapsFsm<ConnectionType>::handle_copy_move(
     std::shared_ptr<pr::SessionBase<ConnectionType>> session,
-    bool is_move)
+    bool is_move, std::optional<std::string> uid_args)
 {
     auto* ctx = static_cast<ImapContext*>(session->get_context());
     std::string tag = ctx ? ctx->current_tag : "*";
@@ -2470,7 +2324,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_copy_move(
     }
 
     // 解析 "seq_set mailbox"
-    auto args = (ctx && ctx->is_uid_command) ? ctx->uid_overridden_args : session->get_last_command_args();
+    auto args = uid_args ? *uid_args : session->get_last_command_args();
     size_t sp = args.rfind(' ');
     if (sp == std::string::npos) {
         send_tagged(session, tag, "BAD", "COPY/MOVE requires sequence set and mailbox");
@@ -2501,7 +2355,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_copy_move(
     TraditionalImapsFsm<ConnectionType>::find_mailbox_id_async(
         conn, user_id, target_name,
         [this, self, conn, tag = std::move(tag), seq_set = std::move(seq_set),
-         is_move, user_id, source_mailbox_id](uint64_t target_id) mutable {
+         is_move, user_id, source_mailbox_id, is_uid = uid_args.has_value()](uint64_t target_id) mutable {
             if (!self || self->is_closed()) return;
             if (target_id == 0) {
                 send_tagged(self, tag, "NO", "COPY/MOVE failed: mailbox not found");
@@ -2512,7 +2366,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_copy_move(
             TraditionalImapsFsm<ConnectionType>::get_mailbox_mails_async(
                 conn, source_mailbox_id, user_id,
                 [this, self, conn, tag = std::move(tag), seq_set = std::move(seq_set),
-                 is_move, user_id, source_mailbox_id, target_id](
+                 is_move, user_id, source_mailbox_id, target_id, is_uid](
                     bool ok, std::vector<MailboxMailInfo> mails) mutable {
                     if (!self || self->is_closed()) return;
                     if (!ok) {
@@ -2523,7 +2377,12 @@ void TraditionalImapsFsm<ConnectionType>::handle_copy_move(
 
                     // 建立序号→mail_id 映射
                     std::vector<uint64_t> mail_ids;
-                    if (seq_set == "*") {
+                    if (is_uid) {
+                        std::vector<std::pair<uint64_t, uint64_t>> ranges;
+                        expand_seq_set(imap_uids_to_seqs(seq_set, mails), mails.size(), ranges);
+                        for (const auto& [first, last] : ranges)
+                            for (uint64_t seq = first; seq <= last; ++seq) mail_ids.push_back(mails[seq - 1].mail_id);
+                    } else if (seq_set == "*") {
                         for (const auto& m : mails) mail_ids.push_back(m.mail_id);
                     } else if (seq_set.find(':') != std::string::npos) {
                         size_t colon = seq_set.find(':');
@@ -2560,8 +2419,8 @@ void TraditionalImapsFsm<ConnectionType>::handle_copy_move(
                                     if (self->is_closed()) return;
                                     // Even a failed chain may have copied target rows
                                     // or partially marked the source. Invalidate both.
-                                    invalidate_mailbox_list(user_id, target_id);
-                                    if (is_move) invalidate_mailbox_list(user_id, source_mailbox_id);
+                                    invalidate_mailbox_list(user_id, target_id, static_cast<ImapContext*>(self->get_context())->shard_index);
+                                    if (is_move) invalidate_mailbox_list(user_id, source_mailbox_id, static_cast<ImapContext*>(self->get_context())->shard_index);
                                     const std::string command = is_move ? "MOVE" : "COPY";
                                     if (!result.copy_ok || (is_move && !result.source_marked)) {
                                         send_tagged(self, tag, "NO", command + " failed: database error");
@@ -2918,10 +2777,10 @@ void TraditionalImapsFsm<ConnectionType>::get_user_email_async(
 template <typename ConnectionType>
 void TraditionalImapsFsm<ConnectionType>::get_mailbox_stats_cached_async(
     std::shared_ptr<ScopedConnection> conn, uint64_t user_id, uint64_t mailbox_id,
-    std::function<void(MailboxCacheEntry, bool, bool)> cb)
+    std::function<void(MailboxCacheEntry, bool, bool)> cb, int shard)
 {
     if (!cb) return;
-    std::string key = mbox_cache_key(user_id, mailbox_id);
+    std::string key = mbox_cache_key(user_id, mailbox_id, shard);
 
     // 1. 快路径：缓存命中且未过期，同步触发回调
     MailboxCacheEntry cached;
@@ -2940,6 +2799,7 @@ void TraditionalImapsFsm<ConnectionType>::get_mailbox_stats_cached_async(
     //    flight 锁内做，消除"刚释放缓存锁数据才到"的窗口，也无需 cache+flight 二重锁）；
     //    仍 miss/stale → 创建 flight，自己同时是 owner 和第一个 waiter。
     std::shared_ptr<StatsFlight> flight;
+    MailboxCacheEntry recheck;
     {
         std::lock_guard<std::mutex> lk(m_statsFlightsMutex);
         auto it = m_statsFlights.find(key);
@@ -2947,20 +2807,16 @@ void TraditionalImapsFsm<ConnectionType>::get_mailbox_stats_cached_async(
             it->second->waiters.push_back(std::move(cb));
             return;
         }
-        if (m_mailboxStatsCache) {
-            MailboxCacheEntry recheck;
-            bool recheck_stale = false;
-            if (m_mailboxStatsCache->get(key, recheck, recheck_stale) && !recheck_stale) {
-                cb(recheck, true, false);
-                return;
-            }
+        bool recheck_stale = false;
+        if (!m_mailboxStatsCache || !m_mailboxStatsCache->get(key, recheck, recheck_stale) || recheck_stale) {
+            flight = std::make_shared<StatsFlight>();
+            flight->waiters.push_back(std::move(cb));
+            m_statsFlights[key] = flight;
         }
-        flight = std::make_shared<StatsFlight>();
-        flight->waiters.push_back(std::move(cb));
-        m_statsFlights[key] = flight;
     }
+    if (!flight) { cb(recheck, true, false); return; }
 
-    // 3. owner：回源查询链 count → unseen → uidnext，完成后写缓存 + 通知所有等待者
+    // 3. owner：回源查询链 count → unseen，完成后写缓存 + 通知所有等待者
     auto finish = [this, key, flight, had_entry, stale](MailboxCacheEntry entry) {
         if (m_mailboxStatsCache) {
             m_mailboxStatsCache->put(key, entry);
@@ -2982,16 +2838,8 @@ void TraditionalImapsFsm<ConnectionType>::get_mailbox_stats_cached_async(
     repository->get_mailbox_count_async(conn, mailbox_id, user_id,
         [repository, conn, mailbox_id, user_id, finish = std::move(finish)](size_t exists) mutable {
             repository->get_mailbox_unseen_count_async(conn, mailbox_id, user_id,
-                [repository, conn, mailbox_id, user_id, finish = std::move(finish), exists](size_t unseen) mutable {
-                    repository->get_mailbox_uidnext_async(conn, mailbox_id, user_id,
-                        [mailbox_id, finish = std::move(finish), exists, unseen](uint64_t uidnext) mutable {
-                            MailboxCacheEntry entry;
-                            entry.exists = exists;
-                            entry.unseen = unseen;
-                            entry.uidnext = uidnext;
-                            entry.uidvalidity = mailbox_id;
-                            finish(entry);
-                        });
+                [conn, finish = std::move(finish), exists](size_t unseen) {
+                    finish({exists, unseen});
                 });
         });
 }
@@ -3013,11 +2861,32 @@ void TraditionalImapsFsm<ConnectionType>::get_mailbox_unseen_count_async(
 }
 
 template <typename ConnectionType>
-void TraditionalImapsFsm<ConnectionType>::get_mailbox_uidnext_async(
-    std::shared_ptr<ScopedConnection> conn, uint64_t mailbox_id, uint64_t user_id,
-    std::function<void(uint64_t)> cb)
+void TraditionalImapsFsm<ConnectionType>::get_mailbox_uid_state_async(
+    std::shared_ptr<ScopedConnection> conn, uint64_t mailbox_id,
+    repository::IMailboxRepository::UidStateCallback cb)
 {
-    m_mailboxRepository->get_mailbox_uidnext_async(std::move(conn), mailbox_id, user_id, std::move(cb));
+    m_mailboxRepository->get_mailbox_uid_state_async(std::move(conn), mailbox_id, std::move(cb));
+}
+
+template <typename ConnectionType>
+void TraditionalImapsFsm<ConnectionType>::get_mailbox_status_async(
+    std::shared_ptr<ScopedConnection> conn, uint64_t user_id, uint64_t mailbox_id,
+    std::function<void(MailboxCacheEntry, std::optional<ImapUidState>)> cb)
+{
+    // Read the authoritative cursor first, then fresh counts. A new UIDNEXT
+    // coupled with a cached empty mailbox could make clients miss a delivery.
+    auto repository = m_mailboxRepository;
+    repository->get_mailbox_uid_state_async(conn, mailbox_id,
+        [repository, conn, mailbox_id, user_id, cb = std::move(cb)](std::optional<ImapUidState> state) mutable {
+            if (!state || !state->uidvalidity || !state->uidnext) { cb({}, std::nullopt); return; }
+            repository->get_mailbox_count_async(conn, mailbox_id, user_id,
+                [repository, conn, mailbox_id, user_id, state, cb = std::move(cb)](size_t exists) mutable {
+                    repository->get_mailbox_unseen_count_async(conn, mailbox_id, user_id,
+                        [conn, state, exists, cb = std::move(cb)](size_t unseen) {
+                            cb({exists, unseen}, state);
+                        });
+                });
+        });
 }
 
 } // namespace mail_system

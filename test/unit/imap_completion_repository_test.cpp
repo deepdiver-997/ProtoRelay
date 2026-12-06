@@ -151,7 +151,11 @@ void append_success_and_stable_body_key() {
     db->fire_execute(true);
     assert((db->last_query_params() == std::vector<std::string>{params[0], "7", "41"}));
     db->fire_execute(true);
+    assert((db->last_query_params() == std::vector<std::string>{params[0], "7", "41"}));
+    assert(db->last_query_sql().find("imap_mailbox_uid") != std::string::npos && !pool.returns);
+    db->fire_query(rows({{{"uid", "555"}, {"uidvalidity", "7201"}}}));
     assert(calls == 1 && output.ok && output.mail_id == std::stoull(params[0]) && output.body_key == params[2]);
+    assert(output.append_uid && output.append_uid->uid == 555 && output.append_uid->uidvalidity == 7201);
     assert(pool.returns == 1 && storage->removes == 0);
 }
 void append_metadata_failure_cleans_on_worker() {

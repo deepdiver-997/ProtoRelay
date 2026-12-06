@@ -201,10 +201,10 @@ std::string build_imap_list_mailboxes();
 std::string build_imap_get_mailbox_by_name();
 std::string build_imap_get_inbox_id();
 std::string build_imap_get_mailbox_mails();
+std::string build_pop3_get_mailbox_mails();
 std::string build_imap_mailbox_exists_count();
 std::string build_imap_mailbox_unseen_count();
-std::string build_imap_uidnext_advance();   // 原子推进 per-mailbox UIDNEXT 高水位
-std::string build_imap_uidnext_read();      // 读推进后的 UIDNEXT
+std::string build_imap_read_uid_state();    // {mailbox_id}; read-only, ready schema only
 std::string build_imap_update_mail_flag_deleted();
 std::string build_imap_update_mail_flag_starred();
 std::string build_imap_append_mail_metadata();
@@ -213,6 +213,7 @@ std::string build_imap_append_mail_recipient();
 // 实测 Unknown column 'add_time'），列清单以生产为准，与 SMTP 入站路径同款。
 // 参数 {mail_id, mailbox_id, user_id}。
 std::string build_imap_append_mailbox();
+std::string build_imap_lookup_append_uid(); // {mail_id, mailbox_id, user_id}
 // APPEND 失败回滚：逐表显式删，不赌生产 FK 级联。参数 {mail_id}。
 std::string build_delete_mail_by_id();
 std::string build_delete_mail_recipients_by_mail();

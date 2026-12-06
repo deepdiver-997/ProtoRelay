@@ -112,10 +112,124 @@ CREATE TABLE IF NOT EXISTS mail_mailbox (
     INDEX idx_user_id (user_id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='邮件-邮箱关联表';
 
--- 创建系统默认邮箱的存储过程
-DROP PROCEDURE IF EXISTS create_default_mailboxes;
+-- BEGIN shared IMAP UID32 gate table (keep in sync with migration_imap_uid32.sql and the other create_tables script)
+CREATE TABLE IF NOT EXISTS imap_uid_schema (
+    id TINYINT PRIMARY KEY,
+    ready BOOLEAN NOT NULL,
+    next_uidvalidity BIGINT UNSIGNED NOT NULL,
+    CHECK (id = 1 AND ready IN (0, 1) AND next_uidvalidity BETWEEN 1 AND 4294967296
+           AND (ready = 0 OR next_uidvalidity > 1))
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+-- END shared IMAP UID32 gate table
+
+-- BEGIN shared IMAP UID32 data tables (keep in sync with migration_imap_uid32.sql and the other create_tables script)
+CREATE TABLE IF NOT EXISTS imap_mailbox_state (
+    mailbox_id BIGINT PRIMARY KEY,
+    uidvalidity INT UNSIGNED NOT NULL,
+    uidnext INT UNSIGNED NOT NULL,
+    UNIQUE KEY uk_imap_uidvalidity (uidvalidity),
+    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE,
+    CHECK (uidvalidity > 0 AND uidnext > 0)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+CREATE TABLE IF NOT EXISTS imap_mailbox_uid (
+    mail_mailbox_id BIGINT PRIMARY KEY,
+    mailbox_id BIGINT NOT NULL,
+    uid INT UNSIGNED NOT NULL,
+    UNIQUE KEY uk_imap_mailbox_uid (mailbox_id, uid),
+    FOREIGN KEY (mail_mailbox_id) REFERENCES mail_mailbox(id) ON DELETE CASCADE,
+    FOREIGN KEY (mailbox_id) REFERENCES imap_mailbox_state(mailbox_id) ON DELETE CASCADE,
+    CHECK (uid BETWEEN 1 AND 4294967294)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+-- END shared IMAP UID32 data tables
+
+-- BEGIN shared IMAP UID32 triggers (keep in sync with migration_imap_uid32.sql and the other create_tables script)
 DELIMITER //
-CREATE PROCEDURE create_default_mailboxes(IN p_user_id BIGINT)
+CREATE TRIGGER IF NOT EXISTS after_mailbox_insert_imap_uid32
+AFTER INSERT ON mailboxes FOR EACH ROW
+BEGIN
+    DECLARE v_ready BOOLEAN DEFAULT NULL;
+    DECLARE v_epoch BIGINT UNSIGNED DEFAULT NULL;
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_ready = NULL;
+    DECLARE EXIT HANDLER FOR 1062
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'IMAP UIDVALIDITY allocation collision';
+
+    SELECT ready, next_uidvalidity INTO v_ready, v_epoch
+        FROM imap_uid_schema WHERE id = 1 FOR UPDATE;
+    IF NOT (v_ready <=> 1) OR v_epoch IS NULL OR v_epoch <= 1 OR v_epoch > 4294967295 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'IMAP UIDVALIDITY allocator unavailable or exhausted';
+    END IF;
+    IF EXISTS (SELECT 1 FROM imap_mailbox_state WHERE uidvalidity >= v_epoch) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'IMAP UIDVALIDITY cursor is not ahead of live epochs';
+    END IF;
+
+    INSERT INTO imap_mailbox_state (mailbox_id, uidvalidity, uidnext) VALUES (NEW.id, v_epoch, 1);
+    IF ROW_COUNT() <> 1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'IMAP mailbox state was not inserted';
+    END IF;
+    UPDATE imap_uid_schema SET next_uidvalidity = v_epoch + 1 WHERE id = 1;
+    IF ROW_COUNT() <> 1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'IMAP UIDVALIDITY cursor was not advanced';
+    END IF;
+END //
+
+CREATE TRIGGER IF NOT EXISTS after_mail_mailbox_insert_imap_uid32
+AFTER INSERT ON mail_mailbox FOR EACH ROW
+BEGIN
+    DECLARE v_epoch INT UNSIGNED DEFAULT NULL;
+    DECLARE v_uid INT UNSIGNED DEFAULT NULL;
+    DECLARE CONTINUE HANDLER FOR NOT FOUND SET v_uid = NULL;
+    -- A duplicate in the UID map is corruption, not an ignorable duplicate base link.
+    DECLARE EXIT HANDLER FOR 1062
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'IMAP UID allocation collision';
+
+    IF NOT EXISTS (SELECT 1 FROM imap_uid_schema WHERE id = 1 AND ready = 1) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'IMAP UID schema is not ready';
+    END IF;
+    SELECT uidvalidity, uidnext INTO v_epoch, v_uid
+        FROM imap_mailbox_state WHERE mailbox_id = NEW.mailbox_id FOR UPDATE;
+    -- UINT32_MAX stays representable on the wire as UIDNEXT when the mailbox is exhausted.
+    IF v_epoch IS NULL OR v_epoch = 0 OR v_uid IS NULL OR v_uid = 0 OR v_uid >= 4294967295 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'IMAP mailbox UID allocator unavailable or exhausted';
+    END IF;
+    IF EXISTS (SELECT 1 FROM imap_mailbox_uid WHERE mailbox_id = NEW.mailbox_id AND uid >= v_uid) THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'IMAP UIDNEXT is not ahead of live UIDs';
+    END IF;
+
+    INSERT INTO imap_mailbox_uid (mail_mailbox_id, mailbox_id, uid) VALUES (NEW.id, NEW.mailbox_id, v_uid);
+    IF ROW_COUNT() <> 1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'IMAP UID mapping was not inserted';
+    END IF;
+    UPDATE imap_mailbox_state SET uidnext = v_uid + 1 WHERE mailbox_id = NEW.mailbox_id;
+    IF ROW_COUNT() <> 1 THEN
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'IMAP UIDNEXT was not advanced';
+    END IF;
+END //
+DELIMITER ;
+-- END shared IMAP UID32 triggers
+
+-- Publish the gate only for a fresh schema with no legacy mailbox IDs. Existing databases
+-- must use migration_imap_uid32.sql while quiesced. Never replace an existing gate here.
+/*!80000 SET @imap_uid32_saved_stats_expiry = @@SESSION.information_schema_stats_expiry */;
+/*!80000 SET SESSION information_schema_stats_expiry = 0 */;
+INSERT INTO imap_uid_schema (id, ready, next_uidvalidity)
+SELECT 1, 1, 1000000001
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'mailboxes' AND AUTO_INCREMENT = 1
+  AND NOT EXISTS (SELECT 1 FROM mailboxes)
+  AND NOT EXISTS (SELECT 1 FROM mail_mailbox)
+  AND NOT EXISTS (SELECT 1 FROM imap_mailbox_state)
+  AND NOT EXISTS (SELECT 1 FROM imap_mailbox_uid)
+  AND 2 = (SELECT COUNT(*) FROM information_schema.TRIGGERS
+           WHERE TRIGGER_SCHEMA = DATABASE() AND ACTION_TIMING = 'AFTER' AND EVENT_MANIPULATION = 'INSERT'
+             AND ((TRIGGER_NAME = 'after_mailbox_insert_imap_uid32' AND EVENT_OBJECT_TABLE = 'mailboxes')
+               OR (TRIGGER_NAME = 'after_mail_mailbox_insert_imap_uid32' AND EVENT_OBJECT_TABLE = 'mail_mailbox')))
+ON DUPLICATE KEY UPDATE next_uidvalidity = imap_uid_schema.next_uidvalidity;
+/*!80000 SET SESSION information_schema_stats_expiry = @imap_uid32_saved_stats_expiry */;
+
+-- 创建系统默认邮箱的存储过程
+DELIMITER //
+CREATE PROCEDURE IF NOT EXISTS create_default_mailboxes(IN p_user_id BIGINT)
 BEGIN
     -- 创建收件箱
     INSERT INTO mailboxes (user_id, name, is_system, box_type) 
@@ -140,9 +254,8 @@ END //
 DELIMITER ;
 
 -- 创建用户注册后自动创建默认邮箱的触发器
-DROP TRIGGER IF EXISTS after_user_insert;
 DELIMITER //
-CREATE TRIGGER after_user_insert
+CREATE TRIGGER IF NOT EXISTS after_user_insert
 AFTER INSERT ON users
 FOR EACH ROW
 BEGIN

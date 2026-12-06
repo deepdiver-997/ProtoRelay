@@ -33,6 +33,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <regex>
 #include <string>
@@ -49,12 +50,13 @@ namespace mail_system {
 // 共享一份实例——否则一边的写命令失效不了另一边的缓存。
 // 失效语义（三层）：
 //   1. 写命令显式失效——STORE/EXPUNGE/COPY/MOVE/APPEND/DELETE 完成时按
-//      (user, mailbox) 精确失效（flags 变化与删信不推进 uidnext，必须显式）；
+//      (shard, user, mailbox) 精确失效（flags 变化与删信不推进 uidnext，必须显式）；
 //   2. TTL 兜底——跨节点/跨协议（SMTP 投递、POP3 DELE）改库本进程看不到，
 //      靠 TTL 过期回源，新邮件可见性延迟 ≤ TTL；
 //   3. 大列表跳过——超上限的邮箱不缓存（单条可到 MB 级，防 LRU 被撑爆）。
 struct MailboxListEntry {
     std::vector<MailboxMailInfo> mails;
+    uint32_t uidvalidity = 0;
 };
 
 // Holds the fsm engine instead of inheriting pr::FsmBase: dispatch, guard
@@ -182,7 +184,7 @@ public:
     std::shared_ptr<MailboxListCache> get_mailbox_list_cache() const { return m_mailboxListCache; }
 
     // 写命令完成后调用：精确失效 (user, mailbox) 的列表与统计缓存（未注入时空操作）
-    void invalidate_mailbox_list(uint64_t user_id, uint64_t mailbox_id);
+    void invalidate_mailbox_list(uint64_t user_id, uint64_t mailbox_id, int shard = 0);
 
     std::shared_ptr<ScopedConnection> acquire_connection(int shard) {
         auto pool = m_shardRouter ? m_shardRouter->get_db_pool(static_cast<size_t>(shard)) : nullptr;
@@ -309,7 +311,7 @@ public:
     // 本函数在 miss/stale 时自行回源并写回缓存，无需调用方再刷。
     void get_mailbox_stats_cached_async(std::shared_ptr<ScopedConnection> conn,
                                         uint64_t user_id, uint64_t mailbox_id,
-                                        std::function<void(MailboxCacheEntry, bool, bool)> cb);
+                                        std::function<void(MailboxCacheEntry, bool, bool)> cb, int shard = 0);
 
     void get_mailbox_count_async(std::shared_ptr<ScopedConnection> conn,
                                         uint64_t mailbox_id, uint64_t user_id,
@@ -319,9 +321,11 @@ public:
                                                uint64_t mailbox_id, uint64_t user_id,
                                                std::function<void(size_t)> cb);
 
-    void get_mailbox_uidnext_async(std::shared_ptr<ScopedConnection> conn,
-                                          uint64_t mailbox_id, uint64_t user_id,
-                                          std::function<void(uint64_t)> cb);
+    void get_mailbox_uid_state_async(std::shared_ptr<ScopedConnection> conn, uint64_t mailbox_id,
+                                     repository::IMailboxRepository::UidStateCallback cb);
+    void get_mailbox_status_async(std::shared_ptr<ScopedConnection> conn,
+                                  uint64_t user_id, uint64_t mailbox_id,
+                                  std::function<void(MailboxCacheEntry, std::optional<ImapUidState>)> cb);
 
     // 通用 IMAP 响应写回
     void send_untagged(std::shared_ptr<pr::SessionBase<ConnectionType>> session, const std::string& data);
@@ -376,10 +380,11 @@ private:
     void handle_logout(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_select(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_examine(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
+    void select_mailbox(std::shared_ptr<pr::SessionBase<ConnectionType>> session, bool read_only);
     void handle_list(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_status(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_fetch(std::shared_ptr<pr::SessionBase<ConnectionType>> session,
-                      bool is_uid = false);
+                      bool is_uid = false, std::string uid_args = {});
     // 拿到邮件列表后的 FETCH 组装/驱动（DB 慢路径回调与列表缓存快路径共用）。
     // 原为 handle_fetch 回调体内联代码，提取成函数让缓存命中路径零改动复用。
     void fetch_from_mails(std::shared_ptr<pr::SessionBase<ConnectionType>> session,
@@ -411,7 +416,8 @@ private:
                                               std::string body_content);
     static void fetch_finalize(std::shared_ptr<pr::SessionBase<ConnectionType>> session,
                                std::shared_ptr<FetchContext> ctx);
-    void handle_store(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
+    void handle_store(std::shared_ptr<pr::SessionBase<ConnectionType>> session,
+                      std::optional<std::string> uid_args = std::nullopt);
     void handle_expunge(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_close(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_noop(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
@@ -424,12 +430,13 @@ private:
     void handle_lsub(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_append(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_search(std::shared_ptr<pr::SessionBase<ConnectionType>> session,
-                       bool is_uid = false);
+                       bool is_uid = false, std::string uid_args = {});
     void handle_uid(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_starttls(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_copy(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_move(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
-    void handle_copy_move(std::shared_ptr<pr::SessionBase<ConnectionType>> session, bool is_move);
+    void handle_copy_move(std::shared_ptr<pr::SessionBase<ConnectionType>> session, bool is_move,
+                          std::optional<std::string> uid_args = std::nullopt);
     void handle_idle(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_done(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_error(std::shared_ptr<pr::SessionBase<ConnectionType>> session);

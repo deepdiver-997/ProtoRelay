@@ -223,8 +223,10 @@ void delayed_driver_and_mapping_exceptions_finish_once() {
     }
     {
         Fixture f; f.mail->to = {"recipient@local.test"}; f.db->fail_sync_write = 1;
-        f.start(); f.metadata(); assert(f.db->commit_callback && !f.callbacks);
-        f.db->fire_commit(); assert(f.output.success() && f.output.outbox_records.empty());
+        f.start(); f.metadata();
+        assert(f.db->sync_writes == 1 && f.db->rollback_callback && !f.db->commit_callback && !f.callbacks);
+        f.db->fire_rollback();
+        assert(f.callbacks == 1 && !f.output.success() && f.output.transaction == PersistenceTransaction::rolled_back);
     }
     {
         Fixture f; f.db->set_deferred(false); f.db->inline_transactions = true; f.db->throw_after_commit = true;

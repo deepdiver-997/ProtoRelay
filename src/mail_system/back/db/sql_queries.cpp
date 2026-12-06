@@ -144,7 +144,8 @@ std::string build_insert_mailbox_for_recipient(std::uint64_t mail_id,
            "FROM users u "
            "JOIN mailboxes mb ON mb.user_id = u.id AND mb.box_type = 1 "
            "WHERE u.mail_address = '" +
-           (conn ? conn->escape_string(recipient_address) : recipient_address) + "'";
+           (conn ? conn->escape_string(recipient_address) : recipient_address) +
+           "' ON DUPLICATE KEY UPDATE id = mail_mailbox.id";
 }
 
 std::string build_insert_attachments(std::uint64_t mail_id,
@@ -415,7 +416,29 @@ std::string build_imap_get_inbox_id() {
 }
 
 std::string build_imap_get_mailbox_mails() {
-    return "SELECT m.id, COALESCE(mr.sender,'') as sender, COALESCE(mr.recipient,'') as recipient, "
+    // Keep every membership visible to the decoder, even when its UID is
+    // missing. Selecting one recipient by primary key avoids multiplying seqs.
+    return "SELECT mu.uid AS uid, m.id, COALESCE(mr.sender,'') AS sender, COALESCE(mr.recipient,'') AS recipient, "
+           "m.subject, m.body_path, mm.is_starred, mm.is_deleted, mm.is_important, "
+           "COALESCE(mr.status,0) AS status, UNIX_TIMESTAMP(m.send_time) AS send_time "
+           "FROM mail_mailbox mm "
+           "LEFT JOIN mails m ON mm.mail_id = m.id "
+           "LEFT JOIN imap_mailbox_state s ON s.mailbox_id = mm.mailbox_id "
+           "LEFT JOIN imap_uid_schema us ON us.id = 1 AND us.ready = 1 "
+           "LEFT JOIN imap_mailbox_uid mu ON mu.mail_mailbox_id = mm.id AND mu.mailbox_id = mm.mailbox_id "
+           "  AND us.id IS NOT NULL AND s.uidvalidity BETWEEN 1 AND 4294967295 "
+           "  AND s.uidnext BETWEEN 1 AND 4294967295 AND mu.uid < s.uidnext "
+           "LEFT JOIN users u ON u.id = mm.user_id "
+           "LEFT JOIN mail_recipients mr ON mr.id = COALESCE("
+           "  (SELECT MIN(r.id) FROM mail_recipients r WHERE r.mail_id = mm.mail_id AND r.recipient = u.mail_address), "
+           "  (SELECT MIN(r.id) FROM mail_recipients r WHERE r.mail_id = mm.mail_id)) "
+           "WHERE mm.mailbox_id = ? AND mm.user_id = ? "
+           "ORDER BY mu.uid ASC";
+}
+
+std::string build_pop3_get_mailbox_mails() {
+    // Preserve the deployed POP3 ordering by message send time, independent of IMAP.
+    return "SELECT mm.id AS link_id, m.id, COALESCE(mr.sender,'') as sender, COALESCE(mr.recipient,'') as recipient, "
            "m.subject, m.body_path, "
            "mm.is_starred, mm.is_deleted, mm.is_important, "
            "COALESCE(mr.status,0) as status, UNIX_TIMESTAMP(m.send_time) AS send_time "
@@ -438,21 +461,19 @@ std::string build_imap_mailbox_unseen_count() {
            "WHERE mm.mailbox_id = ? AND mm.user_id = ? AND mr.status = 1";
 }
 
-std::string build_imap_uidnext_advance() {
-    // 原子推进 per-mailbox UIDNEXT 高水位（RFC 3501 §2.3.1.1）：
-    //   - 行锁串行化并发读者 → 跨实例安全，不再各自 MAX+1 撞值
-    //   - GREATEST 保证 expunge 掉最大 mail_id 后不回退
-    // 空邮箱时聚合查询仍返回一行 uidnext=1（INSERT...SELECT 兜底建行）。
-    return "INSERT INTO mailbox_uidnext (mailbox_id, uidnext) "
-           "SELECT ?, COALESCE(MAX(mm.mail_id), 0) + 1 "
-           "FROM mail_mailbox mm WHERE mm.mailbox_id = ? "
-           "ON DUPLICATE KEY UPDATE "
-           "  uidnext = GREATEST(uidnext, "
-           "    (SELECT COALESCE(MAX(mm.mail_id), 0) + 1 FROM mail_mailbox mm WHERE mm.mailbox_id = ?))";
+std::string build_imap_read_uid_state() {
+    return "SELECT s.uidvalidity, s.uidnext FROM imap_mailbox_state s "
+           "JOIN imap_uid_schema us ON us.id = 1 AND us.ready = 1 "
+           "WHERE s.mailbox_id = ?";
 }
 
-std::string build_imap_uidnext_read() {
-    return "SELECT uidnext FROM mailbox_uidnext WHERE mailbox_id = ?";
+std::string build_imap_lookup_append_uid() {
+    return "SELECT s.uidvalidity, mu.uid FROM mail_mailbox mm "
+           "JOIN imap_mailbox_uid mu ON mu.mail_mailbox_id = mm.id AND mu.mailbox_id = mm.mailbox_id "
+           "JOIN imap_mailbox_state s ON s.mailbox_id = mm.mailbox_id "
+           "JOIN imap_uid_schema us ON us.id = 1 AND us.ready = 1 "
+           "WHERE mm.mail_id = ? AND mm.mailbox_id = ? AND mm.user_id = ? "
+           "AND s.uidnext BETWEEN 1 AND 4294967295 AND mu.uid < s.uidnext";
 }
 
 std::string build_imap_update_mail_flag_deleted() {

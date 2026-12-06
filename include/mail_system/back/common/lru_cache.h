@@ -14,12 +14,10 @@ using pr::LruCache;
 struct MailboxCacheEntry {
     uint64_t exists = 0;
     uint64_t unseen = 0;
-    uint64_t uidnext = 0;
-    uint64_t uidvalidity = 0;
 };
 
-inline std::string mbox_cache_key(uint64_t user_id, uint64_t mailbox_id) {
-    return std::to_string(user_id) + ":" + std::to_string(mailbox_id);
+inline std::string mbox_cache_key(uint64_t user_id, uint64_t mailbox_id, int shard = 0) {
+    return std::to_string(shard) + ":" + std::to_string(user_id) + ":" + std::to_string(mailbox_id);
 }
 
 struct MailSummary {

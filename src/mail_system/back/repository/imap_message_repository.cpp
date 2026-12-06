@@ -57,18 +57,32 @@ public:
              record.body_key, std::to_string(record.timestamp)},
             [lease, complete = std::move(complete)](bool ok) { if (complete) complete(ok); });
     }
-    void link_mail_async(Lease lease, ImapMailLink link, Complete complete) override {
-        if (!lease || !lease->is_valid()) { if (complete) complete(false); return; }
+    void link_mail_async(Lease lease, ImapMailLink link, LinkComplete complete) override {
+        if (!lease || !lease->is_valid()) { if (complete) complete(false, std::nullopt); return; }
         auto recipient_id = algorithm::get_snowflake_generator().next_id();
-        // Parameters are materialized before moving the link into a callback.
         const std::vector<std::string> params{std::to_string(recipient_id), std::to_string(link.mail_id), link.sender,
                                                link.recipient, std::to_string(link.status)};
         (*lease)->async_execute(db::sql::build_imap_append_mail_recipient(), params,
             [lease, link = std::move(link), complete = std::move(complete)](bool ok) mutable {
-                if (!ok) { if (complete) complete(false); return; }
-                (*lease)->async_execute(db::sql::build_imap_append_mailbox(),
-                    {std::to_string(link.mail_id), std::to_string(link.mailbox_id), std::to_string(link.user_id)},
-                    [lease, complete = std::move(complete)](bool linked) { if (complete) complete(linked); });
+                if (!ok) { if (complete) complete(false, std::nullopt); return; }
+                const std::vector<std::string> membership{std::to_string(link.mail_id), std::to_string(link.mailbox_id),
+                                                          std::to_string(link.user_id)};
+                (*lease)->async_execute(db::sql::build_imap_append_mailbox(), membership,
+                    [lease, membership, complete = std::move(complete)](bool linked) mutable {
+                        if (!complete) return;
+                        if (!linked) { complete(false, std::nullopt); return; }
+                        // The link insert succeeded. A missing or invalid tuple
+                        // only suppresses APPENDUID, not the successful APPEND.
+                        (*lease)->async_query(db::sql::build_imap_lookup_append_uid(), membership,
+                            [lease, complete = std::move(complete)](std::shared_ptr<pr::IDBResult> rows) {
+                                if (rows && rows->get_row_count() == 1) {
+                                    const ImapAppendUid uid{parse_imap_nz_number(rows->get_value(0, "uidvalidity")),
+                                                            parse_imap_nz_number(rows->get_value(0, "uid"))};
+                                    if (uid.uidvalidity && uid.uid) { complete(true, uid); return; }
+                                }
+                                complete(true, std::nullopt);
+                            });
+                    });
             });
     }
     void remove_mail_async(Lease lease, uint64_t id, Complete complete) override {

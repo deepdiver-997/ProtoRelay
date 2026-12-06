@@ -2,6 +2,7 @@
 #include "framework/db/db_pool.h"
 #include "mail_system/back/entities/mailbox.h"
 #include <functional>
+#include <optional>
 #include <vector>
 
 namespace mail_system::repository {
@@ -9,7 +10,6 @@ namespace mail_system::repository {
 // lease across existing protocol/write chains; SQL and result columns belong
 // only to the implementation. Callbacks preserve the underlying connection's
 // inline/deferred behavior, and the lease stays alive until completion.
-// Not-found/error defaults match the established IMAP behavior (0, or UIDNEXT 1).
 class IMailboxRepository {
 public:
     using Lease = std::shared_ptr<pr::ScopedConnection>;
@@ -25,8 +25,10 @@ public:
                                          std::function<void(size_t)>) = 0;
     virtual void get_mailbox_unseen_count_async(Lease, uint64_t mailbox_id, uint64_t user_id,
                                                 std::function<void(size_t)>) = 0;
-    virtual void get_mailbox_uidnext_async(Lease, uint64_t mailbox_id, uint64_t user_id,
-                                           std::function<void(uint64_t)>) = 0;
+    // The caller has resolved the mailbox for the authenticated user. No
+    // result means the authoritative UID namespace is not usable.
+    using UidStateCallback = std::function<void(std::optional<ImapUidState>)>;
+    virtual void get_mailbox_uid_state_async(Lease, uint64_t mailbox_id, UidStateCallback) = 0;
 };
 std::shared_ptr<IMailboxRepository> make_sql_mailbox_repository();
 } // namespace mail_system::repository

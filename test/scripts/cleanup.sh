@@ -41,6 +41,7 @@ if command -v mysql &>/dev/null; then
         # 完全重建所有表（包括 users）
         echo -n "Database (hard reset + re-init)... "
         $MYSQL -e "
+            DROP TABLE IF EXISTS imap_mailbox_uid, imap_mailbox_state, imap_uid_schema;
             DROP TABLE IF EXISTS mail_mailbox, mail_recipients, mail_outbox, attachments, mails, mailboxes, users;
         " 2>/dev/null || true
 
@@ -53,8 +54,8 @@ if command -v mysql &>/dev/null; then
         # 清空非用户表（保留 users 账号）
         echo -n "Database (truncate non-user tables)... "
         $MYSQL -e "
+            DELETE FROM mail_mailbox;
             SET FOREIGN_KEY_CHECKS=0;
-            TRUNCATE TABLE mail_mailbox;
             TRUNCATE TABLE mail_recipients;
             TRUNCATE TABLE mail_outbox;
             TRUNCATE TABLE attachments;

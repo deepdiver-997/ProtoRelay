@@ -79,7 +79,7 @@ struct ImapContext {
     bool mailbox_selected = false;
     std::string selected_mailbox_name;        // 邮箱名称，如 "INBOX"
     uint64_t selected_mailbox_id = 0;         // mailboxes.id
-    uint64_t uid_validity = 0;               // UIDVALIDITY 值
+    uint32_t uid_validity = 0;                 // selected mailbox UIDVALIDITY
     size_t announced_exists = 0;              // 已通过未打标签 EXISTS 宣告的邮件数
                                               // SELECT/EXAMINE 时初始化为当时条数，之后由
                                               // NOOP（增量宣告）与 IDLE 推送共用此基线：
@@ -105,10 +105,6 @@ struct ImapContext {
     // 以 AUTHENTICATE 事件回到 FSM；tag 沿用命令行的（current_tag 未被覆盖）。
     int sasl_plain_state = 0;
     std::string sasl_plain_response;          // 续行原文
-
-    // UID 命令标记（handle_uid 设置，handle_fetch/search 读取）
-    bool is_uid_command = false;
-    std::string uid_overridden_args;          // UID→seq 转换后的命令参数
 
     // APPEND 文字量等待
     bool awaiting_literal = false;            // 等待 APPEND 文字量数据

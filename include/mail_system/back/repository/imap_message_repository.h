@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -25,6 +26,8 @@ class IImapMessageRepository {
 public:
     using Lease = std::shared_ptr<pr::ScopedConnection>;
     using Complete = std::function<void(bool)>;
+    // A committed link can succeed even if its APPENDUID could not be read.
+    using LinkComplete = std::function<void(bool, std::optional<ImapAppendUid>)>;
     using MailComplete = std::function<void(bool, MailboxMailInfo)>;
     using AddressComplete = std::function<void(std::string)>;
     using RecipientsComplete = std::function<void(std::vector<std::string>)>;
@@ -34,7 +37,7 @@ public:
     virtual void get_recipients_async(Lease, uint64_t mail_id, RecipientsComplete) = 0;
     virtual void get_user_address_async(Lease, uint64_t user_id, AddressComplete) = 0;
     virtual void insert_mail_async(Lease, ImapMailRecord, Complete) = 0;
-    virtual void link_mail_async(Lease, ImapMailLink, Complete) = 0;
+    virtual void link_mail_async(Lease, ImapMailLink, LinkComplete) = 0;
     // Best effort across all three tables, even if an earlier deletion fails.
     virtual void remove_mail_async(Lease, uint64_t mail_id, Complete) = 0;
 };
