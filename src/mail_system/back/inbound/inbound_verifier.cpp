@@ -1,4 +1,5 @@
 #include "mail_system/back/inbound/inbound_verifier.h"
+#include "framework/storage/i_read_stream.h"
 #include "mail_system/back/common/logger.h"
 #include "mail_system/back/common/mail_crypto.h"
 #include "mail_system/back/common/lru_cache.h"
@@ -155,6 +156,28 @@ std::vector<std::string> get_header_values(const std::string& raw_headers,
     return values;
 }
 
+// setg only exposes a get area; this adapter never writes into the provider's view.
+class RawMimeReadBuffer : public std::streambuf {
+public:
+    explicit RawMimeReadBuffer(std::string_view raw) {
+        if (!raw.empty()) {
+            auto* begin = const_cast<char*>(raw.data());
+            setg(begin, begin, begin + raw.size());
+        }
+    }
+};
+
+std::string original_headers(std::string_view raw) {
+    for (std::size_t start = 0; start < raw.size();) {
+        const auto newline = raw.find('\n', start);
+        if (newline == std::string_view::npos) break;
+        if (newline == start || (newline == start + 1 && raw[start] == '\r'))
+            return std::string(raw.substr(0, start));
+        start = newline + 1;
+    }
+    return std::string(raw); // Preserve legacy treatment of header-only input.
+}
+
 } // namespace
 
 // ========== InboundVerifier ==========
@@ -242,6 +265,43 @@ void InboundVerifier::verify_all_from_file_async(outbound::IDnsResolver& dns,
                                                  const ServerConfig& config,
                                                  std::function<void(VerificationResult)> cb,
                                                  const SpfResult* precomputed_spf) {
+    verify_all_with_body_hash_async(dns, client_ip, mail_from, helo_domain, raw_headers,
+        [body_path](const std::string& canon, std::string& hash, std::string& error) {
+            std::ifstream body_file(body_path, std::ios::binary);
+            if (!body_file.is_open()) {
+                error = "cannot open DKIM body file: " + body_path;
+                return false;
+            }
+            return outbound::dkim_body_hash_stream(body_file, canon, hash);
+        }, config, std::move(cb), precomputed_spf);
+}
+
+void InboundVerifier::verify_all_from_stream_async(outbound::IDnsResolver& dns,
+                                                    const std::string& client_ip,
+                                                    const std::string& mail_from,
+                                                    const std::string& helo_domain,
+                                                    std::shared_ptr<const pr::IReadStream> raw,
+                                                    const ServerConfig& config,
+                                                    std::function<void(VerificationResult)> cb,
+                                                    const SpfResult* precomputed_spf) {
+    const auto raw_headers = original_headers(raw->view());
+    verify_all_with_body_hash_async(dns, client_ip, mail_from, helo_domain, raw_headers,
+        [raw = std::move(raw)](const std::string& canon, std::string& hash, std::string&) {
+            RawMimeReadBuffer buffer(raw->view());
+            std::istream in(&buffer);
+            return outbound::dkim_body_hash_stream(in, canon, hash);
+        }, config, std::move(cb), precomputed_spf);
+}
+
+void InboundVerifier::verify_all_with_body_hash_async(outbound::IDnsResolver& dns,
+                                                       const std::string& client_ip,
+                                                       const std::string& mail_from,
+                                                       const std::string& helo_domain,
+                                                       const std::string& raw_headers,
+                                                       BodyHash body_hash,
+                                                       const ServerConfig& config,
+                                                       std::function<void(VerificationResult)> cb,
+                                                       const SpfResult* precomputed_spf) {
     auto verifier = std::make_shared<InboundVerifier>(dns);
     auto config_copy = config;
     auto pre = (precomputed_spf ? std::optional<SpfResult>(*precomputed_spf) : std::nullopt);
@@ -266,9 +326,9 @@ void InboundVerifier::verify_all_from_file_async(outbound::IDnsResolver& dns,
         }
     };
 
-    step_dkim = [verifier, vr, step_dmarc, raw_headers, body_path, config_copy]() {
+    step_dkim = [verifier, vr, step_dmarc, raw_headers, body_hash = std::move(body_hash), config_copy]() {
         if (config_copy.inbound_dkim_mode != "off") {
-            verifier->check_dkim_from_file_async(raw_headers, body_path,
+            verifier->check_dkim_with_body_hash_async(raw_headers, body_hash,
                 [vr, step_dmarc](DkimResult dk) mutable { vr->dkim = std::move(dk); step_dmarc(); });
         } else {
             vr->dkim.result = "none"; vr->dkim.reason = "DKIM check disabled";
@@ -1314,9 +1374,9 @@ void InboundVerifier::check_dkim_async(const std::string& raw_headers,
     (*try_sig)(0);
 }
 
-void InboundVerifier::check_dkim_from_file_async(const std::string& raw_headers,
-                                                 const std::string& body_path,
-                                                 std::function<void(DkimResult)> cb) {
+void InboundVerifier::check_dkim_with_body_hash_async(const std::string& raw_headers,
+                                                      BodyHash body_hash,
+                                                      std::function<void(DkimResult)> cb) {
     DkimResult result;
     result.result = "none";
     auto sigs = parse_dkim_signatures(raw_headers);
@@ -1329,7 +1389,7 @@ void InboundVerifier::check_dkim_from_file_async(const std::string& raw_headers,
     }
 
     auto try_sig = std::make_shared<std::function<void(size_t)>>();
-    *try_sig = [this, sigs, raw_headers, body_path, result,
+    *try_sig = [this, sigs, raw_headers, body_hash = std::move(body_hash), result,
                 try_sig, cb = std::move(cb)](size_t idx) mutable {
         if (idx >= sigs.size()) {
             if (result.result == "none") result.result = "fail";
@@ -1345,19 +1405,11 @@ void InboundVerifier::check_dkim_from_file_async(const std::string& raw_headers,
                           sig.signed_headers.size(), sig.body_hash.substr(0, 8));
         if (sig.algorithm != "rsa-sha256") { (*try_sig)(idx + 1); return; }
 
-        std::string computed_bh;
-        {
-            std::ifstream body_file(body_path, std::ios::binary);
-            if (!body_file.is_open()) {
-                if (result.reason.empty()) result.reason = "cannot open DKIM body file: " + body_path;
-                (*try_sig)(idx + 1);
-                return;
-            }
-            if (!outbound::dkim_body_hash_stream(body_file, sig.body_canon, computed_bh)) {
-                if (result.reason.empty()) result.reason = "streaming DKIM body hash failed";
-                (*try_sig)(idx + 1);
-                return;
-            }
+        std::string computed_bh, hash_error;
+        if (!body_hash(sig.body_canon, computed_bh, hash_error)) {
+            if (result.reason.empty()) result.reason = hash_error.empty() ? "streaming DKIM body hash failed" : std::move(hash_error);
+            (*try_sig)(idx + 1);
+            return;
         }
 
         std::string key_domain = sig.selector + "._domainkey." + sig.domain;

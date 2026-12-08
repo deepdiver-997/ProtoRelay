@@ -3,10 +3,12 @@
 // docs/bugfixes/2026-10-18-outbound-result-completion.md。
 #undef NDEBUG
 #include <cassert>
+#include <cstdlib>
 #include <iostream>
 #include "smtp_test_peer.h"
 #include "mail_system/back/mailServer/session/outbound_smtp_session.h"
 #include "framework/net/asio_client_transport.h"
+#include "framework/storage/null_storage_provider.h"
 #include <boost/asio/thread_pool.hpp>
 using namespace mail_system;
 using namespace mail_system::outbound;
@@ -26,6 +28,32 @@ std::unique_ptr<MailDeliveryTask> task(uint64_t id) {
     task->mail_ptr->body = "Subject: outbound\r\n\r\n.payload\r\n";
     return task;
 }
+constexpr char kSplitBodyKey[] = "mail-split-v1/outbound-fixture";
+
+struct ColdStorage : pr::storage::NullStorageProvider {
+    bool read_all(const std::string& key, std::string& out, pr::IoError& error) override {
+        assert(key == kSplitBodyKey);
+        ++reads;
+        if (fail) {
+            out = "partial data must not be sent";
+            error = pr::IoError::retryable("attachment object missing");
+            return false;
+        }
+        out = "Subject: outbound\r\n\r\n.payload\r\n";
+        return true;
+    }
+    unsigned reads = 0;
+    bool fail = false;
+};
+
+std::unique_ptr<MailDeliveryTask> cold_task(uint64_t id, std::shared_ptr<ColdStorage> storage) {
+    auto message = task(id);
+    message->mail_ptr->body.clear();
+    message->mail_ptr->body_path = kSplitBodyKey;
+    message->body_storage = std::move(storage);
+    return message;
+}
+
 std::shared_ptr<OutboundSmtpSession> session(asio::io_context& io, asio::thread_pool& worker, uint16_t port,
                                               asio::io_context* connection_io = nullptr) {
     auto selections = std::make_shared<std::atomic<int>>(0);
@@ -54,9 +82,34 @@ void reuse() {
         assert(result.outcome == smtp::Outcome::Accepted && result.code == 250);
         if (calls == 2) { client->close(); peer->stop(); guard.reset(); }
     });
-    client->submit(task(1)); client->submit(task(2));
+    auto storage = std::make_shared<ColdStorage>();
+    client->submit(task(1)); client->submit(cold_task(2, storage));
     io.run(); connection_guard.reset(); connection_thread.join(); worker.join();
-    assert(calls == 2 && peer->completed == steps.size());
+    assert(calls == 2 && peer->completed == steps.size() && storage->reads == 1);
+}
+void cold_failure(bool with_provider) {
+    asio::io_context io;
+    asio::thread_pool worker(1);
+    auto guard = asio::make_work_guard(io);
+    auto client = std::make_shared<OutboundSmtpSession>(
+        []() -> std::shared_ptr<pr::net::IClientTransport> { std::abort(); },
+        std::make_shared<pr::net::AsioExecutor>(io.get_executor()),
+        [&worker](std::function<void()> job) { asio::post(worker, std::move(job)); },
+        "127.0.0.1", 25, "outbound.test");
+    auto storage = with_provider ? std::make_shared<ColdStorage>() : nullptr;
+    if (storage) storage->fail = true;
+    unsigned calls = 0;
+    asio::steady_timer watchdog(io, std::chrono::seconds(3));
+    watchdog.async_wait([](auto ec) { if (!ec) std::abort(); });
+    client->set_completion_cb([&](uint64_t id, smtp::Result result) {
+        ++calls;
+        assert(id == 17 && result.outcome == smtp::Outcome::TemporaryFailure && result.stage == "payload");
+        assert(result.error == (with_provider ? "attachment object missing" : "mail body storage provider missing"));
+        watchdog.cancel(); client->close(); guard.reset();
+    });
+    client->submit(cold_task(17, storage));
+    io.run(); worker.join();
+    assert(calls == 1 && (!storage || storage->reads == 1));
 }
 void failure(std::vector<Step> commands, smtp::Outcome outcome, int code, std::string stage) {
     asio::io_context io; asio::thread_pool worker(1); auto guard = asio::make_work_guard(io);
@@ -95,6 +148,8 @@ void connect_exhausted() {
 }
 int main() {
     reuse();
+    cold_failure(true);
+    cold_failure(false);
     auto commands = tx(); commands[1].reply = "550 Missing recipient\r\n"; commands.resize(2);
     failure(commands, smtp::Outcome::Rejected, 550, "recipient");
     commands[1].reply = "450 Later\r\n";

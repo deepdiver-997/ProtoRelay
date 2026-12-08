@@ -5,6 +5,7 @@
 #include "mail_system/back/mailServer/outbound_server.h"
 #include "mail_system/back/repository/persistence_repository.h"
 #include "mail_system/back/router/i_shard_router.h"
+#include "mail_system/back/storage/s3_split_mail_provider.h"
 #include "framework/thread_pool/thread_pool_base.h"
 #include "mail_system/back/common/logger.h"
 #include <boost/lockfree/queue.hpp>
@@ -37,6 +38,7 @@ namespace persist_storage {
 struct PersistentQueue::QueueItem {
     std::unique_ptr<mail> mail_data;
     PersistSubmissionTicket ticket;
+    std::optional<size_t> storage_shard;
 };
 struct PersistentQueue::TaskQueue {
     boost::lockfree::queue<QueueItem*, boost::lockfree::capacity<16384>> entries;
@@ -44,6 +46,15 @@ struct PersistentQueue::TaskQueue {
     bool pop(QueueItem*& item) { return entries.pop(item); }
 };
 namespace {
+void log_db_failure(const char* scope, std::uint64_t mail_id, int shard,
+                    const repository::PersistenceDbFailure& failure) {
+    const auto& error = failure.error;
+    LOG_PERSISTENT_QUEUE_WARN("Persistence DB failure scope={} mail_id={} shard={} stage={} backend={} errno={} sqlstate={}",
+                              scope, mail_id, shard, failure.stage,
+                              error.backend == pr::DBErrorBackend::mysql ? "mysql" : "unknown",
+                              error.native_code, error.sqlstate.empty() ? "-" : error.sqlstate);
+}
+
 std::optional<std::uint64_t> query_available_memory_bytes() {
 #ifdef __APPLE__
     mach_port_t host_port = mach_host_self();
@@ -98,7 +109,7 @@ PersistentQueue::~PersistentQueue() {
     drained_.wait(lock, [this] { return inflight_mail_count_.load() == 0; });
 }
 
-SubmitOwnedMailResult PersistentQueue::submit_owned_mail(std::unique_ptr<mail> mail_data) {
+SubmitOwnedMailResult PersistentQueue::submit_owned_mail(std::unique_ptr<mail> mail_data, std::optional<size_t> storage_shard) {
     SubmitOwnedMailResult result;
     result.rejected_mail = std::move(mail_data);
     if (!result.rejected_mail) {
@@ -110,6 +121,8 @@ SubmitOwnedMailResult PersistentQueue::submit_owned_mail(std::unique_ptr<mail> m
         if (is_shutdown()) result.error = "persistent queue is shutdown";
         else if (result.rejected_mail->persist_status != PersistStatus::PENDING)
             result.error = "mail is not pending";
+        else if (!storage_shard && storage::is_split_mail_key(result.rejected_mail->body_path))
+            result.error = "missing split-mail storage shard";
         else should_reject_submission(*result.rejected_mail, result.error);
         if (!result.error.empty()) {
             LOG_PERSISTENT_QUEUE_WARN("Rejected mail_id={} reason={}", result.rejected_mail->id, result.error);
@@ -117,7 +130,7 @@ SubmitOwnedMailResult PersistentQueue::submit_owned_mail(std::unique_ptr<mail> m
         }
         result.ticket.mail_id = result.rejected_mail->id;
         result.ticket.status = result.rejected_mail->persist_status;
-        auto item = std::make_unique<QueueItem>(QueueItem{std::move(result.rejected_mail), result.ticket});
+        auto item = std::make_unique<QueueItem>(QueueItem{std::move(result.rejected_mail), result.ticket, storage_shard});
         // 先预占计数再发布给消费者；满队列直接背压，不自旋等待消费者。
         queued_task_count_.fetch_add(1);
         inflight_mail_count_.fetch_add(1);
@@ -145,6 +158,9 @@ bool PersistentQueue::submit_mails(std::vector<mail*>& mail_list) {
 }
 
 void PersistentQueue::delete_task(const mail& mail_data) {
+    // Split attempts are cleaned by their owner; an ID-only erase cannot tell
+    // whether that ID belongs to a committed row (possibly an older attempt).
+    if (storage::is_split_mail_key(mail_data.body_path)) return;
     // 调用线程快照分片与 id：投递后的工作阶段只持有仓库句柄和普通值，
     // 不解引用调用方（session）的 mail，消除 mail 先释放、任务后执行的竞态。
     const int shard = shard_from_mail(&mail_data);
@@ -171,7 +187,9 @@ void PersistentQueue::delete_multi_tasks(std::vector<mail*>& mail_list) {
     if (mail_list.empty()) return;
     repository::PersistenceEraseRequest request;
     request.shard = shard_from_mail(mail_list.front());
-    for (const auto* message : mail_list) if (message) request.mail_ids.push_back(message->id);
+    for (const auto* message : mail_list)
+        if (message && !storage::is_split_mail_key(message->body_path)) request.mail_ids.push_back(message->id);
+    if (request.mail_ids.empty()) return;
     std::shared_ptr<repository::IPersistenceRepository> persistence_repository;
     { std::lock_guard<std::mutex> lock(submission_mutex_); persistence_repository = repository_; }
     try {
@@ -243,6 +261,8 @@ bool PersistentQueue::process_task() {
     std::unique_ptr<QueueItem> item(raw);
     auto ticket = item->ticket;
     auto message = std::shared_ptr<mail>(std::move(item->mail_data));
+    const bool split = message && storage::is_split_mail_key(message->body_path);
+    const size_t storage_shard = item->storage_shard.value_or(0);
     push_queue_metrics();
     auto once = std::make_shared<std::atomic<bool>>(false);
     auto finish = [this, ticket, message, once](PersistStatus status, std::string error = {}) {
@@ -251,25 +271,44 @@ bool PersistentQueue::process_task() {
         catch (...) { LOG_PERSISTENT_QUEUE_ERROR("Cannot notify persistence observer mail_id={}", ticket.mail_id); }
         finish_task(); // No further queue access: its destructor may now proceed.
     };
-    auto remove_files = [this, message] {
-        try { if (message) cleanup_mail_files(message.get()); }
+    auto remove_files = [this, message, storage_shard] {
+        try { if (message) cleanup_mail_files(*message, storage_shard); }
         catch (...) { LOG_PERSISTENT_QUEUE_WARN("File cleanup exception mail_id={}", message ? message->id : 0); }
     };
     if (!message || is_shutdown()) {
         remove_files(); finish(PersistStatus::CANCELLED, "queue shutdown before persistence started"); return true;
     }
-    const repository::PersistenceRequest request{message, std::move(options)};
+    const repository::PersistenceRequest request{message, std::move(options), [this, ticket] {
+        return ticket.is_cancel_requested() || is_shutdown();
+    }};
     auto received = std::make_shared<std::atomic<bool>>(false);
-    auto complete = [this, request, message, persistence_repository, outbound_snapshot, finish, remove_files, received](repository::PersistenceResult result) mutable {
+    auto complete = [this, request, message, persistence_repository, outbound_snapshot, finish, remove_files, received, split, storage_shard](repository::PersistenceResult result) mutable {
         if (received->exchange(true)) return;
+        if (split && result.disposition == repository::PersistenceDisposition::file_only) {
+            result.disposition = repository::PersistenceDisposition::failed;
+            result.error = "Split-mail persistence requires a database";
+        }
         const bool success = result.success();
         const bool duplicate = result.disposition == repository::PersistenceDisposition::deduplicated;
+        const bool preserve = split && (result.transaction == repository::PersistenceTransaction::commit_uncertain ||
+                                        result.transaction == repository::PersistenceTransaction::rollback_failed);
         message->deduplicated_inbound = duplicate;
+        if (!success && result.db_failure)
+            log_db_failure("primary", message->id, result.source_shard, *result.db_failure);
+        if (!success && preserve) {
+            // No deferred or fallback cleanup when DB references may survive.
+            LOG_PERSISTENT_QUEUE_WARN("Retaining split mail_id={} after unconfirmed transaction: {}",
+                                      message->id, result.error);
+            finish(PersistStatus::FAILED, std::move(result.error));
+            return;
+        }
         try {
-            auto finalize = [this, request, message, persistence_repository, outbound_snapshot, result = std::move(result), finish, remove_files]() mutable {
+            auto finalize = [this, request, message, persistence_repository, outbound_snapshot, result = std::move(result), finish, remove_files, split, storage_shard]() mutable {
                 if (!result.success()) {
-                    try { cleanup_failed_mail(message.get(), persistence_repository); }
-                    catch (...) { remove_files(); }
+                    // The transaction was never started or rolled back; an ID-only
+                    // DELETE could target an older row, not this exclusive key.
+                    if (!split) cleanup_failed_metadata(*message, persistence_repository);
+                    remove_files();
                     finish(PersistStatus::FAILED, std::move(result.error)); return;
                 }
                 // Post-commit failures cannot trigger failed-mail cleanup, revoke a
@@ -278,14 +317,18 @@ bool PersistentQueue::process_task() {
                     if (result.disposition == repository::PersistenceDisposition::deduplicated) remove_files();
                     else if (result.disposition == repository::PersistenceDisposition::committed) {
                         try {
-                            for (const auto& copy : persistence_repository->persist_recipient_copies(request, result.source_shard))
-                                if (!copy.ok) LOG_PERSISTENT_QUEUE_WARN("Recipient copy failed mail_id={} recipient={}: {}", message->id, copy.recipient, copy.error);
+                            for (const auto& copy : persistence_repository->persist_recipient_copies(request, result.source_shard)) {
+                                if (copy.ok) continue;
+                                if (copy.db_failure) log_db_failure("recipient_copy", message->id, copy.shard, *copy.db_failure);
+                                else LOG_PERSISTENT_QUEUE_WARN("Recipient copy failed mail_id={} recipient={}: {}", message->id, copy.recipient, copy.error);
+                            }
                         } catch (...) { LOG_PERSISTENT_QUEUE_WARN("Post-commit recipient copies failed mail_id={}", message->id); }
                         if (outbound_snapshot && outbound::has_external_recipient(*message, request.options.local_domain)) for (const auto& record : result.outbox_records) {
                             auto task = std::make_unique<outbound::MailDeliveryTask>();
                             task->mail_id = record.mail_id; task->record_id = record.id;
                             task->sender = record.sender; task->recipient = record.recipient;
                             task->mail_ptr = std::make_shared<mail>(*message);
+                            if (m_shardRouter) task->body_storage = m_shardRouter->get_storage(storage_shard);
                             task->attempt_count = record.attempt_count; task->max_attempts = record.max_attempts;
                             outbound_snapshot->submit(std::move(task));
                         }
@@ -303,14 +346,20 @@ bool PersistentQueue::process_task() {
     };
     try {
         if (!worker_pool_) throw std::runtime_error("Persistence Worker is unavailable");
-        worker_pool_->post([this, ticket, request, message, persistence_repository, complete, finish, remove_files]() mutable {
+        worker_pool_->post([this, ticket, request, message, persistence_repository, complete, finish, remove_files, split]() mutable {
             if (ticket.is_cancel_requested() || is_shutdown()) {
                 remove_files(); finish(PersistStatus::CANCELLED, "cancelled before persistence started"); return;
             }
             message->persist_status = PersistStatus::PROCESSING;
+            auto on_exception = [&](std::string error) {
+                repository::PersistenceResult result;
+                result.error = std::move(error);
+                if (split) result.transaction = repository::PersistenceTransaction::commit_uncertain;
+                complete(std::move(result));
+            };
             try { persistence_repository->persist_async(request, complete); }
-            catch (const std::exception& error) { repository::PersistenceResult result; result.error = error.what(); complete(std::move(result)); }
-            catch (...) { repository::PersistenceResult result; result.error = "Persistence repository exception"; complete(std::move(result)); }
+            catch (const std::exception& error) { on_exception(error.what()); }
+            catch (...) { on_exception("Persistence repository exception"); }
         });
     } catch (...) { remove_files(); finish(PersistStatus::FAILED, "Cannot schedule persistence"); }
     return true;
@@ -320,48 +369,34 @@ void PersistentQueue::worker_loop() {
     while (process_task()) {}
 }
 
-void PersistentQueue::cleanup_mail_files(mail* mail_data) {
-    if (!mail_data) {
+void PersistentQueue::cleanup_mail_files(const mail& mail_data, size_t storage_shard) {
+    const auto provider = m_shardRouter ? m_shardRouter->get_storage(storage_shard) : nullptr;
+    const bool split = storage::is_split_mail_key(mail_data.body_path);
+    if (split && !provider) {
+        LOG_PERSISTENT_QUEUE_WARN("Cannot clean up split mail_id={} without storage on shard {}", mail_data.id, storage_shard);
         return;
     }
-
-    if (!mail_data->body_path.empty()) {
-        if (m_shardRouter->get_storage(0)) {
+    auto remove = [&](const std::string& key) {
+        if (key.empty()) return;
+        if (provider) {
             pr::IoError error;
-            if (!m_shardRouter->get_storage(0)->remove_object(mail_data->body_path, error)) {
-                LOG_PERSISTENT_QUEUE_WARN("Failed to delete mail body object: {}, error={}",
-                                          mail_data->body_path,
-                                          error.message);
-            }
-        } else if (std::remove(mail_data->body_path.c_str()) != 0) {
-            LOG_PERSISTENT_QUEUE_WARN("Failed to delete mail body file: {}", mail_data->body_path);
+            if (!provider->remove_object(key, error))
+                LOG_PERSISTENT_QUEUE_WARN("Failed to delete mail object: {}, error={}", key, error.message);
+        } else if (std::remove(key.c_str()) != 0) {
+            LOG_PERSISTENT_QUEUE_WARN("Failed to delete mail file: {}", key);
         }
-    }
-
-    for (const auto& attachment : mail_data->attachments) {
-        if (attachment.filepath.empty()) {
-            continue;
-        }
-        if (m_shardRouter->get_storage(0)) {
-            pr::IoError error;
-            if (!m_shardRouter->get_storage(0)->remove_object(attachment.filepath, error)) {
-                LOG_PERSISTENT_QUEUE_WARN("Failed to delete attachment object: {}, error={}",
-                                          attachment.filepath,
-                                          error.message);
-            }
-        } else if (std::remove(attachment.filepath.c_str()) != 0) {
-            LOG_PERSISTENT_QUEUE_WARN("Failed to delete attachment file: {}", attachment.filepath);
-        }
-    }
+    };
+    remove(mail_data.body_path);
+    // The provider owns the manifest and its children. Attachment metadata may
+    // contain references that are not owned by this attempt; do not follow them.
+    if (!split) for (const auto& attachment : mail_data.attachments) remove(attachment.filepath);
 }
 
-void PersistentQueue::cleanup_failed_mail(mail* mail_data, const std::shared_ptr<repository::IPersistenceRepository>& persistence_repository) {
-    if (!mail_data) return;
+void PersistentQueue::cleanup_failed_metadata(const mail& mail_data, const std::shared_ptr<repository::IPersistenceRepository>& persistence_repository) {
     try {
-        const auto result = persistence_repository->erase_metadata({shard_from_mail(mail_data), {mail_data->id}, !mail_data->attachments.empty()});
-        if (!result.ok) LOG_PERSISTENT_QUEUE_WARN("Failed metadata cleanup mail_id={}: {}", mail_data->id, result.error);
-    } catch (...) { LOG_PERSISTENT_QUEUE_WARN("Metadata cleanup exception mail_id={}", mail_data->id); }
-    cleanup_mail_files(mail_data);
+        const auto result = persistence_repository->erase_metadata({shard_from_mail(&mail_data), {mail_data.id}, !mail_data.attachments.empty()});
+        if (!result.ok) LOG_PERSISTENT_QUEUE_WARN("Failed metadata cleanup mail_id={}: {}", mail_data.id, result.error);
+    } catch (...) { LOG_PERSISTENT_QUEUE_WARN("Metadata cleanup exception mail_id={}", mail_data.id); }
 }
 
 bool PersistentQueue::should_reject_submission(const mail& mail_data, std::string& reason) {

@@ -12,6 +12,7 @@ class IMailObjectKeyLayout {
 public:
     virtual ~IMailObjectKeyLayout() = default;
     virtual std::string build_mail_body_key(std::uint64_t mail_id) = 0;
+    virtual std::string build_smtp_mail_body_key(std::uint64_t mail_id) { return build_mail_body_key(mail_id); }
     virtual std::string build_attachment_key(std::uint64_t mail_id,
                                               const std::string& original_filename) = 0;
 };

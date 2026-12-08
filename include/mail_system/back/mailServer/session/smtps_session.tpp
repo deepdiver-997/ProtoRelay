@@ -2,6 +2,7 @@
 
 #include <exception>
 #include "mail_system/back/storage/mail_object_key_layout.h"
+#include "mail_system/back/storage/s3_split_mail_provider.h"
 #include "mail_system/back/mailServer/smtps_server.h"
 #include "mail_system/back/mailServer/outbound/outbound_types.hpp"
 #include "mail_system/back/mailServer/outbound/mx_routing_utils.h"
@@ -301,7 +302,8 @@ void SmtpsSession<ConnectionType>::create_mail_on_data_command() {
         static_cast<size_t>(this->context_.shard_index));
     if (storage_provider) {
         try {
-            this->get_mail()->body_path = mail_system::storage::build_mail_body_key(storage_provider, this->get_mail()->id);
+            auto& layout = dynamic_cast<storage::IMailObjectKeyLayout&>(*storage_provider);
+            this->get_mail()->body_path = layout.build_smtp_mail_body_key(this->get_mail()->id);
         } catch (const std::exception& error) {
             LOG_SESSION_ERROR("Cannot resolve mail body object key: {}", error.what());
             // Match open_write failure: no stream, CANCELLED, and DATA_END
@@ -361,9 +363,14 @@ persist_storage::SubmitOwnedMailResult SmtpsSession<ConnectionType>::submit_mail
         this->get_mail()->attachments.push_back(std::move(att));
     }
 
+    if (!persistent_queue_ && storage::is_split_mail_key(this->get_mail()->body_path)) {
+        result.error = "split-mail publication requires a persistence queue";
+        return result;
+    }
     if (persistent_queue_) {
         auto owned_mail = this->get_mail_ptr();
-        result = persistent_queue_->submit_owned_mail(std::move(owned_mail));
+        result = persistent_queue_->submit_owned_mail(std::move(owned_mail),
+                                                      static_cast<std::size_t>(context_.shard_index));
         if (!result.accepted) {
             this->mail_ = std::move(result.rejected_mail);
             LOG_SESSION_ERROR("Failed to submit mail {} to persistent queue: {}",
@@ -417,6 +424,8 @@ void SmtpsSession<ConnectionType>::transfer_mail_ownership_to_outbound() {
         task->sender = owned->from;
         task->recipient = recipient;
         task->mail_ptr = std::make_shared<mail>(*owned);
+        if (auto router = get_server()->get_shard_router())
+            task->body_storage = router->get_storage(static_cast<size_t>(this->context_.shard_index));
         outbound->submit(std::move(task));
         ++handed;
     }
@@ -499,7 +508,10 @@ void SmtpsSession<ConnectionType>::cleanup_mail_files(mail* mail_ptr) {
         return;
     }
 
-    if (!mail_ptr->body_path.empty()) {
+    // An unfinished split upload owns its cleanup. Do not race its live PUTs with DELETE.
+    const bool split_upload_pending = storage::is_split_mail_key(mail_ptr->body_path) &&
+                                     (!body_writer_ || !body_writer_->committed());
+    if (!mail_ptr->body_path.empty() && !split_upload_pending) {
         if (this->get_server()->m_shardRouter->get_storage(static_cast<size_t>(this->context_.shard_index))) {
             storage::IoError error;
             if (this->get_server()->m_shardRouter->get_storage(static_cast<size_t>(this->context_.shard_index))->remove_object(mail_ptr->body_path, error)) {

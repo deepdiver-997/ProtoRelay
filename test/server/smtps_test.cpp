@@ -124,6 +124,8 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
+        algorithm::initialize_snowflake_generator(config.snowflake_worker_id, config.snowflake_datacenter_id);
+
         // Initialize logger from config so runtime log path/level are respected.
         Logger::get_instance().init(
             config.log_file,

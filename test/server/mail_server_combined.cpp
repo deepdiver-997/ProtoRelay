@@ -136,6 +136,17 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
+        // Both listeners use one process-wide sequence. An omitted identity can
+        // inherit its peer's explicit identity, but two explicit IDs must agree.
+        smtp_config.inherit_snowflake_identity(imap_config);
+        imap_config.inherit_snowflake_identity(smtp_config);
+        if (smtp_config.snowflake_identity() != imap_config.snowflake_identity()) {
+            throw std::runtime_error("Combined server requires matching snowflake_worker_id/"
+                                     "snowflake_datacenter_id values in SMTP and IMAP configs");
+        }
+        algorithm::initialize_snowflake_generator(smtp_config.snowflake_worker_id,
+                                                  smtp_config.snowflake_datacenter_id);
+
         // ================================================================
         // 3. 初始化日志系统（使用 SMTP 配置中的日志设置）
         // ================================================================

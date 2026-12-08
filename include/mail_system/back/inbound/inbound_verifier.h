@@ -4,9 +4,12 @@
 #include "mail_system/back/mailServer/outbound/dns_resolver.h"
 #include <chrono>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace pr { class IReadStream; }
 
 namespace mail_system {
 
@@ -110,7 +113,18 @@ public:
     // 清空共享 DNS 记录缓存（测试隔离 / 手动失效）
     static void clear_dns_cache();
 
-    // 完整校验（body 文件流式版）异步 — 生产 DATA_END 用
+    // Verify a complete RFC 5322 message opened by the shard provider without copying its body.
+    // The caller must handle provider open failure before invoking this method.
+    static void verify_all_from_stream_async(outbound::IDnsResolver& dns,
+                                              const std::string& client_ip,
+                                              const std::string& mail_from,
+                                              const std::string& helo_domain,
+                                              std::shared_ptr<const pr::IReadStream> raw,
+                                              const ServerConfig& config,
+                                              std::function<void(VerificationResult)> cb,
+                                              const SpfResult* precomputed_spf = nullptr);
+
+    // 完整校验（body 文件流式版）异步 — 无 provider 的 legacy 兜底
     static void verify_all_from_file_async(outbound::IDnsResolver& dns,
                                            const std::string& client_ip,
                                            const std::string& mail_from,
@@ -163,9 +177,19 @@ private:
     void check_dkim_async(const std::string& raw_headers,
                           const std::string& raw_body,
                           std::function<void(DkimResult)> cb);
-    void check_dkim_from_file_async(const std::string& raw_headers,
-                                    const std::string& body_path,
-                                    std::function<void(DkimResult)> cb);
+    using BodyHash = std::function<bool(const std::string& canon, std::string& hash, std::string& error)>;
+    void check_dkim_with_body_hash_async(const std::string& raw_headers,
+                                         BodyHash body_hash,
+                                         std::function<void(DkimResult)> cb);
+    static void verify_all_with_body_hash_async(outbound::IDnsResolver& dns,
+                                                 const std::string& client_ip,
+                                                 const std::string& mail_from,
+                                                 const std::string& helo_domain,
+                                                 const std::string& raw_headers,
+                                                 BodyHash body_hash,
+                                                 const ServerConfig& config,
+                                                 std::function<void(VerificationResult)> cb,
+                                                 const SpfResult* precomputed_spf);
 
     // DMARC 验证（同步）
     DmarcResult check_dmarc(const std::string& from_domain,

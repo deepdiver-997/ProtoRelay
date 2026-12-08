@@ -11,6 +11,8 @@
 #include "framework/thread_pool/worker_thread_pool.h"
 #include "mail_system/back/router/static_shard_router.h"
 #include "mail_system/back/storage/local_file_storage_provider.h"
+#include "framework/storage/null_storage_provider.h"
+#include "mail_system/back/storage/mail_object_key_layout.h"
 #include "mock_connection.h"
 #include <condition_variable>
 #include <filesystem>
@@ -58,18 +60,47 @@ struct TestServer : SmtpsServer {
     using SmtpsServer::SmtpsServer;
     void start() override {}
 };
-enum class Scenario { Success, Closed, Timeout };
+struct UnreadableSplitStorage : pr::storage::NullStorageProvider, storage::IMailObjectKeyLayout {
+    std::string build_mail_body_key(std::uint64_t) override { return "mail-split-v1/persist-ack-fixture"; }
+    std::string build_attachment_key(std::uint64_t, const std::string&) override { return {}; }
+    bool read_all(const std::string& key, std::string&, pr::IoError& error) override {
+        assert(key == build_mail_body_key(0));
+        ++reads;
+        error = pr::IoError::retryable("missing attachment part");
+        return false;
+    }
+    bool remove_object(const std::string& key, pr::IoError&) override {
+        assert(key == build_mail_body_key(0));
+        ++removals;
+        return true;
+    }
+    std::atomic<unsigned> reads{0}, removals{0};
+};
+
+enum class Scenario { Success, Closed, Timeout, SplitReadFailure, SplitAfterEnqueue };
 bool run(Scenario scenario) {
     const auto directory = test_support::temp_root() / ("smtp-persist-ack-" + std::to_string(getpid()));
     auto io = std::make_shared<pr::IOThreadPool>(1); io->start();
     auto workers = std::make_shared<GatePool>(); workers->start();
-    auto storage = std::make_shared<storage::LocalFileStorageProvider>((directory / "mail").string(), (directory / "att").string());
+    std::shared_ptr<UnreadableSplitStorage> unreadable;
+    std::shared_ptr<storage::IStorageProvider> storage;
+    if (scenario == Scenario::SplitReadFailure || scenario == Scenario::SplitAfterEnqueue) {
+        unreadable = std::make_shared<UnreadableSplitStorage>();
+        storage = unreadable;
+    } else {
+        storage = std::make_shared<storage::LocalFileStorageProvider>((directory / "mail").string(), (directory / "att").string());
+    }
     auto router = std::make_shared<router::StaticShardRouter>(std::vector<std::pair<std::string,int>>{}, 0,
         std::vector<std::shared_ptr<DBPool>>{}, std::vector<std::shared_ptr<storage::IStorageProvider>>{storage});
     auto queue = std::make_shared<pq::PersistentQueue>(router, workers);
     queue->set_pressure_config({100, 0, 0});
     ServerConfig cfg; cfg.perf_mode = true; cfg.apply_perf_mode(); cfg.use_database = false;
     cfg.inbound_ack_mode = InboundAckMode::AFTER_PERSIST; cfg.inbound_persist_wait_timeout_ms = scenario == Scenario::Timeout ? 30 : 1000;
+    if (unreadable) cfg.inbound_ack_mode = InboundAckMode::AFTER_ENQUEUE;
+    if (scenario == Scenario::SplitReadFailure) {
+        cfg.perf_mode = false;
+        cfg.inbound_dkim_mode = "soft";
+    }
     cfg.log_to_file = false; cfg.log_to_console = false;
     auto server = std::make_shared<TestServer>(cfg, io, workers, router); server->m_persistentQueue = queue;
     auto fsm = std::make_shared<TraditionalSmtpsFsm<MockConnection>>(io, workers, queue, router);
@@ -82,8 +113,30 @@ bool run(Scenario scenario) {
     session->create_mail_on_data_command(); session->parse_smtp_command("Subject: test\r\n\r\nhello\r\n.\r\n");
     const auto body = session->get_mail()->body_path;
     fsm->process_event(session, SmtpsEvent::DATA_END);
+    if (scenario == Scenario::SplitReadFailure) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline && wire->written().empty())
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        assert(wire->written() == "451 Requested action aborted: local processing error\r\n");
+        assert(unreadable->reads == 1 && unreadable->removals == 1);
+        assert(queue->inflight_count() == 0 && server->mails_accepted_total_.load() == 0);
+        finish_session(session);
+        queue->shutdown(); workers->stop(); io->stop();
+        return true;
+    }
     assert(workers->wait_held());
     assert(wire->written().find("250 OK") == std::string::npos);
+    if (scenario == Scenario::SplitAfterEnqueue) {
+        workers->release();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline && wire->written().empty())
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        assert(wire->written().compare(0, 4, "451 ") == 0); // File-only is not a split success.
+        assert(unreadable->reads == 0 && server->mails_accepted_total_.load() == 0);
+        finish_session(session);
+        queue->shutdown(); workers->stop(); io->stop();
+        return true;
+    }
     std::promise<void> probe; auto available = probe.get_future();
     workers->post([&] { probe.set_value(); });
     const bool worker_free = available.wait_for(std::chrono::milliseconds(200)) == std::future_status::ready;
@@ -130,5 +183,7 @@ int main() {
     if (!run(Scenario::Success)) return 1;
     assert(run(Scenario::Closed));
     assert(run(Scenario::Timeout));
-    std::cout << "PASS: after_persist frees worker, waits for completion, handles closed sessions and timeout\n";
+    assert(run(Scenario::SplitReadFailure));
+    assert(run(Scenario::SplitAfterEnqueue));
+    std::cout << "PASS: after_persist waits without blocking workers; split provider read failure rejects before ACK\n";
 }

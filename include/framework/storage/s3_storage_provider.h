@@ -30,6 +30,11 @@ public:
 
     bool ensure_ready(IoError& error) override;
 
+    // Direct, single-object PUT for callers that already own a stable payload buffer.
+    bool put_object(const std::string& key, const char* data, std::size_t size, IoError& error) {
+        return s3_put(key, data, size, error);
+    }
+
     bool append_binary(const std::string& storage_key,
                        const char* data,
                        std::size_t size,

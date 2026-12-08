@@ -155,6 +155,13 @@ endif()
 # Mail object layouts are application adapters, independent of DB and runtime.
 protorelay_module(protorelay_mail_storage src/mail_system/back/storage/mail_object_key_layout.cpp)
 target_link_libraries(protorelay_mail_storage PUBLIC protorelay_storage)
+if(ENABLE_S3_STORAGE)
+    target_sources(protorelay_mail_storage PRIVATE
+        src/mail_system/back/storage/s3_split_mail_provider.cpp
+        src/mail_system/back/storage/s3_upload_batcher.cpp
+        src/mail_system/back/storage/split_mail_format.cpp)
+    target_link_libraries(protorelay_mail_storage PRIVATE OpenSSL::Crypto Threads::Threads)
+endif()
 
 protorelay_module(protorelay_db_mysql
     src/mail_system/back/db/mysql_pool.cpp src/mail_system/back/db/mysql_service.cpp

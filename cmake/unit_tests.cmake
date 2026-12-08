@@ -92,6 +92,8 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
 
     pr_add_unit_test(server_config_test SRCS test/unit/server_config_test.cpp
         LIBS protorelay_storage)
+    pr_add_unit_test(snowflake_generator_test SRCS test/unit/snowflake_generator_test.cpp
+        src/mail_system/back/algorithm/snow.cpp)
 
     pr_add_unit_test(mapped_file_test SRCS test/unit/mapped_file_test.cpp)
 
@@ -167,6 +169,8 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
     target_include_directories(async_db_adapter_test PRIVATE "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/test/unit")
     target_link_libraries(async_db_adapter_test PRIVATE Threads::Threads)
 
+    pr_add_unit_test(mysql_error_snapshot_test SRCS test/unit/mysql_error_snapshot_test.cpp
+        LIBS protorelay_db_mysql)
     pr_add_unit_test(account_authentication_test SRCS test/unit/account_authentication_test.cpp
         LIBS protorelay_mail_core)
     add_executable(mailbox_repository_test
@@ -193,6 +197,13 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
 
     pr_add_unit_test(mail_object_key_layout_test SRCS test/unit/mail_object_key_layout_test.cpp
         LIBS protorelay_mail_storage)
+    if(ENABLE_S3_STORAGE)
+        foreach(_s3_test split_mail_format_test s3_upload_batcher_test)
+            pr_add_unit_test(${_s3_test} SRCS test/unit/${_s3_test}.cpp LIBS protorelay_mail_storage)
+        endforeach()
+        pr_add_unit_test(s3_split_mail_provider_test SRCS test/unit/s3_split_mail_provider_test.cpp
+            LIBS protorelay_mail_storage CURL::libcurl)
+    endif()
 
     add_executable(smtp_client_contract_test
         src/mail_system/back/smtp_client/client_session.cpp test/unit/smtp_client_contract_test.cpp)

@@ -82,6 +82,8 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
+        algorithm::initialize_snowflake_generator(config.snowflake_worker_id, config.snowflake_datacenter_id);
+
         Logger::get_instance().init(
             config.log_file,
             1024 * 1024 * 5,

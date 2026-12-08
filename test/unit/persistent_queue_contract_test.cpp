@@ -6,6 +6,7 @@
 #include "mail_system/back/repository/persistence_repository.h"
 #include "mail_system/back/router/static_shard_router.h"
 #include "framework/thread_pool/thread_pool_base.h"
+#include "framework/storage/null_storage_provider.h"
 #include "mail_system/back/common/logger.h"
 #include "mock_db_pool.h"
 #include "test_temp_dir.h"
@@ -22,6 +23,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -97,24 +99,34 @@ public:
         if (throw_erase) throw std::runtime_error("cleanup failed");
         return {};
     }
-    void complete(PersistenceDisposition disposition, PersistenceTransaction transaction = PersistenceTransaction::not_started) {
+    void complete(PersistenceDisposition disposition, PersistenceTransaction transaction = PersistenceTransaction::not_started,
+                  std::optional<PersistenceDbFailure> db_failure = std::nullopt) {
         auto callback = std::move(pending); assert(callback);
         PersistenceResult result; result.disposition = disposition; result.transaction = transaction;
         if (!result.success()) result.error = "primary failed";
+        result.db_failure = std::move(db_failure);
         callback(std::move(result));
         // The callback cannot synchronously borrow this still-held single slot.
         assert(pool->active);
     }
 };
+class RecordingStorage final : public pr::storage::NullStorageProvider {
+public:
+    std::vector<std::string> removed;
+    bool remove_object(const std::string& key, pr::IoError&) override { removed.push_back(key); return true; }
+};
 struct Fixture {
     std::shared_ptr<Workers> workers = std::make_shared<Workers>();
     std::shared_ptr<FakeRepository> repository = std::make_shared<FakeRepository>();
-    std::shared_ptr<router::StaticShardRouter> router = std::make_shared<router::StaticShardRouter>(
-        std::vector<std::pair<std::string, int>>{}, 0, std::vector<std::shared_ptr<pr::DBPool>>{},
-        std::vector<std::shared_ptr<pr::storage::IStorageProvider>>{});
-    std::unique_ptr<PersistentQueue> queue = std::make_unique<PersistentQueue>(router, workers, repository);
+    std::shared_ptr<router::StaticShardRouter> router;
+    std::unique_ptr<PersistentQueue> queue;
     static inline uint64_t serial = 1000;
-    Fixture() { queue->set_pressure_config({0, 0, 0}); queue->set_local_domain("local.test"); queue->set_max_attempts(17); }
+    explicit Fixture(std::vector<std::shared_ptr<pr::storage::IStorageProvider>> providers = {})
+        : router(std::make_shared<router::StaticShardRouter>(
+            std::vector<std::pair<std::string, int>>{}, 0, std::vector<std::shared_ptr<pr::DBPool>>{}, std::move(providers))),
+          queue(std::make_unique<PersistentQueue>(router, workers, repository)) {
+        queue->set_pressure_config({0, 0, 0}); queue->set_local_domain("local.test"); queue->set_max_attempts(17);
+    }
     ~Fixture() { queue->shutdown(); workers->drain(); queue.reset(); }
     std::unique_ptr<::mail> message(bool body = true) {
         auto value = std::make_unique<::mail>(); value->id = ++serial; value->from = "sender@local.test";
@@ -125,10 +137,18 @@ struct Fixture {
         }
         return value;
     }
-    SubmitOwnedMailResult submit() {
-        auto result = queue->submit_owned_mail(message()); assert(result.accepted);
+    std::unique_ptr<::mail> split_message() {
+        auto value = message(false);
+        value->body_path = "mail-split-v1/" + std::to_string(value->id) + "/attempt";
+        value->attachments.push_back({});
+        value->attachments.back().filepath = "legacy/unowned-attachment";
+        return value;
+    }
+    SubmitOwnedMailResult submit(std::unique_ptr<::mail> value, std::optional<size_t> storage_shard = std::nullopt) {
+        auto result = queue->submit_owned_mail(std::move(value), storage_shard); assert(result.accepted);
         assert(workers->wait_tasks()); workers->drain(); assert(repository->pending); return result;
     }
+    SubmitOwnedMailResult submit() { return submit(message()); }
     void finalize() { assert(workers->wait_tasks()); workers->drain(); }
 };
 void committed_result_survives_cancel_shutdown_and_postcommit_exception() {
@@ -158,6 +178,68 @@ void cleanup_is_deferred_and_keeps_distinct_terminal_outcomes() {
         assert(f.repository->copies == 0 && f.repository->erases == (failed ? 1 : 0));
         assert(std::filesystem::exists(body) == (disposition == PersistenceDisposition::file_only));
         assert(!f.queue->inflight_count()); std::filesystem::remove(body);
+    }
+}
+void split_cleanup_uses_only_the_exclusive_root_on_the_write_shard() {
+    for (bool rejected_post : {false, true}) {
+        for (auto disposition : {PersistenceDisposition::failed, PersistenceDisposition::deduplicated, PersistenceDisposition::file_only}) {
+            auto shard_zero = std::make_shared<RecordingStorage>();
+            auto written = std::make_shared<RecordingStorage>();
+            Fixture f({shard_zero, written});
+            auto submission = f.submit(f.split_message(), 1);
+            const auto root = f.repository->request.message->body_path;
+            f.workers->throw_post = rejected_post;
+            f.repository->complete(disposition, disposition == PersistenceDisposition::failed ?
+                PersistenceTransaction::rolled_back : PersistenceTransaction::not_started);
+            if (!rejected_post) f.finalize();
+            const auto result = submission.ticket.completion->result();
+            const bool duplicate = disposition == PersistenceDisposition::deduplicated;
+            assert(result && result->status == (duplicate ? PersistStatus::SUCCESS : PersistStatus::FAILED));
+            assert(result->deduplicated == duplicate);
+            if (!rejected_post && disposition == PersistenceDisposition::file_only)
+                assert(result->error == "Split-mail persistence requires a database");
+            assert(shard_zero->removed.empty() && written->removed == std::vector<std::string>{root});
+            assert(!f.repository->erases && !f.repository->copies && !f.queue->inflight_count());
+        }
+    }
+    auto written = std::make_shared<RecordingStorage>();
+    Fixture f({nullptr, written});
+    auto rejected = f.queue->submit_owned_mail(f.split_message());
+    assert(!rejected.accepted && rejected.rejected_mail && written->removed.empty());
+    const auto root = rejected.rejected_mail->body_path;
+    auto accepted = f.queue->submit_owned_mail(std::move(rejected.rejected_mail), 1);
+    assert(accepted.accepted && f.workers->wait_tasks());
+    accepted.ticket.request_cancel(); f.workers->drain();
+    assert(accepted.ticket.status == PersistStatus::CANCELLED && written->removed == std::vector<std::string>{root});
+    assert(!f.repository->persists && !f.repository->erases);
+}
+void uncertain_split_commit_never_erases_objects_or_rows() {
+    for (auto transaction : {PersistenceTransaction::commit_uncertain, PersistenceTransaction::rollback_failed,
+                             PersistenceTransaction::committed}) {
+        auto shard_zero = std::make_shared<RecordingStorage>();
+        auto written = std::make_shared<RecordingStorage>();
+        Fixture f({shard_zero, written});
+        auto submission = f.submit(f.split_message(), 1);
+        const bool committed = transaction == PersistenceTransaction::committed;
+        submission.ticket.request_cancel();
+        f.workers->throw_post = !committed;
+        std::optional<PersistenceDbFailure> diagnostic;
+        if (!committed) {
+            diagnostic = PersistenceDbFailure{"commit", {pr::DBErrorBackend::mysql, 2013, "HY000"}};
+        }
+        f.repository->complete(committed ? PersistenceDisposition::committed : PersistenceDisposition::failed,
+                               transaction, std::move(diagnostic));
+        if (committed) f.finalize();
+        f.workers->throw_post = false;
+        auto message = std::make_unique<mail>(*f.repository->request.message);
+        f.queue->delete_task(*message);
+        std::vector<mail*> mails{message.get()}; f.queue->delete_multi_tasks(mails);
+        f.workers->drain();
+        const auto result = submission.ticket.completion->result();
+        assert(result && result->status == (committed ? PersistStatus::SUCCESS : PersistStatus::FAILED));
+        if (!committed) assert(result->error == "primary failed");
+        assert(shard_zero->removed.empty() && written->removed.empty() && !f.repository->erases);
+        assert(f.repository->copies == (committed ? 1 : 0) && !f.queue->inflight_count());
     }
 }
 void snapshots_and_repository_replacement_do_not_change_inflight_work() {
@@ -242,6 +324,7 @@ void fixed_capacity_admission_fails_without_waiting_for_consumer() {
 int main() {
     Logger::get_instance().set_handler({});
     committed_result_survives_cancel_shutdown_and_postcommit_exception(); cleanup_is_deferred_and_keeps_distinct_terminal_outcomes();
+    split_cleanup_uses_only_the_exclusive_root_on_the_write_shard(); uncertain_split_commit_never_erases_objects_or_rows();
     snapshots_and_repository_replacement_do_not_change_inflight_work(); cancellation_pressure_and_scheduling_exceptions_finish_once();
     fixed_capacity_admission_fails_without_waiting_for_consumer();
     std::cout << "PersistentQueue contracts passed\n";

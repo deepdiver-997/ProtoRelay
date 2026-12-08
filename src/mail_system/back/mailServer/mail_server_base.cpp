@@ -28,12 +28,19 @@ void MailServerBase::increment_mails_accepted() {
 
 bool MailServerBase::reload_config(const std::string& filename) {
     m_configFilePath = filename;
-    Config replacement = *std::atomic_load(&m_config);
+    const auto current = std::atomic_load(&m_config);
+    Config replacement = *current;
     try {
         if (!replacement.loadFromFile(filename) || !validate_reload_structure(replacement)) return false;
+        // A combined listener may have inherited the peer's explicit startup identity.
+        if (!current->snowflake_identity_explicit) replacement.inherit_snowflake_identity(*current);
+        if (replacement.snowflake_identity() != current->snowflake_identity()) {
+            LOG_SERVER_WARN("Config reload rejected: snowflake_worker_id/snowflake_datacenter_id "
+                            "are startup-only; requires restart");
+            return false;
+        }
         replacement.storage.local.runtime_config.validate();
-        if (replacement.storage.local.runtime_config !=
-            std::atomic_load(&m_config)->storage.local.runtime_config) {
+        if (replacement.storage.local.runtime_config != current->storage.local.runtime_config) {
             LOG_SERVER_WARN("Config reload rejected: storage.local commit_mode/commit_threads/"
                             "max_pending_commits/max_pending_commit_bytes are startup-only; requires restart");
             return false;

@@ -7,6 +7,8 @@
 #include <string>
 #include <memory>
 
+namespace pr::storage { class IStorageProvider; }
+
 namespace mail_system {
 namespace outbound {
 
@@ -33,6 +35,8 @@ struct MailDeliveryTask {
     std::string sender;
     std::string recipient;
     std::shared_ptr<struct mail> mail_ptr;
+    // The shard that owns body_path; MX sessions can carry tasks from different shards.
+    std::shared_ptr<pr::storage::IStorageProvider> body_storage;
     int attempt_count = 0;
     int max_attempts = 8;
     Clock::time_point created_at = Clock::now();

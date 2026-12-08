@@ -3,8 +3,7 @@
 #include "mail_system/back/mailServer/outbound/dns_resolver.h"
 #include "mail_system/back/common/logger.h"
 #include "framework/metrics_server.h"
-#include <fstream>
-#include <sstream>
+#include <exception>
 
 namespace mail_system::outbound {
 OutboundSmtpSession::OutboundSmtpSession(smtp::TransportProvider transports, std::shared_ptr<pr::net::IExecutor> executor, WorkerPost worker,
@@ -52,16 +51,16 @@ void OutboundSmtpSession::prepare() {
     auto mail = task_->mail_ptr;
     auto config = config_;
     const auto mail_id = task_->mail_id;
-    worker_post_([self, mail, config, mail_id] {
+    auto storage = task_->body_storage;
+    worker_post_([self, mail, config, mail_id, storage = std::move(storage)] {
         std::string raw, error;
-        if (!mail) error = "mail payload missing";
-        else if (!mail->body.empty()) raw = mail->body;
-        else {
-            std::ifstream file(mail->body_path, std::ios::binary);
-            if (!file) error = "cannot open mail body";
-            else { std::ostringstream stream; stream << file.rdbuf(); raw = stream.str(); }
+        try {
+            if (!mail) error = "mail metadata missing";
+            else if (!mail->body.empty()) raw = mail->body;
+            else read_mail_raw_payload(mail->body_path, raw, storage.get(), &error);
+        } catch (const std::exception& e) {
+            error = std::string("cannot read mail body: ") + e.what();
         }
-        if (raw.empty() && error.empty()) error = "empty mail body";
         if (error.empty()) {
             std::string signing_error;
             raw = sign_payload_if_dkim(raw, config, &signing_error);

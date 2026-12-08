@@ -25,6 +25,8 @@
 #include "mail_system/back/storage/null_storage_provider.h"
 #ifdef ENABLE_S3_STORAGE
 #include "mail_system/back/storage/s3_storage_provider.h"
+#include "mail_system/back/storage/s3_split_mail_provider.h"
+#include "mail_system/back/storage/s3_upload_batcher.h"
 #endif
 #ifdef HAVE_MARIADB
 #include "mail_system/back/db/mariadb_pool.h"
@@ -72,6 +74,10 @@ void ShutdownScope::shutdown() {
     // shared runtimes needed by an already accepted commit's completion.
     for (auto& server : servers_) server.request_stop();
     for (auto& server : servers_) server.quiesce();
+#ifdef ENABLE_S3_STORAGE
+    for (const auto& resources : resources_)
+        if (resources.s3_uploads) resources.s3_uploads->close();
+#endif
     std::unordered_set<pr::LocalStorageRuntime*> storage_seen;
     for (const auto& resources : resources_)
         if (resources.local_storage_runtime)
@@ -160,6 +166,16 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
 
     // ---- 2. 主 DB 池 ----
     auto main_db_pool = build_main_db_pool(config, out.io_pool);
+    if (config.storage.s3.split_smtp_attachments) {
+        const auto& router = config.router_config;
+        if (config.storage.provider != "s3" || !main_db_pool ||
+            config.db_pool_config.achieve != "mysql" ||
+            config.inbound_ack_mode != InboundAckMode::AFTER_PERSIST || router.shard_count != 1 ||
+            (!router.shards.empty() && (!router.shards.front().storage_root.empty() ||
+                                        !router.shards.front().db_config_file.empty()))) {
+            throw std::invalid_argument("S3 SMTP split writes require S3, a main MySQL DB, after_persist, and a single shard without overrides");
+        }
+    }
     if (!main_db_pool) {
         main_db_pool = std::make_shared<NullDBPool>();
         LOG_SERVER_INFO("Null database pool created");
@@ -183,6 +199,9 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
     // 纯 DI 红利：装配此刻 worker 池已就绪，直接捕获 shared_ptr，
     // 不再需要原 pr::ServerBase 版本的"惰性取池"间接层。
     const auto& sc = config.storage;
+#ifdef ENABLE_S3_STORAGE
+    const auto s3 = std::dynamic_pointer_cast<storage::S3StorageProvider>(main_storage);
+#endif
     if (sc.provider == "s3" || sc.provider == "hdfs_web") {
         auto worker = out.worker_pool;
         main_storage = std::make_shared<storage::AsyncStorageProvider>(
@@ -192,6 +211,21 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
                 else task();
             });
     }
+
+#ifdef ENABLE_S3_STORAGE
+    if (s3) {
+        if (sc.s3.split_smtp_attachments) {
+            storage::S3UploadBatcher::Limits limits;
+            limits.max_active_uploads = sc.s3.split_upload_concurrency;
+            out.s3_uploads = std::make_shared<storage::S3UploadBatcher>(limits);
+        }
+        main_storage = std::make_shared<storage::S3SplitMailProvider>(
+            std::move(main_storage),
+            [s3](const std::string& key, std::string_view bytes, pr::IoError& error) {
+                return s3->put_object(key, bytes.data(), bytes.size(), error);
+            }, out.s3_uploads, sc.s3.max_write_buffer_bytes);
+    }
+#endif
 
     // ---- 4. Shard Router ----
     auto& rc = config.router_config;

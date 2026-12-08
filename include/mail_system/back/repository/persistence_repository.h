@@ -1,9 +1,11 @@
 #pragma once
+#include "framework/db/db_error.h"
 #include "mail_system/back/entities/mail.h"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,9 +21,13 @@ struct PersistenceOptions {
 struct PersistenceRequest {
     std::shared_ptr<const ::mail> message;
     PersistenceOptions options;
+    // Checked only between attempts; cannot cancel a transaction already in progress.
+    std::function<bool()> retry_cancelled = {};
 };
 enum class PersistenceDisposition { failed, committed, file_only, deduplicated };
-enum class PersistenceTransaction { not_started, committed, rolled_back, rollback_failed };
+// commit_uncertain: COMMIT was attempted, but a durable row for this exact
+// split-mail key could not be confirmed. The caller must not erase anything.
+enum class PersistenceTransaction { not_started, committed, rolled_back, rollback_failed, commit_uncertain };
 // The persistence boundary returns records, not mutable output pointers or an
 // OutboundServer dependency. Records are publishable only after commit.
 struct PersistedOutboxRecord {
@@ -29,12 +35,18 @@ struct PersistedOutboxRecord {
     std::string sender, recipient, body_path;
     int attempt_count = 0, max_attempts = 8;
 };
+// Server-side diagnostic for the failed operation, independent of cleanup.
+struct PersistenceDbFailure {
+    std::string stage;
+    pr::DBErrorSnapshot error;
+};
 struct PersistenceResult {
     PersistenceDisposition disposition = PersistenceDisposition::failed;
     PersistenceTransaction transaction = PersistenceTransaction::not_started;
     int source_shard = 0;
     std::string error;
     std::vector<PersistedOutboxRecord> outbox_records;
+    std::optional<PersistenceDbFailure> db_failure = std::nullopt;
     bool success() const { return disposition != PersistenceDisposition::failed; }
 };
 struct RecipientPersistenceResult {
@@ -43,6 +55,7 @@ struct RecipientPersistenceResult {
     bool ok = false;
     PersistenceTransaction transaction = PersistenceTransaction::not_started;
     std::string error;
+    std::optional<PersistenceDbFailure> db_failure = std::nullopt;
 };
 struct PersistenceEraseRequest {
     int shard = 0;

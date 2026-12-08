@@ -173,6 +173,39 @@ void reload_startup_only() {
            resources.local_storage_runtime->config());
 }
 
+void reload_preserves_snowflake_identity() {
+    auto config = configuration("snowflake-reload");
+    config.snowflake_worker_id = 17;
+    config.snowflake_datacenter_id = 31;
+    config.snowflake_identity_explicit = true;
+    bootstrap::ShutdownScope shutdown;
+    auto resources = bootstrap::assemble(config);
+    shutdown.add_resources(resources);
+    TestServer explicit_server(config, resources.io_pool, resources.worker_pool, resources.shard_router);
+    auto inherited = configuration("snowflake-inherited");
+    inherited.inherit_snowflake_identity(config);
+    TestServer inherited_server(inherited, resources.io_pool, resources.worker_pool, resources.shard_router);
+
+    const auto path = test_support::temp_path("snowflake-reload.json");
+    auto write = [&](const nlohmann::json& json) {
+        std::ofstream output(path);
+        output << json;
+    };
+    const auto original = explicit_server.config_snapshot();
+    write({{"snowflake_worker_id", 17}, {"snowflake_datacenter_id", 30}});
+    assert(!explicit_server.reload_config(path));
+    assert(!inherited_server.reload_config(path));
+    write({{"log_level", "debug"}});
+    assert(!explicit_server.reload_config(path));
+    assert(explicit_server.config_snapshot() == original);
+    assert(inherited_server.reload_config(path));
+    assert(std::atomic_load(&inherited_server.m_config)->snowflake_identity() == config.snowflake_identity());
+    write({{"snowflake_worker_id", 17}, {"snowflake_datacenter_id", 31}, {"log_level", "debug"}});
+    assert(explicit_server.reload_config(path));
+    assert(explicit_server.config_snapshot()->log_level == "debug");
+    assert(std::atomic_load(&explicit_server.m_config)->snowflake_identity() == config.snowflake_identity());
+}
+
 void metrics_are_per_exporter_and_deduplicated() {
     auto config = configuration("metrics", true);
     bootstrap::ShutdownScope shutdown;
@@ -295,6 +328,7 @@ void shutdown_keeps_completion_executor_alive(bool fail_startup) {
 int main() {
     assemble_sharing_and_isolation();
     reload_startup_only();
+    reload_preserves_snowflake_identity();
     metrics_are_per_exporter_and_deduplicated();
     shutdown_keeps_completion_executor_alive(false);
     shutdown_keeps_completion_executor_alive(true);

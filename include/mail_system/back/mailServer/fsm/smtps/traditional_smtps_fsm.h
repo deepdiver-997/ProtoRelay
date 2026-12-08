@@ -28,12 +28,14 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 namespace mail_system {
 
+struct ServerConfig;
 template <typename ConnectionType>
 class SmtpsSession;  // 前向声明
 
@@ -172,12 +174,14 @@ private:
 
     // 在只读视图上做 MIME 预解析并写 sidecar。static：回调里无 this 可用。
     static void parse_and_save_mime_tree(std::shared_ptr<pr::SessionBase<ConnectionType>> session,
-                                         std::unique_ptr<pr::IReadStream> body_read);
+                                         std::string_view raw);
 
     // MIME 预解析之后的收尾：入站校验（可选异步）→ 入队 + 250/451。
     static void finish_data_end_after_read(
         std::shared_ptr<pr::SessionBase<ConnectionType>> session,
-        std::shared_ptr<typename Engine::Transition> transition);
+        std::shared_ptr<typename Engine::Transition> transition,
+        std::shared_ptr<const ServerConfig> cfg,
+        std::shared_ptr<const pr::IReadStream> raw = {});
     void handle_wait_quit_quit(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_timeout(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_error(std::shared_ptr<pr::SessionBase<ConnectionType>> session);

@@ -4,6 +4,7 @@
 #include <exception>
 #include "framework/server_base.h"   // config_snapshot() 的完整类型（idle_poll_interval_ms）
 #include "mail_system/back/storage/mail_object_key_layout.h"
+#include "mail_system/back/storage/s3_split_mail_provider.h"
 #include "mail_system/back/mailServer/imaps_server.h"
 #include "mail_system/back/mailServer/idle_push_registry.h"
 #include "mail_system/back/mailServer/fsm/imaps/imap_utils.h"
@@ -984,6 +985,7 @@ struct TraditionalImapsFsm<ConnectionType>::FetchContext {
     std::shared_ptr<storage::IStorageProvider> provider;
     std::string cur_body_path;        // 供异步回调里的日志
     bool struct_sidecar_hit = false;
+    bool split_read_failed = false;
     MimePart struct_tree;
 
     bool want_uid = false, want_flags = false, want_internaldate = false;
@@ -1173,12 +1175,21 @@ bool TraditionalImapsFsm<ConnectionType>::fetch_after_size(
                 if (!ok) {
                     LOG_FILE_IO_ERROR("Failed to read mail body {}: {}",
                                       ctx->cur_body_path, error.message);
+                    if (storage::is_split_mail_key(ctx->cur_body_path)) {
+                        ctx->split_read_failed = true;
+                        fetch_continue(session, ctx, alive);
+                        return;
+                    }
                     data.clear();
                 }
                 fetch_complete_mail_with_body(*ctx, std::move(data));
                 fetch_continue(session, ctx, alive);   // inline→外层循环续；deferred→驱动下一封
             });
         return true;
+    }
+    if (need_body && storage::is_split_mail_key(mail_info.body_path)) {
+        ctx->split_read_failed = true;
+        return false;
     }
     std::string body = need_body ? fetch_read_local_body(mail_info.body_path) : std::string();
     fetch_complete_mail_with_body(*ctx, std::move(body));
@@ -1208,7 +1219,7 @@ void TraditionalImapsFsm<ConnectionType>::fetch_drive(
     std::shared_ptr<FetchContext> ctx)
 {
     for (;;) {
-        if (!ctx->advance()) {
+        if (ctx->split_read_failed || !ctx->advance()) {
             fetch_finalize(session, ctx);
             return;
         }
@@ -1241,6 +1252,11 @@ void TraditionalImapsFsm<ConnectionType>::fetch_drive(
                         if (!ok) {
                             LOG_FILE_IO_ERROR("RFC822.SIZE lookup failed for {}: {}",
                                               ctx->cur_body_path, error.message);
+                            if (storage::is_split_mail_key(ctx->cur_body_path)) {
+                                ctx->split_read_failed = true;
+                                fetch_continue(session, ctx, alive);
+                                return;
+                            }
                             sz = 0;
                         }
                         ctx->cur += "RFC822.SIZE " + std::to_string(sz) + " ";
@@ -1250,6 +1266,10 @@ void TraditionalImapsFsm<ConnectionType>::fetch_drive(
                     });
                 if (alive->exchange(false)) return;   // deferred：回调会 fetch_continue 驱动
                 continue;                             // inline：本封已完成，下一封
+            }
+            if (storage::is_split_mail_key(mail_info.body_path)) {
+                ctx->split_read_failed = true;
+                continue;
             }
             std::uint64_t sz = 0;
             if (!mail_info.body_path.empty()) {
@@ -1273,7 +1293,7 @@ void TraditionalImapsFsm<ConnectionType>::fetch_finalize(
     std::shared_ptr<FetchContext> ctx)
 {
     std::string response = std::move(ctx->response);
-    response += ctx->tag + " OK FETCH completed\r\n";
+    response += ctx->tag + (ctx->split_read_failed ? " NO Mail data unavailable\r\n" : " OK FETCH completed\r\n");
 
     session->do_async_write(response,
         [](std::shared_ptr<pr::SessionBase<ConnectionType>> s, const std::error_code& ec) {

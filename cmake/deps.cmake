@@ -342,7 +342,11 @@ if(ENABLE_HDFS_WEB_STORAGE)
 endif()
 if(ENABLE_S3_STORAGE)
     add_compile_definitions(ENABLE_S3_STORAGE=1)
-    list(APPEND COMMON_SRCS src/framework/storage/s3_storage_provider.cpp)
+    list(APPEND COMMON_SRCS
+        src/framework/storage/s3_storage_provider.cpp
+        src/mail_system/back/storage/s3_split_mail_provider.cpp
+        src/mail_system/back/storage/s3_upload_batcher.cpp
+        src/mail_system/back/storage/split_mail_format.cpp)
 endif()
 if(HAVE_MARIADB)
     list(APPEND COMMON_SRCS

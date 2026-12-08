@@ -5,15 +5,27 @@
 namespace mail_system {
 namespace algorithm {
 
+namespace {
+
+void validate_identity(int64_t worker_id, int64_t datacenter_id) {
+    if (worker_id < 0 || worker_id > SnowflakeGenerator::MAX_ID)
+        throw std::invalid_argument("snowflake_worker_id must be an integer in 0..31");
+    if (datacenter_id < 0 || datacenter_id > SnowflakeGenerator::MAX_ID)
+        throw std::invalid_argument("snowflake_datacenter_id must be an integer in 0..31");
+}
+
+SnowflakeGenerator& process_generator(uint16_t worker_id, uint16_t datacenter_id) {
+    // Function-local static initialization serializes the first use; the
+    // published generator and its identity then remain fixed until process exit.
+    static SnowflakeGenerator generator(worker_id, datacenter_id);
+    return generator;
+}
+
+} // namespace
+
 SnowflakeGenerator::SnowflakeGenerator(uint16_t worker_id, uint16_t datacenter_id)
-    : m_worker_id(worker_id & MAX_WORKER_ID)
-    , m_datacenter_id(datacenter_id & MAX_DATACENTER_ID) {
-    if (worker_id > MAX_WORKER_ID) {
-        throw std::invalid_argument("worker_id can't be greater than " + std::to_string(MAX_WORKER_ID));
-    }
-    if (datacenter_id > MAX_DATACENTER_ID) {
-        throw std::invalid_argument("datacenter_id can't be greater than " + std::to_string(MAX_DATACENTER_ID));
-    }
+    : m_worker_id(worker_id), m_datacenter_id(datacenter_id) {
+    validate_identity(worker_id, datacenter_id);
 }
 
 int64_t SnowflakeGenerator::current_millis() const {
@@ -64,10 +76,24 @@ int64_t SnowflakeGenerator::next_id() {
     return id;
 }
 
-// 全局默认生成器实现
-SnowflakeGenerator& get_snowflake_generator(uint16_t worker_id, uint16_t datacenter_id) {
-    static SnowflakeGenerator generator(worker_id, datacenter_id);
+SnowflakeGenerator& initialize_snowflake_generator(int64_t worker_id, int64_t datacenter_id) {
+    validate_identity(worker_id, datacenter_id);
+    auto& generator = process_generator(static_cast<uint16_t>(worker_id),
+                                        static_cast<uint16_t>(datacenter_id));
+    if (generator.worker_id() != worker_id || generator.datacenter_id() != datacenter_id) {
+        throw std::logic_error("Snowflake process identity already initialized to (" +
+            std::to_string(generator.worker_id()) + ", " + std::to_string(generator.datacenter_id()) +
+            "); cannot use (" + std::to_string(worker_id) + ", " + std::to_string(datacenter_id) + ")");
+    }
     return generator;
+}
+
+SnowflakeGenerator& get_snowflake_generator() {
+    return process_generator(0, 0);
+}
+
+SnowflakeGenerator& get_snowflake_generator(int64_t worker_id, int64_t datacenter_id) {
+    return initialize_snowflake_generator(worker_id, datacenter_id);
 }
 
 } // namespace algorithm

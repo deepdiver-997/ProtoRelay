@@ -11,6 +11,7 @@
 
 #include "mail_system/back/inbound/inbound_verifier.h"
 #include "mail_system/back/common/mail_crypto.h"
+#include "framework/storage/i_read_stream.h"
 #include "framework/server_config.h"
 #include "mock_dns_resolver.h"
 
@@ -623,6 +624,27 @@ static void test_dkim_qq_fixture() {
         std::string bad_bh = sha256_base64(bad_canon);
         check("bh changed", bad_bh != body_hash);
     }
+
+    TEST("verify complete MIME from provider stream");
+    ServerConfig cfg;
+    cfg.inbound_spf_mode = cfg.inbound_dmarc_mode = "off";
+    cfg.inbound_dkim_mode = "soft";
+    for (const bool tampered : {false, true}) {
+        InboundVerifier::clear_dns_cache();
+        MockDnsResolver dns;
+        dns.set_mode(MockDnsResolver::Mode::Manual);
+        const std::string selector = "s201512._domainkey.qq.com";
+        dns.set_txt(selector, {"v=DKIM1; k=rsa; p=" + pubkey_b64});
+        std::optional<VerificationResult> actual;
+        InboundVerifier::verify_all_from_stream_async(dns, "127.0.0.1", "sender@qq.com", "qq.com",
+            std::make_shared<pr::BufferedReadStream>(raw_headers + raw_body + (tampered ? "\r\ntampered" : "")),
+            cfg, [&](VerificationResult result) { actual = std::move(result); });
+        check("DKIM queried the selector from original headers", dns.has_pending_txt(selector));
+        dns.fire_txt(selector);
+        check(tampered ? "provider MIME tampering rejected" : "byte-identical provider MIME passes DKIM",
+              actual && actual->dkim.result == (tampered ? "fail" : "pass"));
+    }
+    InboundVerifier::clear_dns_cache();
 }
 
 // ================================================================

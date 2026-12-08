@@ -5,12 +5,15 @@
 #include "framework/log/log_macros.h"
 #include "framework/db/db_pool_config.h"
 // Mail-specific configuration composes framework runtime settings and mail policies.
+#include "mail_system/back/algorithm/snow.h"
 #include "mail_system/back/mailServer/outbound/outbound_config.h"
 #include "mail_system/back/storage/storage_config.h"
 #include <nlohmann/json.hpp>
 #include <string>
 #include <cstdint>
+#include <stdexcept>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace mail_system {
@@ -147,6 +150,22 @@ struct ServerConfig : public pr::ServerConfig {
 
     bool dnsbl_enabled;
     bool perf_mode;
+
+    // Process-wide Snowflake identity, immutable after startup.
+    uint16_t snowflake_worker_id = 0;
+    uint16_t snowflake_datacenter_id = 0;
+    bool snowflake_identity_explicit = false;
+
+    std::pair<uint16_t, uint16_t> snowflake_identity() const {
+        return {snowflake_worker_id, snowflake_datacenter_id};
+    }
+
+    void inherit_snowflake_identity(const ServerConfig& other) {
+        if (!snowflake_identity_explicit) {
+            snowflake_worker_id = other.snowflake_worker_id;
+            snowflake_datacenter_id = other.snowflake_datacenter_id;
+        }
+    }
 
     std::string router_type;
     std::string router_config_file;
@@ -320,6 +339,21 @@ struct ServerConfig : public pr::ServerConfig {
         config_file >> j;
         std::string base_dir = std::filesystem::path(filename).parent_path().string();
 
+        const bool has_worker = j.contains("snowflake_worker_id");
+        const bool has_datacenter = j.contains("snowflake_datacenter_id");
+        if (has_worker != has_datacenter)
+            throw std::invalid_argument("snowflake_worker_id and snowflake_datacenter_id must be set together");
+        const auto parse_snowflake_id = [&](const char* name) -> uint16_t {
+            const auto& value = j.at(name);
+            // Use the full unsigned width: negative integers convert to values
+            // above MAX_ID, and large positive integers must not narrow first.
+            if (!value.is_number_integer() || value.get<uint64_t>() > algorithm::SnowflakeGenerator::MAX_ID)
+                throw std::invalid_argument(std::string(name) + " must be an integer in 0..31");
+            return value.get<uint16_t>();
+        };
+        const uint16_t worker_id = has_worker ? parse_snowflake_id("snowflake_worker_id") : 0;
+        const uint16_t datacenter_id = has_datacenter ? parse_snowflake_id("snowflake_datacenter_id") : 0;
+
         // 1. 加载 framework 级字段
         pr::ServerConfig::loadFromJson(j, base_dir);
 
@@ -475,6 +509,9 @@ struct ServerConfig : public pr::ServerConfig {
         s3_timeout_ms     = j.value("s3_timeout_ms", s3_timeout_ms);
         s3_use_path_style = j.value("s3_use_path_style", s3_use_path_style);
 
+        snowflake_worker_id = worker_id;
+        snowflake_datacenter_id = datacenter_id;
+        snowflake_identity_explicit = has_worker;
         if (perf_mode) apply_perf_mode();
         return true;
     }

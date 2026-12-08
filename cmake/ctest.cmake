@@ -34,6 +34,8 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
         async_storage_provider_test
         intrusion_detector_test
         server_config_test
+        snowflake_generator_test
+        mysql_error_snapshot_test
         mapped_file_test
         thread_pool_test
         session_base_test
@@ -52,18 +54,24 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
         persist_submission_test
         http_session_read_test
     )
+    if(ENABLE_S3_STORAGE)
+        add_dependencies(unit_tests split_mail_format_test s3_upload_batcher_test s3_split_mail_provider_test)
+    endif()
     if(HAVE_MARIADB)
         add_dependencies(unit_tests mariadb_async_test)
     endif()
     if(HAVE_SQLITE3)
         add_dependencies(unit_tests sqlite_driver_test)
     endif()
+    add_test(NAME snowflake_generator_default_test COMMAND snowflake_generator_test --default)
+    set_tests_properties(snowflake_generator_default_test PROPERTIES TIMEOUT 120)
+
     # ASan 对全部单测生效：string_view 越界索引不一定 segfault，
     # 没有地址消毒的模糊测试发现不了这类堆/栈越界
     if(ENABLE_ASAN)
         set(_asan_tests smtps_fsm_test smtps_fsm_concurrency_test imaps_fsm_test
             readiness_waiter_test async_db_adapter_test account_authentication_test
-            mailbox_repository_test imap_mutation_repository_test webmail_read_repository_test
+            mysql_error_snapshot_test mailbox_repository_test imap_mutation_repository_test webmail_read_repository_test
             imap_completion_repository_test webmail_persistence_repository_test
             pop3_repository_test account_repository_test
             persistence_repository_test persistent_queue_contract_test mail_object_key_layout_test
@@ -77,7 +85,7 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
             local_storage_runtime_test local_file_write_runtime_test local_storage_bootstrap_test
             smtp_local_commit_test
             async_storage_provider_test
-            intrusion_detector_test server_config_test mapped_file_test
+            intrusion_detector_test server_config_test snowflake_generator_test mapped_file_test
             thread_pool_test session_base_test server_base_test
             outbound_utils_test metrics_core_test bcrypt_test
             webmail_test smtp_submitter_test smtp_client_test smtp_persist_ack_test persist_submission_test http_session_read_test)

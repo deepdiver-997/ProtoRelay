@@ -251,6 +251,51 @@ int main() {
                     "server file loader preserves local runtime configuration");
     }
 
+    // 10. Snowflake identity is optional, but both top-level IDs must be valid.
+    {
+        using nlohmann::json;
+        constexpr const char* worker = "snowflake_worker_id";
+        constexpr const char* datacenter = "snowflake_datacenter_id";
+        const auto path = test_support::temp_path("snowflake-config.json");
+        mail_system::ServerConfig config;
+        auto load = [&](const json& value) {
+            { std::ofstream output(path); output << value; }
+            try {
+                return config.loadFromFile(path);
+            } catch (const std::invalid_argument&) {
+                return false;
+            }
+        };
+
+        expect_true(config.snowflake_identity() == std::make_pair(uint16_t{0}, uint16_t{0}) &&
+                    !config.snowflake_identity_explicit, "Snowflake defaults to implicit (0, 0)");
+        expect_true(load({{worker, 0}, {datacenter, 31}}) && config.snowflake_identity_explicit &&
+                    config.snowflake_worker_id == 0 && config.snowflake_datacenter_id == 31,
+                    "Snowflake fields accept and preserve both boundary values");
+        auto inherited = mail_system::ServerConfig{};
+        inherited.inherit_snowflake_identity(config);
+        expect_true(inherited.snowflake_identity() == config.snowflake_identity() &&
+                    !inherited.snowflake_identity_explicit, "omitted identity inherits its peer's values");
+        expect_true(!load({{worker, 0}}) && !load({{datacenter, 31}}),
+                    "both Snowflake fields are required when either is present");
+        for (const auto& value : {json(-1), json(32), json(65536), json(1.0), json(true),
+                                  json("1"), json(nullptr), json::array(), json::object(),
+                                  json::parse("18446744073709551615"),
+                                  json::parse("18446744073709551616")}) {
+            expect_true(!load({{worker, value}, {datacenter, 0}}), "invalid Snowflake worker ID rejected");
+            expect_true(!load({{worker, 0}, {datacenter, value}}), "invalid Snowflake datacenter ID rejected");
+        }
+        expect_true(config.snowflake_identity() == inherited.snowflake_identity(),
+                    "failed parsing does not partially change identity");
+        expect_true(load({{worker, 0}, {datacenter, 0}}) && config.snowflake_identity_explicit,
+                    "explicit (0, 0) is distinct from an omitted identity");
+        config.inherit_snowflake_identity(inherited);
+        expect_true(config.snowflake_datacenter_id == 0, "explicit identity is not overwritten by its peer");
+        expect_true(load({{worker, 31}, {datacenter, 0}}) && load(json::object()) &&
+                    config.snowflake_identity() == std::make_pair(uint16_t{0}, uint16_t{0}) &&
+                    !config.snowflake_identity_explicit, "omitting both fields restores the file's default");
+    }
+
     std::printf("  pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

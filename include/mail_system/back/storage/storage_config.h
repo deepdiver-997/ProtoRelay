@@ -31,6 +31,8 @@ struct S3StorageConfig {
     bool use_path_style    = true;
     // 流式写入的整对象内存缓冲上限（open_write 攒到 commit 一次上传）。
     uint64_t max_write_buffer_bytes = 64ull * 1024 * 1024;
+    bool split_smtp_attachments = false;
+    std::size_t split_upload_concurrency = 4;
 };
 
 struct HdfsStorageConfig {
@@ -120,6 +122,15 @@ struct StorageConfig {
             cfg.s3.region         = s.value("region", cfg.s3.region);
             cfg.s3.timeout_ms     = s.value("timeout_ms", cfg.s3.timeout_ms);
             cfg.s3.use_path_style = s.value("use_path_style", cfg.s3.use_path_style);
+            cfg.s3.split_smtp_attachments = s.value("split_smtp_attachments", cfg.s3.split_smtp_attachments);
+            if (s.contains("split_upload_concurrency")) {
+                const auto& value = s.at("split_upload_concurrency");
+                if (!value.is_number_integer() ||
+                    (!value.is_number_unsigned() && value.get<int64_t>() < 1) ||
+                    value.get<uint64_t>() < 1 || value.get<uint64_t>() > 32)
+                    throw std::invalid_argument("storage.s3.split_upload_concurrency must be an integer from 1 to 32");
+                cfg.s3.split_upload_concurrency = value.get<std::size_t>();
+            }
             cfg.s3.max_write_buffer_bytes = s.value("max_write_buffer_bytes",
                                                     cfg.s3.max_write_buffer_bytes);
         }
