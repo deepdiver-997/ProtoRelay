@@ -2,6 +2,7 @@
 #define SMTPS_SESSION_H
 
 #include "mail_system/back/common/logger.h"
+#include "mail_system/back/diagnostics/smtp_pipeline_trace.h"
 #include "framework/connection/tcp_connection.h"
 #include "framework/connection/ssl_connection.h"
 #include "framework/session_base.h"
@@ -78,15 +79,12 @@ public:
     bool check_mail_persist_status();
     void async_wait_pending_mail(std::chrono::milliseconds timeout, persist_storage::PersistCompletion::Complete callback);
 
-    // 冲刷剩余缓冲并持久化正文（含 fsync）。返回 false 表示正文未能落盘，
-    // 调用方必须回 4xx 而不是 250 —— 否则就是骗发送方 MTA 把邮件从队列里删掉。
-    bool commit_body();
-
-    // 异步形状的 commit_body：回调携带 (是否落盘成功, 错误信息)。
+    // 冲刷剩余缓冲并异步持久化正文（含 fsync）；回调携带 (是否落盘成功, 错误信息)。
     // 本地 runtime 可卸载 fsync；完成回连接 executor 更新 writer/session，
     // 保持后续 MIME/协议续作不占 commit worker。回调同时保活本次 writer，
     // 关闭或 reset 后的旧提交不得作用于新邮件。
     void commit_body_async(std::function<void(bool ok, const storage::IoError& error)> cb);
+    const std::shared_ptr<diagnostics::SmtpPipelineTrace>& pipeline_trace() const noexcept { return pipeline_trace_; }
 
     void reset_mail_state();
     void discard_current_mail();
@@ -124,6 +122,7 @@ private:
     // 正文写入器。DATA 命令时创建，reset_mail_state() 时销毁；
     // 未 commit 就销毁会自动 abort 并删掉半成品文件。
     std::shared_ptr<storage::MailBodyWriter> body_writer_;
+    std::shared_ptr<diagnostics::SmtpPipelineTrace> pipeline_trace_;
 
     // 正文落盘前的超长行折叠器（跨 TCP 块携带半行，DATA 结束时 flush）。
     // reset_mail_state() 时一并 reset，与 body_writer_ 生命周期对齐。

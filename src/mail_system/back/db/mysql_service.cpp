@@ -1,10 +1,75 @@
 #include "mail_system/back/db/mysql_service.h"
 #include "mail_system/back/common/logger.h"
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
 
 namespace mail_system {
+
+namespace {
+// Count selected native calls, not packets, driver-internal retries, or pool leases.
+// Process-wide so early eviction and reconnects don't lose any counts.
+enum class MySqlOp : std::size_t {
+    connect_attempts, connected, text_query, text_execute, begin, commit, rollback,
+    prepare, prepared_query, prepared_execute, select_db, count
+};
+constexpr std::array<const char*, static_cast<std::size_t>(MySqlOp::count)> kMySqlOps{
+    "connect_attempts", "connected", "text_query", "text_execute", "begin", "commit", "rollback",
+    "prepare", "prepared_query", "prepared_execute", "select_db"
+};
+std::array<std::atomic<std::uint64_t>, kMySqlOps.size()> mysql_ops{};
+
+void report_mysql_ops() {
+    std::fputs("MYSQL_NATIVE_OPS_V1", stderr);
+    for (std::size_t i = 0; i < kMySqlOps.size(); ++i)
+        std::fprintf(stderr, " %s=%llu", kMySqlOps[i],
+                     static_cast<unsigned long long>(mysql_ops[i].load(std::memory_order_relaxed)));
+    std::fputc('\n', stderr);
+    std::fflush(stderr);
+}
+
+bool mysql_ops_enabled() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("PROTORELAY_MYSQL_NATIVE_OPS");
+        return value && std::strcmp(value, "1") == 0 && std::atexit(report_mysql_ops) == 0;
+    }();
+    return enabled;
+}
+
+void count_mysql_op(MySqlOp op) {
+    mysql_ops[static_cast<std::size_t>(op)].fetch_add(1, std::memory_order_relaxed);
+}
+
+template <class Call, class... Args>
+auto mysql_call(MySqlOp op, Call call, Args... args) {
+    if (mysql_ops_enabled()) count_mysql_op(op);
+    return call(args...);
+}
+
+template <class... Args>
+MYSQL* observed_connect(Args... args) {
+    auto* result = mysql_call(MySqlOp::connect_attempts, mysql_real_connect, args...);
+    if (result && mysql_ops_enabled()) count_mysql_op(MySqlOp::connected);
+    return result;
+}
+
+int observed_text(MYSQL* mysql, const std::string& sql, MySqlOp op) {
+    if (mysql_ops_enabled()) {
+        if (op == MySqlOp::text_execute) {
+            if (sql == "START TRANSACTION") op = MySqlOp::begin;
+            else if (sql == "COMMIT") op = MySqlOp::commit;
+            else if (sql == "ROLLBACK") op = MySqlOp::rollback;
+        }
+        count_mysql_op(op);
+    }
+    return mysql_query(mysql, sql.c_str());
+}
+} // namespace
 
 // 连接级致命错误码（errmsg.h 的 CR_*，两套客户端库同名同值，用字面值避免头文件纠缠）：
 // 命中即把 m_connected 置 false，池 checkout 的本地标志检查就能直接换新连接——
@@ -206,7 +271,7 @@ bool MySQLConnection::connect_locked() {
                       m_host, m_port, m_user, m_database);
 
     // 首先尝试连接到指定数据库
-    if (mysql_real_connect(
+    if (observed_connect(
             m_mysql,
             m_host.c_str(),
             m_user.c_str(),
@@ -240,7 +305,7 @@ bool MySQLConnection::connect_locked() {
         init_mysql();
 
         // 不指定数据库连接
-        if (mysql_real_connect(
+        if (observed_connect(
                 m_mysql,
                 m_host.c_str(),
                 m_user.c_str(),
@@ -298,12 +363,12 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql) {
     }
 
     LOG_DB_QUERY_DEBUG("Executing mysql_query()...");
-    if (mysql_query(m_mysql, sql.c_str()) != 0) {
+    if (observed_text(m_mysql, sql, MySqlOp::text_query) != 0) {
         const auto err = mysql_errno(m_mysql);
         if (err == 1046 && !m_database.empty()) {
             LOG_DB_QUERY_WARN("No database selected, trying USE {} and retry query", m_database);
-            if (mysql_select_db(m_mysql, m_database.c_str()) == 0 &&
-                mysql_query(m_mysql, sql.c_str()) == 0) {
+            if (mysql_call(MySqlOp::select_db, mysql_select_db, m_mysql, m_database.c_str()) == 0 &&
+                observed_text(m_mysql, sql, MySqlOp::text_query) == 0) {
                 LOG_DB_QUERY_DEBUG("Retry query succeeded after selecting database {}", m_database);
             } else {
                 capture_connection_error();
@@ -362,7 +427,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
         ~StmtGuard() { if (s) mysql_stmt_close(s); }
     } guard{stmt};
 
-    if (mysql_stmt_prepare(stmt, sql.c_str(), sql.length()) != 0) {
+    if (mysql_call(MySqlOp::prepare, mysql_stmt_prepare, stmt, sql.c_str(), sql.length()) != 0) {
         capture_statement_error(stmt);
         LOG_DB_QUERY_ERROR("MySQL stmt prepare error: {}", mysql_stmt_error(stmt));
         if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
@@ -410,7 +475,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
         char update_max_length = 1;
         mysql_stmt_attr_set(stmt, STMT_ATTR_UPDATE_MAX_LENGTH, &update_max_length);
     }
-    if (mysql_stmt_execute(stmt) != 0) {
+    if (mysql_call(MySqlOp::prepared_query, mysql_stmt_execute, stmt) != 0) {
         capture_statement_error(stmt);
         LOG_DB_QUERY_ERROR("MySQL stmt execute error: {}", mysql_stmt_error(stmt));
         if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
@@ -551,12 +616,12 @@ bool MySQLConnection::execute(const std::string& sql) {
     }
 
     LOG_DB_QUERY_DEBUG("Executing mysql_query()...");
-    if (mysql_query(m_mysql, sql.c_str()) != 0) {
+    if (observed_text(m_mysql, sql, MySqlOp::text_execute) != 0) {
         const auto err = mysql_errno(m_mysql);
         if (err == 1046 && !m_database.empty()) {
             LOG_DB_QUERY_WARN("No database selected, trying USE {} and retry execute", m_database);
-            if (mysql_select_db(m_mysql, m_database.c_str()) == 0 &&
-                mysql_query(m_mysql, sql.c_str()) == 0) {
+            if (mysql_call(MySqlOp::select_db, mysql_select_db, m_mysql, m_database.c_str()) == 0 &&
+                observed_text(m_mysql, sql, MySqlOp::text_execute) == 0) {
                 LOG_DB_QUERY_DEBUG("Retry execute succeeded after selecting database {}", m_database);
                 return true;
             }
@@ -600,7 +665,7 @@ bool MySQLConnection::execute(const std::string& sql, const std::vector<std::str
     } guard{stmt};
 
     LOG_DB_QUERY_DEBUG("Preparing statement: {}", sql);
-    if (mysql_stmt_prepare(stmt, sql.c_str(), sql.length()) != 0) {
+    if (mysql_call(MySqlOp::prepare, mysql_stmt_prepare, stmt, sql.c_str(), sql.length()) != 0) {
         capture_statement_error(stmt);
         LOG_DB_QUERY_ERROR("MySQL stmt prepare error: {}", mysql_stmt_error(stmt));
         if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
@@ -666,7 +731,7 @@ bool MySQLConnection::execute(const std::string& sql, const std::vector<std::str
         char update_max_length = 1;
         mysql_stmt_attr_set(stmt, STMT_ATTR_UPDATE_MAX_LENGTH, &update_max_length);
     }
-    if (mysql_stmt_execute(stmt) != 0) {
+    if (mysql_call(MySqlOp::prepared_execute, mysql_stmt_execute, stmt) != 0) {
         capture_statement_error(stmt);
         LOG_DB_QUERY_ERROR("MySQL stmt execute error: {}", mysql_stmt_error(stmt));
         if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;

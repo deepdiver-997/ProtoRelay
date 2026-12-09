@@ -3,6 +3,7 @@
 #if defined(BOOST_VERSION) || defined(MYSQL_VERSION_ID)
 #error "Persistence contracts must not expose concrete queue/database SDK headers"
 #endif
+#include "mail_system/back/diagnostics/smtp_pipeline_trace.h"
 #include "mail_system/back/router/static_shard_router.h"
 #include "mock_db_pool.h"
 #include <cassert>
@@ -209,6 +210,55 @@ void success_snapshots_and_commit_boundary() {
     assert(!f.output.db_failure);
     assert(f.output.outbox_records.size() == 1 && f.output.outbox_records[0].id == 501 && f.output.outbox_records[0].max_attempts == 13);
     assert(f.output.outbox_records[0].body_path == "opaque/body/51" && f.pool->returns == 1);
+}
+void async_inbox_holds_lease_and_blocks_continuation_until_callback() {
+    for (bool ok : {false, true}) {
+        Fixture f;
+        f.repository = make_sql_persistence_repository(f.router, true);
+        f.request.trace = std::make_shared<diagnostics::SmtpPipelineTrace>();
+        f.mail->to = {"recip'ient@local.test"};
+        f.mail->attachments.push_back({});
+        f.db->rollback_snapshot = connection_lost;
+        f.start(); f.metadata();
+        assert(f.db->has_pending_execute() && !f.db->sync_writes && !f.db->commits && !f.callbacks);
+        assert(f.pool->active == 1 && f.pool->checkouts == 1);
+        assert(f.db->last_query_sql() == "INSERT INTO mail_mailbox (mail_id, mailbox_id, user_id) "
+            "SELECT ?, mb.id, u.id FROM users u JOIN mailboxes mb ON mb.user_id = u.id AND mb.box_type = 1 "
+            "WHERE u.mail_address = ? ON DUPLICATE KEY UPDATE id = mail_mailbox.id");
+        assert((f.db->last_query_params() == std::vector<std::string>{"51", f.mail->to.front()}));
+        // Release on the dispatching thread, but after async_execute returned.
+        if (ok) {
+            f.db->fire_execute(true);
+            assert(f.db->last_query_sql().find("INSERT INTO attachments") == 0 && !f.db->commits && !f.callbacks);
+            f.db->fire_execute(true);
+            assert(f.db->commit_callback && !f.callbacks && f.pool->active == 1);
+            f.db->fire_commit();
+            assert(f.output.transaction == PersistenceTransaction::committed);
+        } else {
+            f.db->fire_execute(false, deadlock);
+            assert(f.db->rollback_callback && !f.db->commits && !f.callbacks);
+            f.db->fire_rollback();
+            assert(f.output.transaction == PersistenceTransaction::rolled_back);
+            expect_db_failure(f.output.db_failure, "insert_recipient_mailbox", deadlock);
+        }
+        assert(f.callbacks == 1 && f.pool->checkouts == 1 && f.pool->returns == 1);
+        assert(f.request.trace->finish_line().find(" deferred_mailbox=1") != std::string::npos);
+    }
+}
+void async_inbox_inline_deadlock_retries_without_deferred_evidence() {
+    Fixture f;
+    f.repository = make_sql_persistence_repository(f.router, true);
+    f.request.trace = std::make_shared<diagnostics::SmtpPipelineTrace>();
+    f.mail->to = {"recipient@local.test"};
+    f.db->use_inline_driver = true;
+    f.db->fail_sync_write = 3; // Metadata, recipients, inbox.
+    f.db->sync_write_failure = deadlock;
+    f.db->rollback_snapshot = connection_lost;
+    f.start();
+    assert(f.callbacks == 1 && f.output.success());
+    assert(f.pool->checkouts == 2 && f.pool->returns == 2 && f.db->rollbacks == 1 && f.db->commits == 1);
+    const auto line = f.request.trace->finish_line();
+    assert(line.find(" retry=1 ") != std::string::npos && line.find(" deferred_mailbox=0") != std::string::npos);
 }
 void reserved_rows_describe_the_legacy_database_values() {
     Fixture f; f.request.options.reserve_owner = "local-worker"; f.request.options.reserve_lease_seconds = 90;
@@ -529,6 +579,8 @@ int main() {
     non_retryable_inline_failures_preserve_the_original_snapshot(); inline_deadlock_with_deferred_rollback_does_not_retry();
     split_commit_failure_requires_a_fresh_exact_database_match(); dedup_and_file_only_are_distinct_successes(); sent_and_mapping_failures_rollback();
     delayed_driver_and_mapping_exceptions_finish_once();
+    async_inbox_holds_lease_and_blocks_continuation_until_callback();
+    async_inbox_inline_deadlock_retries_without_deferred_evidence();
     mail_pool_and_repository_survive_delayed_commit(); split_recipient_copy_verifies_lost_commit_without_rolling_back_primary();
     recipient_transactions_are_independent_and_cleanup_is_typed();
     std::cout << "Persistence repository contracts passed\n";

@@ -17,6 +17,7 @@
 #include <utility>
 
 namespace pr { class MetricsServer; class ThreadPoolBase; }
+namespace mail_system::diagnostics { class SmtpPipelineTrace; }
 namespace mail_system::router { class IShardRouter; }
 namespace mail_system::outbound { class OutboundServer; }
 namespace mail_system::repository { class IPersistenceRepository; }
@@ -43,7 +44,8 @@ public:
     PersistentQueue(
         std::shared_ptr<router::IShardRouter> shard_router,
         std::shared_ptr<pr::ThreadPoolBase> worker_pool,
-        std::shared_ptr<repository::IPersistenceRepository> repository = {}
+        std::shared_ptr<repository::IPersistenceRepository> repository = {},
+        bool inline_local_finalizer = false
     );
 
     ~PersistentQueue();
@@ -52,7 +54,8 @@ public:
     // A split key must be exclusive to this submission. Pass the actual write
     // shard (which can differ from the metadata shard) for cleanup and handoff.
     SubmitOwnedMailResult submit_owned_mail(std::unique_ptr<mail> mail_data,
-                                          std::optional<size_t> storage_shard = std::nullopt);
+                                          std::optional<size_t> storage_shard = std::nullopt,
+                                          std::shared_ptr<diagnostics::SmtpPipelineTrace> trace = {});
     bool submit_mails(std::vector<mail*>& mail_list);
     // 已取消/写入失败邮件的元数据擦除（异步、值语义）：分片与 id 在调用线程从
     // mail_data 快照后投递到持久化工作池，工作阶段只持有仓库句柄和普通值，
@@ -106,6 +109,7 @@ private:
     // ---- 成员变量 ----
     std::shared_ptr<router::IShardRouter> m_shardRouter;
     std::shared_ptr<pr::ThreadPoolBase> worker_pool_;
+    bool inline_local_finalizer_ = false; // Only the stock repository; cleared on replacement.
     std::shared_ptr<repository::IPersistenceRepository> repository_;
     std::shared_ptr<mail_system::outbound::OutboundServer> outbound_server_;
     std::string local_domain_{"example.com"};

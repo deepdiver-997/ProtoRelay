@@ -12,6 +12,7 @@
 #include "mail_system/back/db/distributed_mysql_pool.h"
 #include "mail_system/back/db/mysql_service.h"
 #include "mail_system/back/db/null_db_pool.h"
+#include "mail_system/back/common/smtp_db_experiment.h"
 #ifdef HAVE_SQLITE3
 #include "mail_system/back/db/sqlite_pool.h"
 #include "mail_system/back/db/sqlite_service.h"
@@ -27,6 +28,9 @@
 #include "mail_system/back/storage/s3_storage_provider.h"
 #include "mail_system/back/storage/s3_split_mail_provider.h"
 #include "mail_system/back/storage/s3_upload_batcher.h"
+#endif
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+#include "mail_system/back/storage/local_segment_provider.h"
 #endif
 #ifdef HAVE_MARIADB
 #include "mail_system/back/db/mariadb_pool.h"
@@ -78,6 +82,10 @@ void ShutdownScope::shutdown() {
     for (const auto& resources : resources_)
         if (resources.s3_uploads) resources.s3_uploads->close();
 #endif
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    for (const auto& resources : resources_)
+        if (resources.local_segments) resources.local_segments->close();
+#endif
     std::unordered_set<pr::LocalStorageRuntime*> storage_seen;
     for (const auto& resources : resources_)
         if (resources.local_storage_runtime)
@@ -105,7 +113,31 @@ void ShutdownScope::shutdown() {
 }
 
 Assembled assemble(const ServerConfig& config, const Options& opts) {
+    const auto db_experiment = read_smtp_db_experiment(config);
     Assembled out;
+    const auto& segment = config.storage.local_segment;
+    if (!segment.root.empty()) {
+#ifndef ENABLE_LOCAL_SEGMENT_STORAGE
+        throw std::invalid_argument("storage.local_segment requires an experimental build with ENABLE_LOCAL_SEGMENT_STORAGE=ON");
+#else
+        const auto& router = config.router_config;
+        if (config.storage.provider != "local" || !config.use_database ||
+            config.db_pool_config.achieve != "mysql" || router.shard_count != 1 ||
+            (!router.shards.empty() && (!router.shards.front().storage_root.empty() ||
+                                        !router.shards.front().db_config_file.empty()))) {
+            throw std::invalid_argument("Local segments require local storage and a single main MySQL shard without overrides");
+        }
+        if (segment.write_smtp && (config.inbound_ack_mode != InboundAckMode::AFTER_PERSIST ||
+                                   config.external_delivery_enabled || segment.max_segment_bytes < (16ULL << 20))) {
+            throw std::invalid_argument("Local segment SMTP writes require after_persist, external delivery disabled, and segments of at least 16 MiB");
+        }
+        // The regular provider can create its own paths. Check before doing so:
+        // segment startup only synchronizes the new root's immediate parent.
+        const auto root = std::filesystem::path(segment.root).lexically_normal();
+        if (!root.has_filename() || !std::filesystem::is_directory(root.parent_path()))
+            throw std::invalid_argument("Local segments require a root leaf in a pre-provisioned parent directory");
+#endif
+    }
     config.storage.local.runtime_config.validate();
     if (opts.local_storage_runtime &&
         opts.local_storage_runtime->config() != config.storage.local.runtime_config)
@@ -166,6 +198,10 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
 
     // ---- 2. 主 DB 池 ----
     auto main_db_pool = build_main_db_pool(config, out.io_pool);
+    if (!db_experiment.mode.empty() && !main_db_pool)
+        throw std::runtime_error("SMTP DB experiment requires the real configured database pool");
+    if (!segment.root.empty() && !main_db_pool)
+        throw std::runtime_error("Local segments require an available MySQL pool");
     if (config.storage.s3.split_smtp_attachments) {
         const auto& router = config.router_config;
         if (config.storage.provider != "s3" || !main_db_pool ||
@@ -185,6 +221,18 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
 
     // ---- 3. 主存储 ----
     auto main_storage = build_main_storage(config, out.local_storage_runtime);
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    if (!segment.root.empty()) {
+        storage::LocalSegmentStorageConfig options;
+        options.root = segment.root;
+        options.write_smtp = segment.write_smtp;
+        options.max_batch_records = segment.max_batch_records;
+        options.max_segment_bytes = segment.max_segment_bytes;
+        options.batch_wait_ms = segment.batch_wait_ms;
+        out.local_segments = storage::make_local_segment_provider(std::move(main_storage), options);
+        main_storage = out.local_segments;
+    }
+#endif
     {
         pr::storage::IoError err;
         if (!main_storage->ensure_ready(err))

@@ -1,16 +1,12 @@
 #pragma once
 
+#include "mail_system/back/storage/mail_body_key.h"
 #include "mail_system/back/storage/mail_object_key_layout.h"
 
 #include <functional>
 #include <string_view>
 
 namespace mail_system::storage {
-
-inline constexpr std::string_view kSplitMailKeyPrefix = "mail-split-v1/";
-inline bool is_split_mail_key(std::string_view key) {
-    return key.substr(0, kSplitMailKeyPrefix.size()) == kSplitMailKeyPrefix;
-}
 
 class S3UploadBatcher;
 

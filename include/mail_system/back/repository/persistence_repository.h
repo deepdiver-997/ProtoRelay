@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+namespace mail_system::diagnostics { class SmtpPipelineTrace; }
 namespace mail_system::router { class IShardRouter; }
 namespace mail_system::repository {
 struct PersistenceOptions {
@@ -23,6 +24,7 @@ struct PersistenceRequest {
     PersistenceOptions options;
     // Checked only between attempts; cannot cancel a transaction already in progress.
     std::function<bool()> retry_cancelled = {};
+    std::shared_ptr<diagnostics::SmtpPipelineTrace> trace = {};
 };
 enum class PersistenceDisposition { failed, committed, file_only, deduplicated };
 // commit_uncertain: COMMIT was attempted, but a durable row for this exact
@@ -47,6 +49,8 @@ struct PersistenceResult {
     std::string error;
     std::vector<PersistedOutboxRecord> outbox_records;
     std::optional<PersistenceDbFailure> db_failure = std::nullopt;
+    // Batch transaction results may not use legacy ID-only compensation.
+    bool batch_publication = false;
     bool success() const { return disposition != PersistenceDisposition::failed; }
 };
 struct RecipientPersistenceResult {
@@ -76,5 +80,6 @@ public:
     // Best effort metadata-only cleanup; the queue owns body/attachment files.
     virtual PersistenceEraseResult erase_metadata(const PersistenceEraseRequest&) = 0;
 };
-std::shared_ptr<IPersistenceRepository> make_sql_persistence_repository(std::shared_ptr<router::IShardRouter>);
+std::shared_ptr<IPersistenceRepository> make_sql_persistence_repository(std::shared_ptr<router::IShardRouter>,
+                                                                       bool async_mailbox = false);
 } // namespace mail_system::repository

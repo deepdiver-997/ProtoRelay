@@ -20,6 +20,7 @@ public:
          std::shared_ptr<pr::ThreadPoolBase> workerThreadPool,
          std::shared_ptr<router::IShardRouter> shardRouter);
     virtual ~SmtpsServer() override;
+    bool reload_config(const std::string& filename) override;
 
 protected:
     void stop(pr::ServerState state = pr::ServerState::Pausing) override;
@@ -32,6 +33,7 @@ protected:
         std::unique_ptr<pr::SslConnection> conn, const ListenerConfig& lc) override;
 
 private:
+    const bool m_localFinalizerExperiment;
     std::shared_ptr<TraditionalSmtpsFsm<pr::TcpConnection>> m_tcp_fsm;
     std::shared_ptr<TraditionalSmtpsFsm<pr::SslConnection>> m_ssl_fsm;
 

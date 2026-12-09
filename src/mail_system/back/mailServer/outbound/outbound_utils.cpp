@@ -1,6 +1,7 @@
 #include "mail_system/back/mailServer/outbound/outbound_utils.h"
 #include "mail_system/back/common/mail_crypto.h"
-#include "mail_system/back/storage/s3_split_mail_provider.h"
+#include "framework/storage/i_storage_provider.h"
+#include "mail_system/back/storage/mail_body_key.h"
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -312,7 +313,7 @@ bool read_mail_raw_payload(const std::string& body_key,
         if (!provider->read_all(body_key, data, error))
             return fail(error.message.empty() ? "cannot read mail body from storage" : std::move(error.message));
     } else {
-        if (storage::is_split_mail_key(body_key)) return fail("mail body storage provider missing");
+        if (storage::is_versioned_mail_body_key(body_key)) return fail("mail body storage provider missing");
         std::ifstream file(body_key, std::ios::binary);
         if (!file) return fail("cannot open mail body");
         char buffer[16384];
@@ -389,7 +390,7 @@ std::string build_outbound_message(const OutboxRecord& record,                  
     } else {
         std::string read_error;
         if (!read_mail_raw_payload(record.body_path, raw_payload, provider, &read_error) &&
-            (provider || storage::is_split_mail_key(record.body_path))) {
+            (provider || storage::is_versioned_mail_body_key(record.body_path))) {
             if (dkim_error) *dkim_error = std::move(read_error);
             return {}; // Never synthesize a replacement for a failed storage object read.
         }

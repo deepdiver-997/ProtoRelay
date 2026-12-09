@@ -21,6 +21,20 @@ struct LocalStorageConfig {
     pr::LocalStorageRuntimeConfig runtime_config;
 };
 
+struct LocalSegmentExperimentConfig {
+    std::string root;
+    bool write_smtp = false;
+    std::size_t max_batch_records = 16;
+    std::uint64_t max_segment_bytes = 64ULL * 1024 * 1024;
+    std::size_t batch_wait_ms = 2;
+
+    bool operator!=(const LocalSegmentExperimentConfig& other) const noexcept {
+        return root != other.root || write_smtp != other.write_smtp ||
+               max_batch_records != other.max_batch_records || max_segment_bytes != other.max_segment_bytes ||
+               batch_wait_ms != other.batch_wait_ms;
+    }
+};
+
 struct S3StorageConfig {
     std::string endpoint = "http://127.0.0.1:9000";
     std::string bucket   = "protorelay";
@@ -65,6 +79,7 @@ struct StorageConfig {
     std::string provider = "local";  // "local" | "null" | "s3" | "hdfs_web" | "distributed"
 
     LocalStorageConfig local;
+    LocalSegmentExperimentConfig local_segment;
     S3StorageConfig s3;
     HdfsStorageConfig hdfs;
     DistributedStorageConfig distributed;
@@ -111,6 +126,27 @@ struct StorageConfig {
                 "max_pending_commit_bytes", runtime.max_pending_commit_bytes,
                 std::numeric_limits<uint64_t>::max());
             runtime.validate();
+        }
+
+        if (j.contains("local_segment")) {
+            const auto& segment = j.at("local_segment");
+            auto& experiment = cfg.local_segment;
+            experiment.root = resolve(segment.at("root").get<std::string>());
+            if (experiment.root.empty() || experiment.root.front() != '/')
+                throw std::invalid_argument("storage.local_segment.root must resolve to an absolute directory");
+            experiment.write_smtp = segment.value("write_smtp", false);
+            auto limit = [&](const char* field, std::uint64_t fallback, std::uint64_t max) {
+                if (!segment.contains(field)) return fallback;
+                const auto& value = segment.at(field);
+                if (!value.is_number_integer() ||
+                    (!value.is_number_unsigned() && value.get<std::int64_t>() <= 0) ||
+                    value.get<std::uint64_t>() == 0 || value.get<std::uint64_t>() > max)
+                    throw std::invalid_argument(std::string("invalid storage.local_segment.") + field);
+                return value.get<std::uint64_t>();
+            };
+            experiment.max_batch_records = static_cast<std::size_t>(limit("max_batch_records", experiment.max_batch_records, 128));
+            experiment.max_segment_bytes = limit("max_segment_bytes", experiment.max_segment_bytes, 1ULL << 30);
+            experiment.batch_wait_ms = static_cast<std::size_t>(limit("batch_wait_ms", experiment.batch_wait_ms, 100));
         }
 
         if (j.contains("s3")) {

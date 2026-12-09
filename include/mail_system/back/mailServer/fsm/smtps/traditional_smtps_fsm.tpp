@@ -7,7 +7,7 @@
 #include "mail_system/back/inbound/inbound_verifier.h"
 #include "mail_system/back/mailServer/idle_push_registry.h"
 #include "mail_system/back/storage/i_storage_provider.h"
-#include "mail_system/back/storage/s3_split_mail_provider.h"
+#include "mail_system/back/storage/mail_body_key.h"
 #include "mail_system/back/common/mime_parser.h"
 #include <filesystem>
 #include <stdexcept>
@@ -775,24 +775,28 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_commit(
     const bool has_body = smtp_session->get_mail() && !smtp_session->get_mail()->body_path.empty();
     const std::string body_key = has_body ? smtp_session->get_mail()->body_path : std::string{};
     const bool split = storage::is_split_mail_key(body_key);
+    const bool versioned = storage::is_versioned_mail_body_key(body_key);
     auto router = smtp_session->get_server()->get_shard_router();
     auto provider = has_body && router ? router->get_storage(static_cast<size_t>(ctx->shard_index)) : nullptr;
     const bool verify_dkim = !cfg->perf_mode && !ctx->verification_run && cfg->inbound_dkim_mode != "off";
     const bool preparse = !split || std::dynamic_pointer_cast<pr::storage::IObjectMetadataCache>(provider);
-    auto fail_read = [session, transition, smtp_session, cleanup = router && (!split || provider)](const std::string& error) {
+    auto fail_read = [session, transition, smtp_session, cleanup = router && (!versioned || provider)](const std::string& error) {
         LOG_SMTP_DETAIL_ERROR("DATA_END cannot read stored message: {}", error);
         if (cleanup) smtp_session->discard_current_mail();
-        else smtp_session->reset_mail_state(); // Never treat a split object key as a path.
+        else smtp_session->reset_mail_state(); // Never treat a versioned object key as a path.
         transition->finish_closing();
         session->do_async_write("451 Requested action aborted: local processing error\r\n",
             [](std::shared_ptr<pr::SessionBase<ConnectionType>> s, const std::error_code&) { s->close(); });
     };
 
-    if (split && !provider) {
+    if (versioned && !provider) {
         fail_read("missing shard storage provider");
         return;
     }
+    auto trace = smtp_session->pipeline_trace();
+    if (trace) trace->mark(diagnostics::SmtpStage::read_start);
     if (split && !preparse && !verify_dkim) {
+        if (trace) trace->mark(diagnostics::SmtpStage::read_end);
         finish_data_end_after_read(session, transition, cfg);
         return; // Successful split commit already verified the stored objects.
     }
@@ -814,16 +818,18 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_commit(
             fail_read(e.what());
             return;
         }
+        if (trace) trace->mark(diagnostics::SmtpStage::read_end);
         finish_data_end_after_read(session, transition, cfg);
         return;
     }
 
     provider->async_open_read(body_key,
-        [session, transition, cfg, fail_read, split, preparse, verify_dkim](std::unique_ptr<pr::IReadStream> stream,
-                                                                         const storage::IoError& read_err) {
+        [session, transition, cfg, fail_read, versioned, preparse, verify_dkim, trace](
+            std::unique_ptr<pr::IReadStream> stream, const storage::IoError& read_err) {
+            if (trace) trace->mark(diagnostics::SmtpStage::read_end);
             try {
                 if (!stream) {
-                    if (split || verify_dkim) {
+                    if (versioned || verify_dkim) {
                         fail_read(read_err.message);
                         return;
                     }
@@ -894,10 +900,11 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
                 if (!c->spf_checked) { c->spf_result = vr->spf.result; c->spf_checked = true; }
                 c->verification_run = true;
             }
-            // submit_mail_to_queue() may take ownership. Split messages always wait for
-            // the database commit, even if AFTER_ENQUEUE was hot-reloaded in the meantime.
+            // submit_mail_to_queue() may take ownership. Versioned storage requires
+            // a confirmed DB commit even if the current ACK policy changes.
             const auto* message = smtp_session->get_mail();
-            const bool split = message && storage::is_split_mail_key(message->body_path);
+            const bool versioned = message && storage::is_versioned_mail_body_key(message->body_path);
+            auto trace = smtp_session->pipeline_trace();
             auto submit_result = smtp_session->submit_mail_to_queue();
             if (!submit_result.accepted) {
                 smtp_session->discard_current_mail();
@@ -906,7 +913,7 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
                     [](std::shared_ptr<pr::SessionBase<ConnectionType>> s, const std::error_code&) mutable { s->close(); });
                 return;
             }
-            const bool ack_after_enqueue = !split &&
+            const bool ack_after_enqueue = !versioned &&
                 std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config)->inbound_ack_mode == InboundAckMode::AFTER_ENQUEUE;
             if (ack_after_enqueue) {
                 smtp_session->reset_mail_state();
@@ -920,7 +927,7 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
             // transition 的 pause 已在 DATA_END 武定时生效，无需再 set_paused。
             const auto timeout = std::chrono::milliseconds(
                 std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config)->inbound_persist_wait_timeout_ms);
-            smtp_session->async_wait_pending_mail(timeout, [session, transition](persist_storage::PersistResult result) {
+            smtp_session->async_wait_pending_mail(timeout, [session, transition, trace](persist_storage::PersistResult result) {
                 auto* smtp = static_cast<SmtpsSession<ConnectionType>*>(session.get());
                 if (session->is_closed()) { smtp->clear_pending_mail_submission(); return; }
                 if (!result.timed_out && result.status == persist_storage::PersistStatus::SUCCESS) {
@@ -938,6 +945,13 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
                     }
                     smtp->reset_mail_state();
                     static_cast<MailServerBase*>(session->get_server())->increment_mails_accepted();
+                    if (trace) {
+                        trace->mark(diagnostics::SmtpStage::ack_ready);
+                        try {
+                            const auto line = trace->finish_line();
+                            if (!line.empty()) { LOG_SMTP_INFO("{}", line); }
+                        } catch (...) {} // Sampling must never prevent a confirmed ACK.
+                    }
                     transition->finish(SmtpsState::WAIT_MAIL_FROM, "250 OK");
                     return;
                 }
@@ -983,11 +997,11 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
             } else if (cfg->inbound_dkim_mode == "off") {
                 inbound::InboundVerifier::verify_all_async(*dns,
                     client_ip, mail_from, helo, headers, {}, *cfg, std::move(complete), spf);
-            } else if (!storage::is_split_mail_key(body_path)) {
+            } else if (!storage::is_versioned_mail_body_key(body_path)) {
                 inbound::InboundVerifier::verify_all_from_file_async(*dns,
                     client_ip, mail_from, helo, headers, body_path, *cfg, std::move(complete), spf);
             } else {
-                throw std::runtime_error("split message has no provider MIME view for DKIM");
+                throw std::runtime_error("versioned mail body has no provider MIME view for DKIM");
             }
             return;
         }

@@ -61,6 +61,7 @@ public:
         // 令第 fail_at_write 次 write_at 失败（-1 表示从不失败）
         int  fail_at_write = -1;
         int  write_count = 0;
+        IoError write_error = IoError::permanent("injected write failure");
     };
 
     explicit RecordingWriteStream(State* st) : st_(st) {}
@@ -69,7 +70,7 @@ public:
                   IoError& error) override {
         if (st_->fail_at_write >= 0 && st_->write_count == st_->fail_at_write) {
             st_->write_count++;
-            error = IoError::permanent("injected write failure");
+            error = st_->write_error;
             return false;
         }
         st_->write_count++;
@@ -218,6 +219,29 @@ static void test_failure_propagates() {
     IoError err2;
     expect_true(!w.commit(err2), "commit fails after a failed write");
     expect_true(!st.committed, "stream never committed after failure");
+}
+
+static void test_retryable_data_failure_survives_until_commit() {
+    auto expect_busy = [](MailBodyWriter& writer) {
+        bool notified = false;
+        writer.commit_async([&](bool ok, const IoError& error) {
+            notified = true;
+            expect_true(!ok && error.retryable() && error.code == EBUSY,
+                        "DATA_END sees retryable storage backpressure");
+        });
+        expect_true(notified, "cached DATA failure completes inline");
+    };
+    auto full = IoError::retryable("segment budget exhausted", EBUSY);
+    MailBodyWriter open_failed(full);
+    expect_busy(open_failed);
+
+    RecordingWriteStream::State state;
+    state.fail_at_write = 0;
+    state.write_error = full;
+    MailBodyWriter write_failed(std::make_unique<RecordingWriteStream>(&state), 1);
+    IoError error;
+    expect_true(!write_failed.write("xx", 2, error), "write reports budget exhaustion");
+    expect_busy(write_failed);
 }
 
 // 7. AppendWriteStream 必须拒绝乱序 offset（而不是静默写坏）
@@ -466,6 +490,7 @@ int main() {
     test_destructor_aborts_uncommitted();
     test_abort_idempotent();
     test_failure_propagates();
+    test_retryable_data_failure_survives_until_commit();
     test_append_stream_rejects_out_of_order();
     test_local_file_round_trip();
     test_read_side_backend_agnostic();

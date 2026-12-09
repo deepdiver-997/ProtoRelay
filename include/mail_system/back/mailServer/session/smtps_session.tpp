@@ -2,7 +2,7 @@
 
 #include <exception>
 #include "mail_system/back/storage/mail_object_key_layout.h"
-#include "mail_system/back/storage/s3_split_mail_provider.h"
+#include "mail_system/back/storage/mail_body_key.h"
 #include "mail_system/back/mailServer/smtps_server.h"
 #include "mail_system/back/mailServer/outbound/outbound_types.hpp"
 #include "mail_system/back/mailServer/outbound/mx_routing_utils.h"
@@ -143,34 +143,6 @@ std::string SmtpsSession<ConnectionType>::get_last_command_args() const {
 }
 
 template <typename ConnectionType>
-bool SmtpsSession<ConnectionType>::commit_body() {
-    if (!this->get_mail()) {
-        // 压根没有邮件（例如 DATA 之前就被拒），无正文可提交
-        return true;
-    }
-    if (!body_writer_) {
-        // 有邮件却没有写入器 = 打开写入流时就失败了，正文从未落盘。
-        // 这里绝不能返回 true，否则会放一封空正文的邮件过去并回 250。
-        LOG_SESSION_ERROR("Mail {} has no body write stream, cannot commit",
-                          this->get_mail()->id);
-        handle_write_failure();
-        return false;
-    }
-
-    storage::IoError error;
-    if (!body_writer_->commit(error)) {
-        LOG_SESSION_ERROR("Failed to commit mail body for mail {}: {} (retryable={})",
-                          this->get_mail() ? this->get_mail()->id : 0,
-                          error.message, error.retryable());
-        handle_write_failure();
-        return false;
-    }
-
-    LOG_SESSION_INFO("Committed mail body, {} bytes", body_writer_->bytes_total());
-    return true;
-}
-
-template <typename ConnectionType>
 void SmtpsSession<ConnectionType>::commit_body_async(
     std::function<void(bool ok, const storage::IoError& error)> cb) {
     if (!this->get_mail()) {
@@ -194,6 +166,8 @@ void SmtpsSession<ConnectionType>::commit_body_async(
     const auto mail_id = this->get_mail()->id;
     auto executor = this->get_connection().executor();
     auto dispatch_failed = std::make_shared<std::atomic<bool>>(false);
+    auto trace = pipeline_trace_;
+    if (trace) trace->mark(diagnostics::SmtpStage::data_end);
     writer->commit_async(
         [self = this->shared_from_this(), writer, mail_id, dispatch_failed, cb = std::move(cb)]
         (bool ok, const storage::IoError& error) mutable {
@@ -212,14 +186,30 @@ void SmtpsSession<ConnectionType>::commit_body_async(
                                   mail_id, error.message, error.retryable());
                 s->handle_write_failure();
             } else {
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+                auto& path = s->get_mail()->body_path;
+                if (storage::is_pending_local_segment_key(path)) {
+                    std::string committed_key;
+                    try { committed_key = writer->committed_key(); } catch (...) {}
+                    if (!storage::is_local_segment_key(committed_key) ||
+                        storage::is_pending_local_segment_key(committed_key)) {
+                        s->handle_write_failure();
+                        if (cb) cb(false, storage::IoError::retryable("missing committed segment locator", EIO));
+                        return;
+                    }
+                    path.swap(committed_key);
+                }
+#endif
                 LOG_SESSION_INFO("Committed mail body, {} bytes", writer->bytes_total());
             }
             if (cb) cb(ok, error);
         },
         [executor = std::move(executor), self = this->shared_from_this(), writer,
-         mail_id, dispatch_failed](std::function<void()> completion) {
+         mail_id, dispatch_failed, trace](std::function<void()> completion) {
             try {
-                executor->post([self, writer, mail_id, completion = std::move(completion)]() mutable {
+                if (trace) trace->mark(diagnostics::SmtpStage::storage_done);
+                executor->post([self, writer, mail_id, trace, completion = std::move(completion)]() mutable {
+                    if (trace) trace->mark(diagnostics::SmtpStage::storage_owner);
                     auto* s = static_cast<SmtpsSession<ConnectionType>*>(self.get());
                     // Cancel before publication: afterwards both the stream and
                     // writer would be committed and could retain an orphan body.
@@ -268,7 +258,10 @@ void SmtpsSession<ConnectionType>::append_body_data(const char* data, size_t siz
     }
 
     storage::IoError error;
-    if (!body_writer_->write(data, size, error)) {
+    const auto write_started = pipeline_trace_ ? diagnostics::SmtpPipelineTrace::now_us() : 0;
+    const bool written = body_writer_->write(data, size, error);
+    if (pipeline_trace_) pipeline_trace_->add_write_us(diagnostics::SmtpPipelineTrace::now_us() - write_started);
+    if (!written) {
         LOG_SESSION_ERROR("Failed to write mail body for mail {}: {}",
                           this->get_mail() ? this->get_mail()->id : 0,
                           error.message);
@@ -284,6 +277,7 @@ void SmtpsSession<ConnectionType>::create_mail_on_data_command() {
     }
 
     LOG_SESSION_INFO("Creating new mail object on DATA command");
+    try { pipeline_trace_ = diagnostics::SmtpPipelineTrace::sample(); } catch (...) {}
     this->mail_ = std::make_unique<mail>();
     auto& gen = algorithm::get_snowflake_generator();
     this->get_mail()->from = context_.sender_address;
@@ -333,6 +327,7 @@ void SmtpsSession<ConnectionType>::create_mail_on_data_command() {
     if (!stream) {
         LOG_SESSION_ERROR("Failed to open mail body write stream for {}: {}",
                           this->get_mail()->body_path, open_error.message);
+        body_writer_ = std::make_shared<storage::MailBodyWriter>(std::move(open_error));
         handle_write_failure();
         return;
     }
@@ -363,14 +358,19 @@ persist_storage::SubmitOwnedMailResult SmtpsSession<ConnectionType>::submit_mail
         this->get_mail()->attachments.push_back(std::move(att));
     }
 
-    if (!persistent_queue_ && storage::is_split_mail_key(this->get_mail()->body_path)) {
-        result.error = "split-mail publication requires a persistence queue";
+    const auto& body_path = this->get_mail()->body_path;
+    if (storage::is_pending_local_segment_key(body_path)) {
+        result.error = "local segment locator is not committed";
+        return result;
+    }
+    if (!persistent_queue_ && storage::is_versioned_mail_body_key(body_path)) {
+        result.error = "versioned mail body publication requires a persistence queue";
         return result;
     }
     if (persistent_queue_) {
         auto owned_mail = this->get_mail_ptr();
         result = persistent_queue_->submit_owned_mail(std::move(owned_mail),
-                                                      static_cast<std::size_t>(context_.shard_index));
+                                                      static_cast<std::size_t>(context_.shard_index), pipeline_trace_);
         if (!result.accepted) {
             this->mail_ = std::move(result.rejected_mail);
             LOG_SESSION_ERROR("Failed to submit mail {} to persistent queue: {}",
@@ -512,13 +512,17 @@ void SmtpsSession<ConnectionType>::cleanup_mail_files(mail* mail_ptr) {
     const bool split_upload_pending = storage::is_split_mail_key(mail_ptr->body_path) &&
                                      (!body_writer_ || !body_writer_->committed());
     if (!mail_ptr->body_path.empty() && !split_upload_pending) {
-        if (this->get_server()->m_shardRouter->get_storage(static_cast<size_t>(this->context_.shard_index))) {
+        auto router = this->get_server()->get_shard_router();
+        auto provider = router ? router->get_storage(static_cast<size_t>(this->context_.shard_index)) : nullptr;
+        if (provider) {
             storage::IoError error;
-            if (this->get_server()->m_shardRouter->get_storage(static_cast<size_t>(this->context_.shard_index))->remove_object(mail_ptr->body_path, error)) {
-                LOG_SESSION_INFO("Deleted mail body file: {}", mail_ptr->body_path);
+            if (provider->remove_object(mail_ptr->body_path, error)) {
+                LOG_SESSION_INFO("Cleaned up mail body: {}", mail_ptr->body_path);
             } else {
-                LOG_SESSION_WARN("Failed to delete mail body file: {}, error={}", mail_ptr->body_path, error.message);
+                LOG_SESSION_WARN("Failed to clean up mail body: {}, error={}", mail_ptr->body_path, error.message);
             }
+        } else if (storage::is_versioned_mail_body_key(mail_ptr->body_path)) {
+            LOG_SESSION_WARN("Cannot clean up versioned mail_id={} without storage provider", mail_ptr->id);
         } else if (std::remove(mail_ptr->body_path.c_str()) == 0) {
             LOG_SESSION_INFO("Deleted mail body file: {}", mail_ptr->body_path);
         } else {
@@ -561,6 +565,7 @@ void SmtpsSession<ConnectionType>::reset_mail_state() {
     // than relying on destruction when the session drops its own reference.
     if (body_writer_) body_writer_->abort();
     body_writer_.reset();
+    pipeline_trace_.reset();
     body_line_folder_.reset();
     clear_pending_mail_submission();
 

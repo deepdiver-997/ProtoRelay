@@ -82,13 +82,32 @@ orphan reconciliation. Use separate benchmarks for legacy PUT, split serial PUT,
 and split batched PUT; this change does not assume splitting will be faster than
 one PUT for every workload.
 
-## Follow-up: local rolling segments (not implemented)
+## Experimental local rolling segments
 
-Keep immutable original MIME records in size-limited rolling files. Use length-
-and checksum-framed records, sync each batch before publishing its locations to
-MySQL, and ensure a new segment's directory entry is durable before publishing.
-Do not append to the segment that was active at a crash until recovery has checked
-it. DB references determine visibility, while frame validation determines integrity;
-only an unreferenced torn tail can be dropped. Committed corruption is an error,
-not an excuse to truncate. Deletion removes references; low-live-ratio segments can
-be compacted after atomically switching pointers and waiting out readers.
+`ENABLE_LOCAL_SEGMENT_STORAGE` is off by default. In a separate experiment build,
+`storage.local_segment.root` attaches the reader to the local provider and
+`write_smtp` chooses whether *new* SMTP bodies are written to that root. Both SMTP
+and IMAP must use the same root; an exclusive writer lock allows one writer and
+any number of readers on that machine. Provision the root's parent before
+startup. The experiment requires plain MySQL, one shard without overrides, and
+`after_persist` with external delivery off and local recipients for SMTP writes. Legacy local files, attachment paths and non-SMTP writes stay on the
+existing provider. No production configuration or S3 behavior is changed.
+
+Segments store complete MIME as length- and checksum-framed records. The writer
+bounds staged bytes, queued work and batch age, and rolls before exceeding the
+segment size limit. The segment and a new segment's directory entry are synced
+before the connection receives a final `local-segment-v1/` locator. That locator
+stores segment ID, offset, length and mail ID in the existing `mails.body_path`;
+no extra lookup index is needed. Only then can the mail be published in MySQL.
+
+Restart opens a new segment. A failed batch exposes no new DB locator and the
+writer stops using the affected segment; it never appends past a suspect tail or
+truncates a previous segment. DB references determine visibility, while frame
+validation determines integrity. Deletes and failed uploads can leave unreferenced
+bytes; the experiment never unlinks a shared segment in response to one message's
+deletion. The experiment uses POSIX `fsync`; process restarts do not validate
+drive-cache flushes or power-loss behavior. Reclamation, backup/restore,
+migration, and wider protocol coverage must be addressed before treating this as
+a production deployment option. A possible
+future compactor can reclaim low-live-ratio segments after switching references
+atomically and waiting for old readers.

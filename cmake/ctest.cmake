@@ -7,6 +7,13 @@
 if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
     enable_testing()
 
+    find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME smtp_bench_mux_test COMMAND ${Python3_EXECUTABLE} -B
+            ${PROJECT_SOURCE_DIR}/test/bench/smtp/smtp_bench_mux_test.py $<TARGET_FILE:smtp_client>)
+        set_tests_properties(smtp_bench_mux_test PROPERTIES TIMEOUT 25)
+    endif()
+
     # 聚合 target：新增单测只需在上面 add_executable/add_test，
     # CI 与本地都构建这一个 target，避免测试清单漂移（此前 CI 的
     # 显式 target 列表缺了新增的 4 个测试，ctest 因二进制缺失而红）
@@ -54,8 +61,14 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
         persist_submission_test
         http_session_read_test
     )
+    if(TEST smtp_bench_mux_test)
+        add_dependencies(unit_tests smtp_client)
+    endif()
     if(ENABLE_S3_STORAGE)
         add_dependencies(unit_tests split_mail_format_test s3_upload_batcher_test s3_split_mail_provider_test)
+    endif()
+    if(ENABLE_LOCAL_SEGMENT_STORAGE)
+        add_dependencies(unit_tests local_segment_provider_test)
     endif()
     if(HAVE_MARIADB)
         add_dependencies(unit_tests mariadb_async_test)
@@ -74,7 +87,7 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
             mysql_error_snapshot_test mailbox_repository_test imap_mutation_repository_test webmail_read_repository_test
             imap_completion_repository_test webmail_persistence_repository_test
             pop3_repository_test account_repository_test
-            persistence_repository_test persistent_queue_contract_test mail_object_key_layout_test
+            persistence_repository_test persistent_queue_contract_test smtp_metadata_batch_repository_test mail_object_key_layout_test
             smtp_client_contract_test storage_boundary_test
             logger_test std_thread_pool_test connection_interface_test server_transport_test asio_executor_test asio_error_test asio_server_transport_test pop3_timer_boundary_test
             pop3_fsm_test

@@ -45,6 +45,13 @@ bool MailServerBase::reload_config(const std::string& filename) {
                             "max_pending_commits/max_pending_commit_bytes are startup-only; requires restart");
             return false;
         }
+        if (replacement.storage.local_segment != current->storage.local_segment ||
+            (current->storage.local_segment.write_smtp &&
+             (replacement.inbound_ack_mode != InboundAckMode::AFTER_PERSIST ||
+              replacement.external_delivery_enabled))) {
+            LOG_SERVER_WARN("Config reload rejected: local segment settings are startup-only and require after_persist without external delivery");
+            return false;
+        }
     } catch (const std::exception& error) {
         LOG_SERVER_ERROR("Config reload failed: {}", error.what());
         return false;

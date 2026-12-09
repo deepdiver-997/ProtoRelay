@@ -20,7 +20,7 @@
 #include <vector>
 
 namespace mail_system {
-namespace storage { class S3UploadBatcher; }
+namespace storage { class S3UploadBatcher; class LocalSegmentProvider; }
 namespace bootstrap {
 
 struct Assembled {
@@ -29,6 +29,7 @@ struct Assembled {
     std::shared_ptr<router::IShardRouter> shard_router;
     std::shared_ptr<pr::LocalStorageRuntime> local_storage_runtime;
     std::shared_ptr<storage::S3UploadBatcher> s3_uploads;
+    std::shared_ptr<storage::LocalSegmentProvider> local_segments;
 
     // Composition-root only: call after quiescing all servers sharing the runtime,
     // on a non-executor thread, while those servers and IO/workers still exist.

@@ -1,12 +1,21 @@
-// High-performance SMTP client for benchmarking — raw sockets, no asio.
-// Usage: smtp_client [--seq|--pipe] [--reuse] [--t N] [--msgs M]
+// SMTP benchmark client: blocking by default, optional loopback Asio multiplexing.
+// Usage: smtp_client [--seq|--pipe] [--reuse] [--t SESSIONS] [--msgs M]
+//   [--client-io-threads N]  (loopback, --seq --reuse)
+//   [--connection-stats]
 //   [--host IPv4] [--port N|--ports N,N,...] [--local-ips IPv4,IPv4,...]
 //   [--sender ADDRESS] [--recipients ADDRESS,ADDRESS,...] [--attachment-kib N]
+//   [--time-data-ack] [--time-connection-setup]  (setup timing: blocking mode)
 //   ./smtp_client                       # pipeline, per-conn, 4 threads, 50000 msgs
 //   ./smtp_client --seq --reuse --t 4   # sequential, reuse, 4 threads
 //   ./smtp_client --pipe --reuse --ports 20400,20401 --attachment-kib 512
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/ip/tcp.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/steady_timer.hpp>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -14,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <iostream>
 #include <limits>
@@ -79,10 +89,35 @@ public:
     const int code;
 };
 
+static bool reply_continues(std::string_view reply, int code) {
+    if (reply.empty() || reply.back() != '\n' || reply.find('\0') != std::string_view::npos)
+        throw std::runtime_error("incomplete SMTP reply");
+    reply.remove_suffix(1);
+    if (!reply.empty() && reply.back() == '\r') reply.remove_suffix(1);
+    if (reply.size() < 3 || !std::all_of(reply.begin(), reply.begin() + 3,
+                                        [](char c) { return c >= '0' && c <= '9'; }))
+        throw std::runtime_error("invalid SMTP status");
+    const int actual = (reply[0] - '0') * 100 + (reply[1] - '0') * 10 + (reply[2] - '0');
+    if (actual != code) throw UnexpectedReply(code, actual);
+    if (reply.size() == 3 || reply[3] == ' ') return false;
+    if (reply[3] != '-') throw std::runtime_error("invalid SMTP reply separator");
+    return true;
+}
+
+struct ActiveConnections {
+    std::atomic<std::size_t> live{0}, peak{0};
+    void open() {
+        const auto n = ++live;
+        auto previous = peak.load();
+        while (n > previous && !peak.compare_exchange_weak(previous, n)) {}
+    }
+    void close() { --live; }
+};
+
 class Connection {
 public:
-    Connection(const char* local_ip, const char* host, int port, int timeout_sec)
-        : fd_(tcp_connect(local_ip, host, port, timeout_sec)) {
+    Connection(const char* local_ip, const char* host, int port, int timeout_sec, ActiveConnections* stats)
+        : fd_(tcp_connect(local_ip, host, port, timeout_sec)), stats_(stats) {
         if (fd_ < 0) throw std::runtime_error("connect failed");
         auto* file = fdopen(fd_, "r");
         if (!file) {
@@ -90,7 +125,10 @@ public:
             throw std::runtime_error("fdopen failed");
         }
         input_.reset(file); // fclose owns the fd from here on
+        if (stats_) stats_->open();
     }
+
+    ~Connection() { if (stats_) stats_->close(); }
 
     void send(std::string_view data) const {
         while (!data.empty()) {
@@ -107,25 +145,14 @@ public:
             if (!std::fgets(line, sizeof(line), input_.get())) {
                 throw std::runtime_error("read failed");
             }
-            std::string_view reply(line, std::strlen(line));
-            if (reply.empty() || reply.back() != '\n') {
-                throw std::runtime_error("incomplete SMTP reply");
-            }
-            reply.remove_suffix(1);
-            if (!reply.empty() && reply.back() == '\r') reply.remove_suffix(1);
-            if (reply.size() < 3 || !std::all_of(reply.begin(), reply.begin() + 3,
-                                                [](char c) { return c >= '0' && c <= '9'; }))
-                throw std::runtime_error("invalid SMTP status");
-            const int actual = (reply[0] - '0') * 100 + (reply[1] - '0') * 10 + (reply[2] - '0');
-            if (actual != code) throw UnexpectedReply(code, actual);
-            if (reply.size() == 3 || reply[3] == ' ') return;
-            if (reply[3] != '-') throw std::runtime_error("invalid SMTP reply separator");
+            if (!reply_continues(line, code)) return;
         }
     }
 
 private:
     int fd_;
     std::unique_ptr<FILE, decltype(&std::fclose)> input_{nullptr, &std::fclose};
+    ActiveConnections* stats_;
 };
 
 struct Message {
@@ -140,10 +167,14 @@ struct BenchConfig {
     std::vector<int> ports = {25};
     int timeout = 5;
     int messages = 50000;
-    int threads = 4;
+    int threads = 4; // Connection slots, and also thread count in blocking mode.
+    int io_threads = 0;
+    bool connection_stats = false;
     bool pipeline = true;
     bool reuse = false;
     bool continue_on_failure = false;
+    bool time_data_ack = false;
+    bool time_connection_setup = false;
     std::vector<std::string> local_ips = {"127.0.0.1"};
     std::vector<Message> mail;
     std::string attachment;
@@ -277,7 +308,11 @@ static void prepare_messages(BenchConfig& cfg, std::size_t attachment_kib,
     }
 }
 
-static void send_mail(const Connection& conn, const Message& mail, const BenchConfig& cfg) {
+using Clock = std::chrono::steady_clock;
+using Milliseconds = std::chrono::duration<double, std::milli>;
+
+static void send_mail(const Connection& conn, const Message& mail, const BenchConfig& cfg,
+                      Clock::time_point* data_end) {
     if (cfg.pipeline) {
         conn.send(mail.pipeline);
         conn.expect(250); // MAIL FROM
@@ -292,14 +327,15 @@ static void send_mail(const Connection& conn, const Message& mail, const BenchCo
     conn.expect(354); // even in pipeline mode, only send the body after DATA is accepted
     conn.send(mail.data_prefix);
     conn.send(cfg.attachment);
+    // Start after the complete DATA terminator has been handed to the socket.
+    if (data_end) *data_end = Clock::now();
     conn.expect(250); // final DATA reply is the only confirmation of mail acceptance
 }
 
-using Clock = std::chrono::steady_clock;
-using Milliseconds = std::chrono::duration<double, std::milli>;
-
 struct WorkerStats {
     std::vector<double> accepted_ms;
+    std::vector<double> data_ack_ms;
+    std::vector<double> tcp_ms, greeting_ms;
     std::size_t failed = 0;
     std::size_t smtp_451 = 0;
     std::size_t other_smtp = 0;
@@ -312,7 +348,26 @@ static int messages_for_worker(int idx, const BenchConfig& cfg) {
     return cfg.messages / cfg.threads + (idx < cfg.messages % cfg.threads ? 1 : 0);
 }
 
-static void worker(int idx, const BenchConfig& cfg, WorkerStats& stats) {
+static const Message& message_for(int lane, int index, const BenchConfig& cfg) {
+    return cfg.mail[(static_cast<std::size_t>(lane) + index) % cfg.mail.size()];
+}
+
+static void record_failure(WorkerStats& stats, int reply, int skipped) {
+    if (reply == 451) ++stats.smtp_451;
+    else if (reply >= 0) ++stats.other_smtp;
+    else ++stats.transport_fail;
+    stats.failed += 1 + skipped;
+    stats.unattempted += skipped;
+}
+
+static void record_acceptance(WorkerStats& stats, const BenchConfig& cfg, Clock::time_point started,
+                              Clock::time_point data_end) {
+    const auto accepted = Clock::now();
+    stats.accepted_ms.push_back(Milliseconds(accepted - started).count());
+    if (cfg.time_data_ack) stats.data_ack_ms.push_back(Milliseconds(accepted - data_end).count());
+}
+
+static void worker(int idx, const BenchConfig& cfg, WorkerStats& stats, ActiveConnections* active) {
     const auto& lip = cfg.local_ips[idx % cfg.local_ips.size()];
     // Keep all connections from one worker on the same node.
     const int port = cfg.ports[idx % cfg.ports.size()];
@@ -320,33 +375,31 @@ static void worker(int idx, const BenchConfig& cfg, WorkerStats& stats) {
     std::optional<Connection> conn;
     for (int i = 0; i < n; ++i) {
         const auto started = Clock::now();
+        Clock::time_point data_end;
         try {
             if (!conn) {
-                conn.emplace(lip.c_str(), cfg.host, port, cfg.timeout);
+                conn.emplace(lip.c_str(), cfg.host, port, cfg.timeout, active);
+                const auto connected = cfg.time_connection_setup ? Clock::now() : Clock::time_point{};
                 conn->expect(220);
                 conn->send("EHLO t\r\n");
                 conn->expect(250);
+                if (cfg.time_connection_setup) {
+                    const auto ready = Clock::now();
+                    stats.tcp_ms.push_back(Milliseconds(connected - started).count());
+                    stats.greeting_ms.push_back(Milliseconds(ready - connected).count());
+                }
             }
-            const auto slot = (static_cast<std::size_t>(idx) + i) % cfg.mail.size();
-            send_mail(*conn, cfg.mail[slot], cfg);
+            send_mail(*conn, message_for(idx, i, cfg), cfg, cfg.time_data_ack ? &data_end : nullptr);
         } catch (const std::exception& error) {
-            if (const auto* reply = dynamic_cast<const UnexpectedReply*>(&error)) {
-                if (reply->code == 451) ++stats.smtp_451;
-                else ++stats.other_smtp;
-            } else {
-                ++stats.transport_fail;
-            }
-            ++stats.failed;
-            if (cfg.reuse && !cfg.continue_on_failure) {
-                stats.unattempted += static_cast<std::size_t>(n - i - 1);
-                stats.failed += static_cast<std::size_t>(n - i - 1);
-                return;
-            }
+            const auto* reply = dynamic_cast<const UnexpectedReply*>(&error);
+            const bool abort = cfg.reuse && !cfg.continue_on_failure;
+            record_failure(stats, reply ? reply->code : -1, abort ? n - i - 1 : 0);
+            if (abort) return;
             // A failed attempt is not retried here. Reconnect just for the next message.
             conn.reset();
             continue;
         }
-        stats.accepted_ms.push_back(Milliseconds(Clock::now() - started).count());
+        record_acceptance(stats, cfg, started, data_end);
         if (!cfg.reuse || i == n - 1) {
             try {
                 conn->send("QUIT\r\n");
@@ -358,6 +411,203 @@ static void worker(int idx, const BenchConfig& cfg, WorkerStats& stats) {
             conn.reset();
         }
     }
+}
+
+namespace asio = boost::asio;
+using Tcp = asio::ip::tcp;
+using Error = boost::system::error_code;
+
+// One reactor thread owns each lane. At most one socket operation and one
+// message are outstanding per lane; timer callbacks never advance the SMTP FSM.
+class AsyncLane {
+public:
+    AsyncLane(asio::io_context& io, int lane, const BenchConfig& cfg, WorkerStats& stats, ActiveConnections& active)
+        : socket_(io), timer_(io), cfg_(cfg), stats_(stats), active_(active), lane_(lane), quota_(messages_for_worker(lane, cfg)),
+          local_(asio::ip::make_address_v4(cfg.local_ips[lane % cfg.local_ips.size()]), 0),
+          remote_(asio::ip::make_address_v4(cfg.host), cfg.ports[lane % cfg.ports.size()]) {}
+
+    void start() { if (quota_ != 0) begin_mail(); }
+
+private:
+    enum class Reply { greeting, ehlo, mail, rcpt, data, accepted, quit };
+
+    void arm_timeout() {
+        const auto generation = ++generation_;
+        expired_ = false;
+        timer_.expires_after(std::chrono::seconds(cfg_.timeout));
+        timer_.async_wait([this, generation](const Error& error) {
+            if (error || generation != generation_) return;
+            expired_ = true;
+            Error ignored;
+            socket_.close(ignored); // The outstanding socket callback owns completion.
+        });
+    }
+
+    bool finished_io(const Error& error) {
+        ++generation_;
+        timer_.cancel();
+        return !error && !expired_;
+    }
+
+    void close_socket() {
+        Error ignored;
+        socket_.close(ignored);
+        if (connected_) active_.close();
+        connected_ = false;
+        received_ = 0;
+    }
+
+    void failed(int reply = -1) {
+        close_socket();
+        if (reply_ == Reply::quit) {
+            ++stats_.quit_errors;
+            return;
+        }
+        ++index_;
+        record_failure(stats_, reply, cfg_.continue_on_failure ? 0 : quota_ - index_);
+        if (cfg_.continue_on_failure && index_ < quota_)
+            asio::post(socket_.get_executor(), [this] { begin_mail(); });
+    }
+
+    const Message& message() const { return message_for(lane_, index_, cfg_); }
+
+    void begin_mail() {
+        started_ = Clock::now();
+        if (connected_) {
+            send(message().mail_from, Reply::mail);
+            return;
+        }
+        reply_ = Reply::greeting;
+        Error error, ignored;
+        socket_.open(Tcp::v4(), error);
+        if (error) return failed();
+        socket_.set_option(Tcp::socket::reuse_address(true), ignored);
+        socket_.bind(local_, error);
+        if (error) return failed();
+        arm_timeout();
+        socket_.async_connect(remote_, [this](const Error& ec) {
+            if (!finished_io(ec)) return failed();
+            Error ignored;
+            socket_.set_option(Tcp::no_delay(true), ignored);
+            connected_ = true;
+            active_.open();
+            read_reply();
+        });
+    }
+
+    void send(std::string_view bytes, Reply reply, std::string_view tail = {}) {
+        reply_ = reply;
+        write_ = bytes;
+        tail_ = tail;
+        write_some();
+    }
+
+    void write_some() {
+        if (write_.empty()) {
+            write_ = tail_;
+            tail_ = {};
+        }
+        if (write_.empty()) {
+            if (reply_ == Reply::accepted) data_end_ = Clock::now();
+            read_reply();
+            return;
+        }
+        // As with SO_SNDTIMEO/SO_RCVTIMEO, restart the timeout after progress.
+        arm_timeout();
+        socket_.async_write_some(asio::buffer(write_.data(), write_.size()), [this](const Error& ec, std::size_t n) {
+            if (!finished_io(ec) || n == 0) return failed();
+            write_.remove_prefix(n);
+            write_some();
+        });
+    }
+
+    int expected() const {
+        switch (reply_) {
+        case Reply::greeting: return 220;
+        case Reply::data: return 354;
+        case Reply::quit: return 221;
+        default: return 250;
+        }
+    }
+
+    void read_reply() {
+        auto begin = input_.begin();
+        for (;;) {
+            const auto end = begin + received_;
+            const auto line_end = std::find(begin, end, '\n');
+            if (line_end == end) break;
+            const auto len = static_cast<std::size_t>(line_end - begin + 1);
+            bool more;
+            try { more = reply_continues({input_.data(), len}, expected()); }
+            catch (const UnexpectedReply& error) { return failed(error.code); }
+            catch (const std::runtime_error&) { return failed(); }
+            received_ -= len;
+            if (received_) std::memmove(input_.data(), input_.data() + len, received_);
+            if (!more) return next();
+        }
+        if (received_ == input_.size()) return failed();
+        arm_timeout();
+        socket_.async_read_some(asio::buffer(input_.data() + received_, input_.size() - received_),
+            [this](const Error& ec, std::size_t n) {
+                if (!finished_io(ec) || n == 0) return failed();
+                received_ += n;
+                read_reply();
+            });
+    }
+
+    void next() {
+        switch (reply_) {
+        case Reply::greeting: return send("EHLO t\r\n", Reply::ehlo);
+        case Reply::ehlo: return send(message().mail_from, Reply::mail);
+        case Reply::mail: return send(message().rcpt_to, Reply::rcpt);
+        case Reply::rcpt: return send("DATA\r\n", Reply::data);
+        case Reply::data: return send(message().data_prefix, Reply::accepted, cfg_.attachment);
+        case Reply::accepted:
+            record_acceptance(stats_, cfg_, started_, data_end_);
+            if (++index_ < quota_) return begin_mail();
+            return send("QUIT\r\n", Reply::quit);
+        case Reply::quit: return close_socket();
+        }
+    }
+
+    Tcp::socket socket_;
+    asio::steady_timer timer_;
+    const BenchConfig& cfg_;
+    WorkerStats& stats_;
+    ActiveConnections& active_;
+    const int lane_, quota_;
+    const Tcp::endpoint local_, remote_;
+    int index_ = 0;
+    Reply reply_ = Reply::greeting;
+    bool connected_ = false, expired_ = false;
+    std::uint64_t generation_ = 0;
+    std::array<char, 4095> input_{};
+    std::size_t received_ = 0;
+    std::string_view write_, tail_;
+    Clock::time_point started_, data_end_;
+};
+
+static void multiplex(int shard, const BenchConfig& cfg, std::vector<WorkerStats>& stats, ActiveConnections& active) {
+    asio::io_context io(1);
+    std::vector<std::unique_ptr<AsyncLane>> lanes;
+    for (int lane = shard; lane < cfg.threads; lane += cfg.io_threads) {
+        lanes.push_back(std::make_unique<AsyncLane>(io, lane, cfg, stats[lane], active));
+        lanes.back()->start();
+    }
+    io.run();
+}
+
+static void latency_percentiles(std::vector<double>& samples, double& p50_ms, double& p99_ms) {
+    p50_ms = p99_ms = 0;
+    const auto n = samples.size();
+    if (n == 0) return;
+    // Nearest ranks without rounding or overflow.
+    const auto p99 = samples.begin() + (n - n / 100 - 1);
+    std::nth_element(samples.begin(), p99, samples.end());
+    p99_ms = *p99;
+    const auto p50 = samples.begin() + (n - n / 2 - 1);
+    if (p50 != p99) std::nth_element(samples.begin(), p50, p99);
+    p50_ms = *p50;
 }
 
 int main(int argc, char* argv[]) try {
@@ -376,6 +626,10 @@ int main(int argc, char* argv[]) try {
         else if (a == "--pipe") cfg.pipeline = true;
         else if (a == "--reuse") cfg.reuse = true;
         else if (a == "--continue-on-failure") cfg.continue_on_failure = true;
+        else if (a == "--time-data-ack") cfg.time_data_ack = true;
+        else if (a == "--time-connection-setup") cfg.time_connection_setup = true;
+        else if (a == "--connection-stats") cfg.connection_stats = true;
+        else if (a == "--client-io-threads") cfg.io_threads = parse_int(value(), a, 1, 8);
         else if (a == "--t") cfg.threads = parse_int(value(), a, 1, std::numeric_limits<int>::max());
         else if (a == "--msgs") cfg.messages = parse_int(value(), a, 0, std::numeric_limits<int>::max());
         else if (a == "--port" || a == "--ports") {
@@ -415,30 +669,65 @@ int main(int argc, char* argv[]) try {
     if (cfg.ports.size() > static_cast<std::size_t>(cfg.threads)) {
         throw std::invalid_argument("--t must provide at least one worker per port");
     }
+    if (cfg.time_connection_setup && cfg.io_threads) {
+        throw std::invalid_argument("--time-connection-setup requires the blocking client");
+    }
+    if (cfg.io_threads) {
+        const auto loopback = [](const auto& ip) { return asio::ip::make_address_v4(ip).is_loopback(); };
+        if (cfg.pipeline || !cfg.reuse || cfg.threads > 256 || cfg.io_threads > cfg.threads || !loopback(cfg.host) ||
+            !std::all_of(cfg.local_ips.begin(), cfg.local_ips.end(), loopback)) {
+            throw std::invalid_argument("--client-io-threads requires loopback, --seq --reuse, and 1..256 sessions");
+        }
+        cfg.connection_stats = true;
+    }
     // A peer may close early after rejecting a command; handle it as a write failure.
     std::signal(SIGPIPE, SIG_IGN);
     prepare_messages(cfg, attachment_kib, sender, recipients);
 
     std::vector<WorkerStats> stats(cfg.threads);
+    ActiveConnections active;
+    const int thread_count = cfg.io_threads ? cfg.io_threads : cfg.threads;
     std::vector<std::thread> threads;
-    threads.reserve(cfg.threads);
-    for (int i = 0; i < cfg.threads; ++i) stats[i].accepted_ms.reserve(messages_for_worker(i, cfg));
+    std::vector<std::exception_ptr> errors(cfg.io_threads);
+    threads.reserve(thread_count);
+    for (int i = 0; i < cfg.threads; ++i) {
+        const auto n = messages_for_worker(i, cfg);
+        stats[i].accepted_ms.reserve(n);
+        if (cfg.time_data_ack) stats[i].data_ack_ms.reserve(n);
+        if (cfg.time_connection_setup) {
+            stats[i].tcp_ms.reserve(cfg.reuse ? std::min(n, 1) : n);
+            stats[i].greeting_ms.reserve(cfg.reuse ? std::min(n, 1) : n);
+        }
+    }
     const auto t0 = Clock::now();
     try {
-        for (int i = 0; i < cfg.threads; ++i) {
-            threads.emplace_back(worker, i, std::cref(cfg), std::ref(stats[i]));
+        for (int i = 0; i < thread_count; ++i) {
+            if (cfg.io_threads) {
+                threads.emplace_back([&, i] {
+                    try { multiplex(i, cfg, stats, active); }
+                    catch (...) { errors[i] = std::current_exception(); }
+                });
+            } else {
+                threads.emplace_back(worker, i, std::cref(cfg), std::ref(stats[i]), cfg.connection_stats ? &active : nullptr);
+            }
         }
     } catch (...) {
         for (auto& t : threads) t.join();
         throw;
     }
     for (auto& t : threads) t.join();
+    for (const auto& error : errors) if (error) std::rethrow_exception(error);
     const double elapsed = std::chrono::duration<double>(Clock::now() - t0).count();
 
-    std::vector<double> accepted_ms;
+    std::vector<double> accepted_ms, data_ack_ms, tcp_ms, greeting_ms;
     std::size_t failed = 0, smtp_451 = 0, other_smtp = 0, transport_fail = 0, unattempted = 0, quit_errors = 0;
     for (const auto& part : stats) {
         accepted_ms.insert(accepted_ms.end(), part.accepted_ms.begin(), part.accepted_ms.end());
+        if (cfg.time_data_ack) data_ack_ms.insert(data_ack_ms.end(), part.data_ack_ms.begin(), part.data_ack_ms.end());
+        if (cfg.time_connection_setup) {
+            tcp_ms.insert(tcp_ms.end(), part.tcp_ms.begin(), part.tcp_ms.end());
+            greeting_ms.insert(greeting_ms.end(), part.greeting_ms.begin(), part.greeting_ms.end());
+        }
         failed += part.failed;
         smtp_451 += part.smtp_451;
         other_smtp += part.other_smtp;
@@ -447,22 +736,34 @@ int main(int argc, char* argv[]) try {
         quit_errors += part.quit_errors;
     }
     const auto accepted = accepted_ms.size();
-    double p99_ms = 0;
-    if (accepted != 0) {
-        // Nearest rank: ceil(0.99 * accepted) - 1, without rounding or overflow.
-        const auto rank = accepted_ms.begin() + (accepted - accepted / 100 - 1);
-        std::nth_element(accepted_ms.begin(), rank, accepted_ms.end());
-        p99_ms = *rank;
-    }
+    double p50_ms, p99_ms;
+    latency_percentiles(accepted_ms, p50_ms, p99_ms);
     std::cout << "pipe=" << (cfg.pipeline ? 'Y' : 'N')
               << " reuse=" << (cfg.reuse ? 'Y' : 'N')
-              << " threads=" << cfg.threads
+              << " threads=" << thread_count
               << " total=" << (accepted + failed) << " ok=" << accepted << " fail=" << failed
               << " elapsed=" << elapsed << "s rate="
               << (elapsed > 0 ? static_cast<std::size_t>(accepted / elapsed) : 0)
-              << " msg/s p99_ms=" << p99_ms << " quit_errors=" << quit_errors
+              << " msg/s p99_ms=" << p99_ms << " p50_ms=" << p50_ms << " quit_errors=" << quit_errors
               << " smtp_451=" << smtp_451 << " other_smtp=" << other_smtp
               << " transport_fail=" << transport_fail << " unattempted=" << unattempted << '\n';
+    if (cfg.time_data_ack) {
+        double data_ack_p50_ms, data_ack_p99_ms;
+        latency_percentiles(data_ack_ms, data_ack_p50_ms, data_ack_p99_ms);
+        std::cout << "data_ack_n=" << data_ack_ms.size() << " data_ack_p50_ms=" << data_ack_p50_ms
+                  << " data_ack_p99_ms=" << data_ack_p99_ms << '\n';
+    }
+    if (cfg.time_connection_setup) {
+        double tcp_p50, tcp_p99, greeting_p50, greeting_p99;
+        latency_percentiles(tcp_ms, tcp_p50, tcp_p99);
+        latency_percentiles(greeting_ms, greeting_p50, greeting_p99);
+        std::cout << "setup_n=" << tcp_ms.size() << " tcp_p50_ms=" << tcp_p50 << " tcp_p99_ms=" << tcp_p99
+                  << " greeting_p50_ms=" << greeting_p50 << " greeting_p99_ms=" << greeting_p99 << '\n';
+    }
+    if (cfg.connection_stats) {
+        std::cout << "client_transport=" << (cfg.io_threads ? "multiplex" : "blocking")
+                  << " sessions=" << cfg.threads << " peak_live=" << active.peak.load() << '\n';
+    }
     return failed != 0 || quit_errors != 0 ? 1 : 0;
 } catch (const std::exception& error) {
     std::cerr << "smtp_client: " << error.what() << '\n';

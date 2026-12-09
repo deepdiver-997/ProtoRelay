@@ -136,6 +136,14 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+        // SMTP owns segment writes; the independently assembled IMAP provider
+        // must read the same root without taking the exclusive writer lock.
+        if (smtp_config.storage.local_segment.root != imap_config.storage.local_segment.root)
+            throw std::runtime_error("Combined server requires matching storage.local_segment roots");
+        imap_config.storage.local_segment.write_smtp = false;
+#endif
+
         // Both listeners use one process-wide sequence. An omitted identity can
         // inherit its peer's explicit identity, but two explicit IDs must agree.
         smtp_config.inherit_snowflake_identity(imap_config);

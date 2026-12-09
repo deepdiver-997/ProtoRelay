@@ -2,11 +2,15 @@
 #define MAIL_SYSTEM_STORAGE_MAIL_BODY_WRITER_H
 
 #include "mail_system/back/storage/i_storage_provider.h"
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+#include "mail_system/back/storage/local_segment_provider.h"
+#endif
 
 #include <atomic>
 #include <cstring>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -33,6 +37,9 @@ public:
         : stream_(std::move(stream)),
           buffer_(buffer_capacity == 0 ? DEFAULT_BUFFER_SIZE : buffer_capacity) {}
 
+    // Retain an open failure until the protocol has consumed DATA and can reply.
+    explicit MailBodyWriter(IoError error) : failure_(std::move(error)), failed_(true) {}
+
     ~MailBodyWriter() { abort(); }
 
     MailBodyWriter(const MailBodyWriter&) = delete;
@@ -40,6 +47,12 @@ public:
 
     bool valid() const { return static_cast<bool>(stream_); }
     bool committed() const { return committed_; }
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    std::string committed_key() const {
+        const auto* result = committed_ ? dynamic_cast<const ILocalSegmentCommittedKey*>(stream_.get()) : nullptr;
+        return result ? result->committed_key() : std::string{};
+    }
+#endif
     // 底层写入是否已失败。失败后 write/commit 恒返回 false，
     // 调用方（如 SmtpsSession::append_body_data）据此对后续数据只丢弃不再重试。
     bool failed() const { return failed_; }
@@ -53,7 +66,7 @@ public:
             return false;
         }
         if (failed_) {
-            error = IoError::permanent("mail body writer already failed");
+            error = failure_.value_or(IoError::permanent("mail body writer already failed"));
             return false;
         }
         if (!stream_) {
@@ -88,7 +101,7 @@ public:
             return true;
         }
         if (failed_) {
-            error = IoError::permanent("mail body writer already failed");
+            error = failure_.value_or(IoError::permanent("mail body writer already failed"));
             return false;
         }
         if (!stream_) {
@@ -99,6 +112,7 @@ public:
             return false;
         }
         if (!stream_->commit(error)) {
+            failure_ = error;
             failed_ = true;
             return false;
         }
@@ -120,7 +134,7 @@ public:
             return;
         }
         if (failed_) {
-            if (cb) cb(false, IoError::permanent("mail body writer already failed"));
+            if (cb) cb(false, failure_.value_or(IoError::permanent("mail body writer already failed")));
             return;
         }
         if (!stream_) {
@@ -181,6 +195,7 @@ private:
 
     bool emit(const char* data, std::size_t size, IoError& error) {
         if (!stream_->write_at(offset_, data, size, error)) {
+            failure_ = error;
             failed_ = true;
             return false;
         }
@@ -192,6 +207,7 @@ private:
     std::vector<char> buffer_;
     std::size_t buffer_used_ = 0;
     std::uint64_t offset_ = 0;   // 已写入流的字节数，不代表已持久化
+    std::optional<IoError> failure_; // Open and synchronous write errors belong to the DATA owner.
     std::atomic<bool> committed_{false};
     std::atomic<bool> failed_{false};
     std::atomic<bool> commit_pending_{false};

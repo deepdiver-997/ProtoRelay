@@ -6,19 +6,43 @@
 #include "mail_system/back/mailServer/outbound/cares_dns_resolver.h"
 #include "mail_system/back/mailServer/outbound/outbound_config.h"
 #include "mail_system/back/common/logger.h"
+#include "mail_system/back/common/smtp_db_experiment.h"
+#include "mail_system/back/db/null_db_pool.h"
+#include "mail_system/back/repository/smtp_metadata_batch_repository.h"
 #include <iostream>
+#include <stdexcept>
 #include <memory>
 #include <netdb.h>
 #include <arpa/inet.h>
 
 namespace mail_system {
+namespace {
+
+std::shared_ptr<repository::IPersistenceRepository> make_smtp_db_experiment(
+    const ServerConfig& cfg, const std::shared_ptr<router::IShardRouter>& router, SmtpDbExperiment experiment) {
+    if (experiment.mode.empty()) return {};
+    auto pool = router ? router->get_db_pool(0) : nullptr;
+    if (!pool || dynamic_cast<NullDBPool*>(pool.get()) || router->shard_count() != 1)
+        throw std::runtime_error("SMTP DB experiment requires the real configured single-shard database pool");
+
+    LOG_SERVER_INFO("SMTP_DB_EXPERIMENT mode={} connector={}", experiment.mode, cfg.db_pool_config.achieve);
+    if (experiment.local_finalizer) return {}; // Keep the stock repository and transaction.
+    return experiment.async_mailbox ? repository::make_sql_persistence_repository(router, true)
+                                    : repository::make_smtp_metadata_batch_repository(
+                                          router, experiment.batch, experiment.multi_row);
+}
+
+} // namespace
 
 SmtpsServer::SmtpsServer(const ServerConfig& config,
      std::shared_ptr<pr::ThreadPoolBase> ioThreadPool,
       std::shared_ptr<pr::ThreadPoolBase> wokerThreadPool,
        std::shared_ptr<router::IShardRouter> shardRouter)
-        : TcpServerBase(config, ioThreadPool, wokerThreadPool, shardRouter) {
+        : TcpServerBase(config, ioThreadPool, wokerThreadPool, shardRouter),
+          m_localFinalizerExperiment(read_smtp_db_experiment(config).local_finalizer) {
     auto cfg = std::atomic_load(&m_config);
+    const auto experiment = read_smtp_db_experiment(*cfg);
+    auto repository = make_smtp_db_experiment(*cfg, m_shardRouter, experiment);
 
     // DNS resolver (共享基础资源，入站验证+出站投递+DNSBL共用)
     m_dnsResolver = std::make_shared<outbound::CaresDnsResolver>();
@@ -33,7 +57,7 @@ SmtpsServer::SmtpsServer(const ServerConfig& config,
     if (m_shardRouter && cfg->use_database) {
         if (!m_persistentQueue) {
             m_persistentQueue = std::make_shared<persist_storage::PersistentQueue>(
-                m_shardRouter, m_workerThreadPool);
+                m_shardRouter, m_workerThreadPool, std::move(repository), experiment.inline_finalizer);
             m_persistentQueue->set_local_domain(m_domain);
             persist_storage::PersistentQueuePressureConfig pressure_config;
             pressure_config.max_inflight_mails = cfg->persist_max_inflight_mails;
@@ -48,7 +72,8 @@ SmtpsServer::SmtpsServer(const ServerConfig& config,
 
         // 新 outbound 引擎：DB 路径下默认启用，PQ 在 has_external_recipient
         // 命中时会调 submit() 触发投递。
-        if (!m_outboundServer) {
+        // Neither local benchmark arm may poll or claim outbound rows.
+        if (!m_outboundServer && !m_localFinalizerExperiment) {
             m_outboundServer = std::make_shared<outbound::OutboundServer>(this);
             // 2026-08-27: 注入 metrics weak_ptr（同 PersistentQueue::inject_metrics 模式）。
             // OutboundServer 内部 5 个指标（attempts/delivered/deferred/bounced/connect_duration）
@@ -57,8 +82,10 @@ SmtpsServer::SmtpsServer(const ServerConfig& config,
             // 把 server_config 平铺字段组装成 OutboundConfig（含 static_routes）
             m_outboundServer->set_config(submission::outbound_config(*cfg));
         }
-        m_persistentQueue->set_outbound_server(m_outboundServer);
-        LOG_SERVER_INFO("OutboundServer (new engine) wired into PersistentQueue");
+        if (m_outboundServer) {
+            m_persistentQueue->set_outbound_server(m_outboundServer);
+            LOG_SERVER_INFO("OutboundServer (new engine) wired into PersistentQueue");
+        }
     } else if (!cfg->perf_mode && m_shardRouter && cfg->external_delivery_enabled) {
         // 无 DB 中继直投：不创建持久化队列（无 DB 不落 mails/outbox），但出站
         // 引擎的 submit() 自包含——静态路由命中时跳过 DNS，outbox 拉取与结果
@@ -90,6 +117,14 @@ SmtpsServer::SmtpsServer(const ServerConfig& config,
 
 SmtpsServer::~SmtpsServer() {
     stop();
+}
+
+bool SmtpsServer::reload_config(const std::string& filename) {
+    if (m_localFinalizerExperiment) {
+        LOG_SERVER_WARN("Config reload is disabled for the SMTP local finalizer fixture");
+        return false;
+    }
+    return MailServerBase::reload_config(filename);
 }
 
 void SmtpsServer::stop(pr::ServerState state) {
