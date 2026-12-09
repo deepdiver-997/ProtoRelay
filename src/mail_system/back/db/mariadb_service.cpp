@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <fcntl.h>
 #include <stdexcept>
+#include <sys/socket.h>
 #include <unistd.h>
 
 namespace mail_system {
@@ -133,12 +134,14 @@ bool MariaDbDriver::ensure_loaded() {
     sym_optional(&mysql_stmt_execute_cont,    "mysql_stmt_execute_cont");
     sym_optional(&mysql_stmt_store_result_start, "mysql_stmt_store_result_start");
     sym_optional(&mysql_stmt_store_result_cont,  "mysql_stmt_store_result_cont");
+    sym_optional(&mysql_real_query_start,      "mysql_real_query_start");
+    sym_optional(&mysql_real_query_cont,       "mysql_real_query_cont");
     sym_optional(&mysql_get_socket,           "mysql_get_socket");
     sym_optional(&mysql_get_timeout_value_ms, "mysql_get_timeout_value_ms");
 
     loaded_ = true;
-    LOG_DATABASE_INFO("MariaDbDriver: libmariadb loaded ({} symbol(s) bound, nonblocking={})",
-                      40, has_nonblocking());
+    LOG_DATABASE_INFO("MariaDbDriver: libmariadb loaded ({} symbol(s) bound, nonblocking={}, text_nonblocking={})",
+                      40, has_nonblocking(), has_nonblocking_transaction());
     return true;
 }
 
@@ -710,7 +713,8 @@ void MariaDBConnection::clear_stmt_cache() {
 struct MariaDBConnection::AsyncStmtOp : std::enable_shared_from_this<AsyncStmtOp> {
     MariaDBConnection* conn;                    // 非拥有（owner 保活）
     std::shared_ptr<MariaDBConnection> owner;   // 保活到 op 结束
-    bool want_result;                           // true=query false=execute
+    bool want_result = false;                   // true=query false=execute
+    bool text_transaction = false;             // fixed transaction commands return only OK/error
     std::string sql;
     std::vector<std::string> params;
 
@@ -740,7 +744,8 @@ struct MariaDBConnection::AsyncStmtOp : std::enable_shared_from_this<AsyncStmtOp
     // 以参数传入，不读 op 成员。
     std::function<void(std::shared_ptr<IDBResult>, bool)> done;
 
-    void complete_fail() { if (done) done(nullptr, false); }
+    void complete(bool ok);
+    void abort_wait();
 
     // 持锁调用：缓存 stmt 执行/读取出错（连接死或 stmt 状态坏）→ 整体清缓存。
     // 全部缓存 stmt 都依赖同一连接，连接挂了必然一起失效；宁可下次重 prepare。
@@ -859,6 +864,28 @@ MariaDBConnection::AsyncStmtOp::StepResult MariaDBConnection::AsyncStmtOp::step(
     std::lock_guard<std::mutex> lk(conn->m_mutex);
     auto& D = MariaDbDriver::instance();
     if (!conn->m_mysql) return {Step::Fail, 0};
+
+    // MySQL does not support preparing every transaction command (e.g. START
+    // TRANSACTION returns ER_UNSUPPORTED_PS). These fixed commands use COM_QUERY
+    // and only need its OK/error response; DML still uses the prepared path below.
+    if (text_transaction) {
+        if (!conn->m_connected) return {Step::Fail, 0};
+        int ret = 0;
+        const int mask = execute_started
+            ? D.mysql_real_query_cont(&ret, conn->m_mysql, last_wait)
+            : D.mysql_real_query_start(&ret, conn->m_mysql, sql.data(), static_cast<unsigned long>(sql.size()));
+        execute_started = true;
+        if (mask) return {Step::Wait, mask};
+        if (ret != 0) {
+            const auto err = D.mysql_errno(conn->m_mysql);
+            if (is_connection_fatal(err)) conn->m_connected = false;
+            LOG_DB_QUERY_ERROR("MariaDB async transaction {} failed: {} (errno: {})", sql,
+                               D.mysql_error(conn->m_mysql), err);
+            return {Step::Fail, 0};
+        }
+        exec_ok = true;
+        return {Step::Done, 0};
+    }
 
     // ---- stmt 获取：缓存命中直接复用（跳过 prepare 往返）；未命中新建后缓存 ----
     if (!stmt) {
@@ -1026,19 +1053,46 @@ bool MariaDBConnection::AsyncStmtOp::wait_request(int mask, pr::net::ReadinessRe
     request.timeout = std::chrono::milliseconds(timeout ? static_cast<long long>(timeout) : (has_io ? -1 : 1000));
     return true;
 }
+void MariaDBConnection::AsyncStmtOp::complete(bool ok) {
+    {
+        std::lock_guard<std::mutex> lock(conn->m_mutex);
+        conn->set_socket_nonblocking(false);
+        conn->m_asyncInFlight.store(false, std::memory_order_release);
+    }
+    // The callback can immediately start a new operation on this connection.
+    if (done) done(result, ok);
+}
+
+void MariaDBConnection::AsyncStmtOp::abort_wait() {
+    if (text_transaction) {
+        // The connector is still suspended mid-command. Don't reuse the session
+        // or let closing cached statements write on the partially consumed stream.
+        {
+            std::lock_guard<std::mutex> lock(conn->m_mutex);
+            auto& D = MariaDbDriver::instance();
+            if (conn->m_mysql) {
+                const auto fd = D.mysql_get_socket(conn->m_mysql);
+                if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
+            }
+        }
+        conn->disconnect();
+    }
+    complete(false);
+}
+
 void MariaDBConnection::AsyncStmtOp::schedule_async_wait(int mask) {
     pr::net::ReadinessRequest request;
-    if (!wait_request(mask, request)) { complete_fail(); return; }
+    if (!wait_request(mask, request)) { abort_wait(); return; }
     auto self = shared_from_this();
     try {
         conn->m_readinessWaiter->async_wait(request, [self](pr::net::ReadinessResult ready) {
-            if (ready.error) { self->complete_fail(); return; }
+            if (ready.error) { self->abort_wait(); return; }
             self->last_wait = connector_events(ready.events);
             self->run();
         });
     } catch (const std::exception& error) {
         LOG_DB_QUERY_ERROR("MariaDB readiness wait failed: {}", error.what());
-        complete_fail();
+        abort_wait();
     }
 }
 bool MariaDBConnection::AsyncStmtOp::blocking_wait(int mask) {
@@ -1054,9 +1108,7 @@ void MariaDBConnection::AsyncStmtOp::run() {
     for (;;) {
         StepResult r = step();
         if (r.s == Step::Done || r.s == Step::Fail) {
-            // step() 已释放锁；回调可能重入连接。result/ok 以参数传入，不读 op 成员——
-            // done 不能捕获 op（否则 op↔done 循环泄漏连接）。
-            if (done) done(result, r.s == Step::Done && exec_ok);
+            complete(r.s == Step::Done && exec_ok);
             return;
         }
         if (conn->m_readinessWaiter->asynchronous()) {
@@ -1064,9 +1116,7 @@ void MariaDBConnection::AsyncStmtOp::run() {
             return;
         }
         if (!blocking_wait(r.mask)) {      // worker：阻塞 poll 后继续迭代
-            exec_ok = false;
-            result.reset();
-            if (done) done(nullptr, false);
+            abort_wait();
             return;
         }
     }
@@ -1086,16 +1136,29 @@ void MariaDBConnection::AsyncStmtOp::run() {
 // 等待钉死；bench/imap REPORT 2026-09-24 采样实锤）。 Conversely 同步 API
 // （pool 初始化脚本 / ping / 同步 query）在本构建 + TLS 下要求阻塞 fd，直接置
 // O_NONBLOCK 会报 "TLS/SSL error"——所以只在异步 op 期间开，done 里恢复。
-void MariaDBConnection::start_async_op(const std::shared_ptr<AsyncStmtOp>& op) {
+bool MariaDBConnection::claim_async_op() {
     bool expected = false;
-    if (!m_asyncInFlight.compare_exchange_strong(expected, true)) {
-        LOG_DB_QUERY_ERROR(
-            "MariaDB async: connection {} 上已有 in-flight op（FSM 链未串行同一连接）",
-            (void*)this);
-        op->complete_fail();
+    if (m_asyncInFlight.compare_exchange_strong(expected, true)) return true;
+    LOG_DB_QUERY_ERROR("MariaDB async: connection {} already has an in-flight operation", (void*)this);
+    return false;
+}
+
+void MariaDBConnection::start_async_op(const std::shared_ptr<AsyncStmtOp>& op) {
+    if (!claim_async_op()) {
+        // Rejection doesn't own the socket mode or the in-flight flag.
+        if (op->done) op->done(nullptr, false);
         return;
     }
-    set_socket_nonblocking(true);
+    bool socket_ready;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        socket_ready = set_socket_nonblocking(true);
+    }
+    if (op->text_transaction && !socket_ready) {
+        LOG_DB_QUERY_ERROR("MariaDB async transaction {} could not enable nonblocking socket IO", op->sql);
+        op->complete(false);
+        return;
+    }
     op->run();
 }
 
@@ -1136,14 +1199,8 @@ void MariaDBConnection::async_query(const std::string& sql,
     op->want_result = true;
     op->sql = sql;
     op->params = params;
-    // done 只捕获 self（连接）和用户 cb，绝不捕获 op：op 持有 done，捕获 op 即循环。
-    // 恢复阻塞 fd 必须在用户 cb 之前——cb 可能链式发起下一条 async 查询，
-    // 那条 op 会在 start_async_op 里重新开非阻塞，先开后关会互相覆盖。
-    op->done = [self = shared_from_this(), cb = std::move(cb)](
-        std::shared_ptr<IDBResult> result, bool /*ok*/) {
-        self->m_asyncInFlight.store(false, std::memory_order_release);
-        self->set_socket_nonblocking(false);
-        if (cb) cb(result);
+    op->done = [cb = std::move(cb)](std::shared_ptr<IDBResult> result, bool /*ok*/) {
+        if (cb) cb(std::move(result));
     };
     start_async_op(op);
 }
@@ -1165,25 +1222,54 @@ void MariaDBConnection::async_execute(const std::string& sql,
     op->want_result = false;
     op->sql = sql;
     op->params = params;
-    op->done = [self = shared_from_this(), cb = std::move(cb)](
-        std::shared_ptr<IDBResult> /*result*/, bool ok) {
-        self->m_asyncInFlight.store(false, std::memory_order_release);
-        self->set_socket_nonblocking(false);
+    op->done = [cb = std::move(cb)](std::shared_ptr<IDBResult> /*result*/, bool ok) {
+        if (cb) cb(ok);
+    };
+    start_async_op(op);
+}
+
+void MariaDBConnection::async_transaction(const char* sql, bool (MariaDBConnection::*sync)(), ExecuteCallback cb) {
+    if (!MariaDbDriver::instance().has_nonblocking_transaction()) {
+        static std::once_flag warned;
+        std::call_once(warned, [] {
+            LOG_DATABASE_WARN("MariaDB: async transaction text API unavailable "
+                              "(mysql_real_query_start/cont or mysql_get_socket missing); "
+                              "START TRANSACTION, COMMIT and ROLLBACK use synchronous text protocol");
+        });
+        if (!cb) return;
+        if (!claim_async_op()) { cb(false); return; }
+        bool ok;
+        try { ok = (this->*sync)(); }
+        catch (...) {
+            m_asyncInFlight.store(false, std::memory_order_release);
+            throw;
+        }
+        m_asyncInFlight.store(false, std::memory_order_release);
+        cb(ok);
+        return;
+    }
+
+    auto op = std::make_shared<AsyncStmtOp>();
+    op->conn = this;
+    op->owner = shared_from_this();
+    op->text_transaction = true;
+    op->sql = sql;
+    op->done = [cb = std::move(cb)](std::shared_ptr<IDBResult> /*result*/, bool ok) {
         if (cb) cb(ok);
     };
     start_async_op(op);
 }
 
 void MariaDBConnection::async_begin_transaction(ExecuteCallback cb) {
-    async_execute("START TRANSACTION", std::move(cb));
+    async_transaction("START TRANSACTION", &MariaDBConnection::begin_transaction, std::move(cb));
 }
 
 void MariaDBConnection::async_commit(ExecuteCallback cb) {
-    async_execute("COMMIT", std::move(cb));
+    async_transaction("COMMIT", &MariaDBConnection::commit, std::move(cb));
 }
 
 void MariaDBConnection::async_rollback(ExecuteCallback cb) {
-    async_execute("ROLLBACK", std::move(cb));
+    async_transaction("ROLLBACK", &MariaDBConnection::rollback, std::move(cb));
 }
 
 // ====================================================================

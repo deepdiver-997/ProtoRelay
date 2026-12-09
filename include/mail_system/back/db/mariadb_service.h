@@ -88,6 +88,8 @@ public:
     int (*mysql_stmt_execute_cont)(int*, MYSQL_STMT*, int) = nullptr;
     int (*mysql_stmt_store_result_start)(int*, MYSQL_STMT*) = nullptr;
     int (*mysql_stmt_store_result_cont)(int*, MYSQL_STMT*, int) = nullptr;
+    int (*mysql_real_query_start)(int*, MYSQL*, const char*, unsigned long) = nullptr;
+    int (*mysql_real_query_cont)(int*, MYSQL*, int) = nullptr;
     my_socket (*mysql_get_socket)(MYSQL*) = nullptr;
     unsigned int (*mysql_get_timeout_value_ms)(const MYSQL*) = nullptr;
 
@@ -97,6 +99,9 @@ public:
                mysql_stmt_execute_start && mysql_stmt_execute_cont &&
                mysql_stmt_store_result_start && mysql_stmt_store_result_cont &&
                mysql_get_socket;
+    }
+    bool has_nonblocking_transaction() const {
+        return mysql_real_query_start && mysql_real_query_cont && mysql_get_socket;
     }
 
 private:
@@ -225,7 +230,9 @@ private:
 
     // 非阻塞状态机：op 结构体 + 驱动逻辑定义在 .cpp（不暴露到头文件）。
     struct AsyncStmtOp;
+    bool claim_async_op();
     void start_async_op(const std::shared_ptr<AsyncStmtOp>& op);
+    void async_transaction(const char* sql, bool (MariaDBConnection::*sync)(), ExecuteCallback cb);
 
     // 异步窗口的 fd 模式开关（仅在异步 op 期间 O_NONBLOCK，结束恢复阻塞）：
     // TLS + 阻塞 fd 会让 *_start/*_cont 内部 SSL_read 直接阻塞（async 退化同步），
