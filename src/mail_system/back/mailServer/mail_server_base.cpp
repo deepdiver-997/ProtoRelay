@@ -45,6 +45,14 @@ bool MailServerBase::reload_config(const std::string& filename) {
                             "max_pending_commits/max_pending_commit_bytes are startup-only; requires restart");
             return false;
         }
+        const auto& old_s3 = current->storage.s3;
+        const auto& new_s3 = replacement.storage.s3;
+        if (new_s3.split_smtp_attachments != old_s3.split_smtp_attachments ||
+            new_s3.split_upload_concurrency != old_s3.split_upload_concurrency ||
+            (old_s3.split_smtp_attachments && replacement.inbound_ack_mode != InboundAckMode::AFTER_PERSIST)) {
+            LOG_SERVER_WARN("Config reload rejected: S3 split settings are startup-only and require after_persist");
+            return false;
+        }
         if (replacement.storage.local_segment != current->storage.local_segment ||
             (current->storage.local_segment.write_smtp &&
              (replacement.inbound_ack_mode != InboundAckMode::AFTER_PERSIST ||
