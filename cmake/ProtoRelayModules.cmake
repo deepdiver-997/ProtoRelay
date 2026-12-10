@@ -231,6 +231,13 @@ protorelay_module(protorelay_mail_core
     src/mail_system/back/mailServer/outbound/cares_dns_resolver.cpp
     src/mail_system/back/mailServer/outbound/outbound_server.cpp
     src/mail_system/back/mailServer/outbound/outbound_smtp_session.cpp)
+if(ENABLE_LOCAL_SEGMENT_STORAGE)
+    target_sources(protorelay_mail_core PRIVATE
+        src/mail_system/back/persist_storage/durable_publish_queue.cpp
+        src/mail_system/back/persist_storage/smtp_durable_spool.cpp
+        src/mail_system/back/repository/smtp_spool_publication.cpp)
+    target_link_libraries(protorelay_mail_core PRIVATE OpenSSL::Crypto)
+endif()
 target_link_libraries(protorelay_mail_core PUBLIC
     protorelay_framework protorelay_runtime protorelay_mail_storage protorelay_smtp_client
     protorelay_db_mysql protorelay_native_net)

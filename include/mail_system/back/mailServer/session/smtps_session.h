@@ -14,6 +14,9 @@
 #include "mail_system/back/algorithm/snow.h"
 #include "mail_system/back/algorithm/line_folder.h"
 #include "mail_system/back/persist_storage/persistent_queue.h"
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+#include "mail_system/back/persist_storage/smtp_durable_spool.h"
+#endif
 #include "mail_system/back/storage/i_storage_provider.h"
 #include "mail_system/back/storage/mail_body_writer.h"
 #include <algorithm>
@@ -72,6 +75,19 @@ public:
 
     void create_mail_on_data_command();
     persist_storage::SubmitOwnedMailResult submit_mail_to_queue();
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    void set_durable_spool(std::shared_ptr<persist_storage::SmtpDurableSpool> spool) { durable_spool_ = std::move(spool); }
+    bool uses_durable_spool() const { return bool(durable_spool_); }
+    bool uses_batched_durable_spool() const { return durable_spool_ && durable_spool_->batched(); }
+    bool durable_spool_recipient_allowed(std::string_view address) const {
+        return durable_spool_ && durable_spool_->accepts_recipient(address);
+    }
+    bool durable_spool_allows_data() const {
+        const auto& addresses = context_.recipient_addresses;
+        return !durable_spool_ || (addresses.size() == 1 && durable_spool_->allows_data(addresses.front()));
+    }
+    bool async_submit_durable_spool(std::chrono::milliseconds timeout, persist_storage::SmtpDurableSpool::Complete complete);
+#endif
     // 无 DB 中继直投：把当前 mail 的外部收件人直交出站引擎（绕过 outbox 持久化）。
     // 仅当 SmtpsServer 装配了直投引擎（non-perf + external_delivery_enabled + 无 PQ）
     // 且存在外部收件人时生效；否则不动 mail 所有权。
@@ -101,6 +117,7 @@ private:
     // 处理写入失败的情况
     // 根据邮件的持久化状态标记为 CANCELLED 或提交删除任务
     void handle_write_failure();
+    void finalize_submission_metadata();
 
     // 将 DATA 阶段收到的正文数据交给 body_writer_
     // 缓冲、刷盘与偏移推进全部由 MailBodyWriter 负责
@@ -129,6 +146,9 @@ private:
     algorithm::LineFolder body_line_folder_;
 
     std::shared_ptr<persist_storage::PersistentQueue> persistent_queue_;
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    std::shared_ptr<persist_storage::SmtpDurableSpool> durable_spool_;
+#endif
     std::shared_ptr<outbound::OutboundServer> outbound_server_;
     persist_storage::PersistSubmissionTicket pending_submission_;
 

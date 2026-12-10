@@ -51,6 +51,63 @@ executor 上用 ticket 的完成通知/定时器竞争一次应答：成功后 2
 同进程 MailSubmissionService 已使用相同的事务完成通知，无需持有 SmtpsServer 指针或
 再造持久化轮询。Webmail 的 Sent 关联也在主分片事务内；SMTP 的传统客户端行为不变。
 
+## 回环实验：本地持久入队后的 SMTP 回执
+
+`PROTORELAY_SMTP_DURABLE_ROOT` 只在启用本地段的实验构建和受限 worktree fixture
+生效。正文先完成段文件及必要目录同步；SMTP 定稿的邮件 ID、收件关系 ID、信封和
+固定 INBOX 身份写入独立 `DurablePublishQueue`。日志写入者确认本地持久化后才在
+连接 executor 发 `250`，不等待 MySQL 发布、不复用原 DB 成功票据、不发送提前的
+IMAP 通知。超时或丢掉回复不撤回已持久的任务；段内容不因结果不明而被删除。
+
+追加确认后，日志写入者把有序号的已持久元数据交给有界内存缓存；缓存满不撤回
+持久入队或 `250`。发布者以日志的未完成序号为准，缓存命中不读对应段帧，漏收或
+重启才从日志读。生产侧写入水位与消费侧「连续发布水位 + 稀疏完成位图」共存在
+`publish.state`，没有额外的派发游标；只有确认提交后才记发布位，只有连续水位能
+授权回收已封口元数据段。
+
+原回环对照仍对固定 INBOX 按序逐封提交，在无独立 SQL 发布凭据的情况下用同一
+写库的邮件、收件关系、INBOX 和 UID 作为重放证据。这条路径要求没有删除、改归属、
+迁移或其他写入者改动证据。
+
+额外设置 `PROTORELAY_SMTP_DURABLE_BATCH=1|4|8`、`PROTORELAY_SMTP_DURABLE_CONNECTIONS=1|2|4`
+以及 `PROTORELAY_SMTP_DURABLE_RECIPIENTS`（固定回环账号列表）启用批量实验，不能与
+旧的单收件人变量混用。每封仍只允许一个已固定的 INBOX。单个 spool owner 同时做日志
+追加、回执、派发和 checkpoint；新邮件、SQL 完成和合批/重试到期是唤醒条件。入口和
+完成共享有界事件队列，给每个在途槽保留完成空间。发布通过不内联的整批异步接口借还
+公共 `MySQLPool` 租约；独立发布池配额不与 RCPT 共用，当前 DB 执行器可以用阻塞驱动，
+spool 不持有连接或 SQL 线程。调度者只允许每个 INBOX 一个在途批次，以日志顺序写入
+多行 SQL；不同 INBOX 可乱序确认。恢复从日志分页重建，不另存消费游标。独立批量
+命名空间检查所有未发布记录，不能用这条路径接管未排空的旧日志。
+
+批事务对固定 INBOX 校验 UIDVALIDITY，使用共享的 schema 就绪锁、该 INBOX 的排他锁
+和现有 UID 触发器。私有 fixture 的 InnoDB 凭据与邮件、收件关系、INBOX 和 UID 在
+同事务提交；凭据绑定稳定 ID、序号、记录摘要和 UID。已确认提交才在 `publish.state`
+置位，结果不明丢弃连接并核验凭据后再确认。失败不确认局部新写入，冲突不跳过队头。
+该凭据表只由隔离测试创建；生产 rollout、凭据保留期和正文生命周期不在本实验中。
+
+这里解耦的是 **DATA 最终回执与 SQL 发布**。启动固定 INBOX、RCPT 解析及后续
+IMAP 可读性仍依赖数据库；`250` 速率不代表最终发布容量。该 fixture 由独立 SMTP
+进程启动，IMAP 单独读取同一私有实例和正文段，不支持在 combined runner 中启用。
+
+### 积压背压（仅回环 fixture，启动时生效）
+
+下列环境变量均使用 `PROTORELAY_SMTP_DURABLE_` 前缀，不改变生产 SMTP 配置：
+
+| 后缀 | 默认 | 含义 |
+| --- | ---: | --- |
+| `MAX_STAGED` | 128 | 已入暂存、尚未确认追加结果的任务数；可下调，不占用 SQL 完成事件的预留空间 |
+| `MAX_SPAN` | 65,536 | 日志序号跨度的硬上限；按 `written - published` 计，包含连续水位之上的稀疏完成 |
+| `MAX_JOURNAL_BYTES` | 128 MiB | 保留日志段字节硬上限，至少两个 16 MiB 段；不含 MIME、状态文件或 DB |
+| `HIGH_SPAN` / `LOW_SPAN` | 49,152 / 32,768 | 达高水位暂停新 DATA，降到低水位恢复；默认从 `MAX_SPAN` 推导，要求 `0 ≤ LOW < HIGH ≤ MAX` |
+| `MIN_FREE_BYTES` | 0（关闭） | 可选的正文、日志卷可用空间门槛；owner 周期采样，另留 1 MiB 给 checkpoint，不是配额或磁盘空间预留 |
+| `PROFILE` | 0（关闭） | `1` 启用时间窗口汇总，不更改 SQL 或同步语义 |
+
+SMTP 在发 `354` 之前读取内存压力状态。不足时返回临时 `451`，不创建正文 writer；
+这一步不预留容量。最终暂存和日志追加仍检查实时状态和实际编码字节，所以并发 DATA
+也可能在正文落盘后被拒绝。段存储无法删除单帧；不因为拒绝或连接断开去删除整段。
+压力只限制新收件，不阻止 SQL 排空、checkpoint 或元数据回收；调低上限后重启可以先
+处理已有积压。明确无追加与结果不明分别处理，任何已回 `250` 的记录都不撤销。
+
 ## 验证
 
 专项测试为 `persist_submission_test` 和 `smtp_persist_ack_test`，覆盖受控的单 worker

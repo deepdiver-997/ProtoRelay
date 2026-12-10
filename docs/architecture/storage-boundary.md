@@ -111,3 +111,58 @@ migration, and wider protocol coverage must be addressed before treating this as
 a production deployment option. A possible
 future compactor can reclaim low-live-ratio segments after switching references
 atomically and waiting for old readers.
+
+## Experimental durable metadata publication journal
+
+`DurablePublishQueue` is an independent local disk queue used by the opt-in
+[SMTP fixture](../mail-system/architecture/persistence-completion.md#回环实验本地持久入队后的-smtp-回执).
+The producer supplies a stable mail ID, a storage namespace, an opaque **committed**
+body locator, and a versioned publication payload after body commit and metadata
+finalization. The queue rejects provisional local segment keys but does not open,
+parse, rewrite, or reclaim the body. Metadata segments, frame offsets, and the
+state snapshot are implementation details of append, pending read, and confirmation.
+The production SMTP path is unchanged.
+
+Use a dedicated existing directory on a local filesystem with one locked owner.
+The versioned, checksummed journal uses bounded rolling metadata segments (16 MiB
+by default, a 128 MiB segment byte budget, and a 65,536-record window above the
+contiguous publish watermark, including sparse completions). An append batch
+fits in one segment. Sync the segment and, for a new segment, its directory
+entry before making its ending offset authoritative. Replace the state file
+with a synced temporary file, same-directory rename and directory sync.
+
+`publish.state` carries both the durable write boundary and the publication
+state: a contiguous watermark and a bitmap of confirmed commits above it
+(default maximum 8 KiB). No separate read or dispatch cursor is authoritative.
+For example, confirmations 1–3 and 9–12 need only 4–8 replayed. A confirmed
+hole closure folds the following run into the watermark in the same snapshot.
+A v1 snapshot reads as an empty bitmap and upgrades on the next state update;
+no metadata segment is rewritten. Older binaries cannot read v2 snapshots.
+Memory admission, dispatch, and an ambiguous commit never set a completion bit.
+
+On reopen the journal verifies the committed range and re-establishes the
+state directory barrier. It trims an active tail or removes a new file only when
+it is provably beyond the recorded write boundary. Damage within the committed
+range is an error. At-least-once replay preserves the record's stable ID; a
+consumer must be idempotent if it committed but the checkpoint did not survive.
+A sync failure poisons the open queue; the caller must reopen rather than assuming
+rollback. Reclaim can remove sealed **metadata** segments covered by the durable
+publish checkpoint. The current segment stays until rotation. Limits bound
+admission, not the lifetime of any referenced body, and these tests do not
+establish physical power-loss durability.
+
+Body writes go through `MailBodyWriter` and the provider's `IWriteStream`; reads
+use `IStorageProvider` with keys from `IMailObjectKeyLayout` or stored locators.
+The provider adapter can resolve a versioned locator to a file, an object or an
+indexed extent without exposing that lookup to the caller. This does not change
+the repository's separate SQL publication contract or make provisional keys
+publishable. Existing `local-segment-v1` locators contain physical offsets and
+are not rewritten by this journal. If body compaction is needed, a future
+version can use logical segment/slot keys and a provider-owned immutable index
+per segment generation.
+Copy live records and validate the new index off the read path; only publication
+of the generation pointer needs a short conditional update or atomic replacement.
+Keep the old generation available until pinned readers are done and protect both
+DB-visible and pending-journal references. A table or file can back the generation
+mapping; readers should not have to take a lock for the duration of a segment
+rewrite. Existing physical locators continue to use their compatible reader.

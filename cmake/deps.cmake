@@ -354,6 +354,10 @@ if(ENABLE_LOCAL_SEGMENT_STORAGE)
         message(FATAL_ERROR "Experimental local segment storage is not supported in deployment object builds")
     endif()
     add_compile_definitions(ENABLE_LOCAL_SEGMENT_STORAGE=1)
+    list(APPEND COMMON_SRCS
+        src/mail_system/back/persist_storage/durable_publish_queue.cpp
+        src/mail_system/back/persist_storage/smtp_durable_spool.cpp
+        src/mail_system/back/repository/smtp_spool_publication.cpp)
 endif()
 if(HAVE_MARIADB)
     list(APPEND COMMON_SRCS

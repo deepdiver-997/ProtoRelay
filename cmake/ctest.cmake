@@ -83,8 +83,9 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
     # 没有地址消毒的模糊测试发现不了这类堆/栈越界
     if(ENABLE_ASAN)
         set(_asan_tests smtps_fsm_test smtps_fsm_concurrency_test imaps_fsm_test
-            readiness_waiter_test async_db_adapter_test account_authentication_test
-            mysql_error_snapshot_test mailbox_repository_test imap_mutation_repository_test webmail_read_repository_test
+            readiness_waiter_test async_db_adapter_test async_transaction_executor_test account_authentication_test
+            mysql_pool_test mysql_error_snapshot_test mailbox_repository_test imap_mutation_repository_test webmail_read_repository_test
+            durable_publish_queue_test
             imap_completion_repository_test webmail_persistence_repository_test
             pop3_repository_test account_repository_test
             persistence_repository_test persistent_queue_contract_test smtp_metadata_batch_repository_test mail_object_key_layout_test

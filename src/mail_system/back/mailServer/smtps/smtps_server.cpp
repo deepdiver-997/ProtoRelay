@@ -7,6 +7,7 @@
 #include "mail_system/back/mailServer/outbound/outbound_config.h"
 #include "mail_system/back/common/logger.h"
 #include "mail_system/back/common/smtp_db_experiment.h"
+#include "mail_system/back/common/smtp_durable_experiment.h"
 #include "mail_system/back/db/null_db_pool.h"
 #include "mail_system/back/repository/smtp_metadata_batch_repository.h"
 #include <iostream>
@@ -32,17 +33,50 @@ std::shared_ptr<repository::IPersistenceRepository> make_smtp_db_experiment(
                                           router, experiment.batch, experiment.multi_row);
 }
 
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+std::shared_ptr<persist_storage::SmtpDurableSpool> make_durable_spool(const ServerConfig& cfg,
+                                                                     const SmtpDurableExperiment& experiment) {
+    const auto body_root = std::filesystem::canonical(experiment.body_root).string();
+    const auto hold = experiment.hold == "before-publish" ? persist_storage::SmtpSpoolHold::before_publish
+                    : experiment.hold == "after-commit"   ? persist_storage::SmtpSpoolHold::after_commit
+                                                         : persist_storage::SmtpSpoolHold::none;
+    if (experiment.batch) {
+        auto writer = persist_storage::open_smtp_spool_batch_writer(cfg.db_pool_config, experiment.db_datadir,
+                                                                    experiment.recipients, experiment.connections,
+                                                                    experiment.spool.profile);
+        auto name_space = body_root + "|" + writer.namespace_id + "|batch-receipt-v1";
+        return std::make_shared<persist_storage::SmtpDurableSpool>(experiment.journal, std::move(name_space),
+            std::move(writer.targets), std::move(writer.submit), hold, experiment.batch, experiment.connections,
+            experiment.spool);
+    }
+    auto writer = persist_storage::open_smtp_spool_writer(cfg.db_pool_config, experiment.db_datadir,
+                                                          experiment.recipients.front(), experiment.spool.profile);
+    auto name_space = body_root + "|" + writer.namespace_id;
+    return std::make_shared<persist_storage::SmtpDurableSpool>(experiment.journal, std::move(name_space),
+        std::move(writer.target), std::move(writer.submit), hold, experiment.spool);
+}
+#endif
+
 } // namespace
 
 SmtpsServer::SmtpsServer(const ServerConfig& config,
      std::shared_ptr<pr::ThreadPoolBase> ioThreadPool,
       std::shared_ptr<pr::ThreadPoolBase> wokerThreadPool,
        std::shared_ptr<router::IShardRouter> shardRouter)
-        : TcpServerBase(config, ioThreadPool, wokerThreadPool, shardRouter),
-          m_localFinalizerExperiment(read_smtp_db_experiment(config).local_finalizer) {
+        : TcpServerBase(config, ioThreadPool, wokerThreadPool, shardRouter) {
     auto cfg = std::atomic_load(&m_config);
     const auto experiment = read_smtp_db_experiment(*cfg);
+    m_smtpDbExperiment = !experiment.mode.empty();
     auto repository = make_smtp_db_experiment(*cfg, m_shardRouter, experiment);
+    const auto durable = read_smtp_durable_experiment(*cfg);
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    if (durable) {
+        auto pool = m_shardRouter ? m_shardRouter->get_db_pool(0) : nullptr;
+        if (!pool || dynamic_cast<NullDBPool*>(pool.get()) || m_shardRouter->shard_count() != 1)
+            throw std::runtime_error("SMTP durable spool requires the real isolated database pool");
+        m_durableSpool = make_durable_spool(*cfg, *durable);
+    }
+#endif
 
     // DNS resolver (共享基础资源，入站验证+出站投递+DNSBL共用)
     m_dnsResolver = std::make_shared<outbound::CaresDnsResolver>();
@@ -54,7 +88,9 @@ SmtpsServer::SmtpsServer(const ServerConfig& config,
         ->set_metrics(get_metrics());
 
     // SMTP 专用：持久化队列和出站投递
-    if (m_shardRouter && cfg->use_database) {
+    if (durable) {
+        LOG_SERVER_INFO("SMTP durable spool fixture: stock queue and outbound poller disabled");
+    } else if (m_shardRouter && cfg->use_database) {
         if (!m_persistentQueue) {
             m_persistentQueue = std::make_shared<persist_storage::PersistentQueue>(
                 m_shardRouter, m_workerThreadPool, std::move(repository), experiment.inline_finalizer);
@@ -73,7 +109,7 @@ SmtpsServer::SmtpsServer(const ServerConfig& config,
         // 新 outbound 引擎：DB 路径下默认启用，PQ 在 has_external_recipient
         // 命中时会调 submit() 触发投递。
         // Neither local benchmark arm may poll or claim outbound rows.
-        if (!m_outboundServer && !m_localFinalizerExperiment) {
+        if (!m_outboundServer && !experiment.local_finalizer) {
             m_outboundServer = std::make_shared<outbound::OutboundServer>(this);
             // 2026-08-27: 注入 metrics weak_ptr（同 PersistentQueue::inject_metrics 模式）。
             // OutboundServer 内部 5 个指标（attempts/delivered/deferred/bounced/connect_duration）
@@ -120,14 +156,23 @@ SmtpsServer::~SmtpsServer() {
 }
 
 bool SmtpsServer::reload_config(const std::string& filename) {
-    if (m_localFinalizerExperiment) {
-        LOG_SERVER_WARN("Config reload is disabled for the SMTP local finalizer fixture");
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    if (m_durableSpool) {
+        LOG_SERVER_WARN("Config reload is disabled for the SMTP durable spool fixture");
+        return false;
+    }
+#endif
+    if (m_smtpDbExperiment) {
+        LOG_SERVER_WARN("Config reload is disabled for the SMTP database fixture");
         return false;
     }
     return MailServerBase::reload_config(filename);
 }
 
 void SmtpsServer::stop(pr::ServerState state) {
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    if (m_durableSpool) m_durableSpool->shutdown();
+#endif
     if (m_outboundServer) { m_outboundServer->stop(); LOG_SERVER_INFO("OutboundServer stopped"); }
     if (m_persistentQueue) {
         m_persistentQueue->shutdown();
@@ -143,6 +188,9 @@ std::shared_ptr<SmtpsSession<pr::TcpConnection>> SmtpsServer::make_tcp_session(
     auto session = std::make_shared<SmtpsSession<pr::TcpConnection>>(
         this, std::move(conn), m_tcp_fsm);
     session->set_listener_config(lc);
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    session->set_durable_spool(m_durableSpool);
+#endif
     return session;
 }
 
@@ -152,6 +200,9 @@ std::shared_ptr<SmtpsSession<pr::SslConnection>> SmtpsServer::make_ssl_session(
     auto session = std::make_shared<SmtpsSession<pr::SslConnection>>(
         this, std::move(conn), m_ssl_fsm);
     session->set_listener_config(lc);
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    session->set_durable_spool(m_durableSpool);
+#endif
     return session;
 }
 

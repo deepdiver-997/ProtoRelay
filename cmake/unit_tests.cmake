@@ -168,7 +168,12 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
     add_executable(async_db_adapter_test test/unit/async_db_adapter_test.cpp)
     target_include_directories(async_db_adapter_test PRIVATE "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/test/unit")
     target_link_libraries(async_db_adapter_test PRIVATE Threads::Threads)
+    add_executable(async_transaction_executor_test test/unit/async_transaction_executor_test.cpp)
+    target_include_directories(async_transaction_executor_test PRIVATE "${PROJECT_SOURCE_DIR}/include")
+    target_link_libraries(async_transaction_executor_test PRIVATE Threads::Threads)
 
+    add_executable(mysql_pool_test test/unit/mysql_pool_test.cpp)
+    target_link_libraries(mysql_pool_test PRIVATE protorelay_db_mysql)
     pr_add_unit_test(mysql_error_snapshot_test SRCS test/unit/mysql_error_snapshot_test.cpp
         LIBS protorelay_db_mysql)
     pr_add_unit_test(account_authentication_test SRCS test/unit/account_authentication_test.cpp
@@ -208,7 +213,18 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
     if(ENABLE_LOCAL_SEGMENT_STORAGE)
         pr_add_unit_test(local_segment_provider_test SRCS test/unit/local_segment_provider_test.cpp
             LIBS protorelay_mail_storage)
+        add_executable(smtp_durable_spool_test test/unit/smtp_durable_spool_test.cpp)
+        target_include_directories(smtp_durable_spool_test PRIVATE "${PROJECT_SOURCE_DIR}/test/unit")
+        setup_mail_target(smtp_durable_spool_test)
+        target_link_libraries(smtp_durable_spool_test PRIVATE protorelay_mail_core)
+        add_test(NAME smtp_durable_spool_test COMMAND smtp_durable_spool_test)
+        set_tests_properties(smtp_durable_spool_test PROPERTIES TIMEOUT 45)
     endif()
+
+    add_executable(durable_publish_queue_test
+        src/mail_system/back/persist_storage/durable_publish_queue.cpp test/unit/durable_publish_queue_test.cpp)
+    target_include_directories(durable_publish_queue_test PRIVATE "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/test/unit")
+    target_link_libraries(durable_publish_queue_test PRIVATE Threads::Threads)
 
     add_executable(smtp_client_contract_test
         src/mail_system/back/smtp_client/client_session.cpp test/unit/smtp_client_contract_test.cpp)

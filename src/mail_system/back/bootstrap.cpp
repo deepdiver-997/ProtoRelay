@@ -13,6 +13,7 @@
 #include "mail_system/back/db/mysql_service.h"
 #include "mail_system/back/db/null_db_pool.h"
 #include "mail_system/back/common/smtp_db_experiment.h"
+#include "mail_system/back/common/smtp_durable_experiment.h"
 #ifdef HAVE_SQLITE3
 #include "mail_system/back/db/sqlite_pool.h"
 #include "mail_system/back/db/sqlite_service.h"
@@ -114,6 +115,7 @@ void ShutdownScope::shutdown() {
 
 Assembled assemble(const ServerConfig& config, const Options& opts) {
     const auto db_experiment = read_smtp_db_experiment(config);
+    (void)read_smtp_durable_experiment(config);
     Assembled out;
     const auto& segment = config.storage.local_segment;
     if (!segment.root.empty()) {

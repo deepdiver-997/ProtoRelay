@@ -264,6 +264,12 @@ template <typename ConnectionType>
 void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_auth(
     std::shared_ptr<pr::SessionBase<ConnectionType>> session)
 {
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    if (static_cast<SmtpsSession<ConnectionType>*>(session.get())->uses_batched_durable_spool()) {
+        engine_.reply_then_settle(session, "502 AUTH disabled for this listener", SmtpsState::WAIT_AUTH);
+        return;
+    }
+#endif
     auto* ctx = static_cast<SmtpsContext*>(session->get_context());
     // 异步认证窗口由引擎 Transition 占据（pause 即刻生效，回调经包装的
     // executor post 回连接线程）。成功出口 stash 的 WAIT_MAIL_FROM/235；
@@ -586,6 +592,15 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_rcpt_to_rcpt_to(
     }
 
     auto* ctx = static_cast<SmtpsContext*>(session->get_context());
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    auto* smtp = static_cast<SmtpsSession<ConnectionType>*>(session.get());
+    if (smtp->uses_batched_durable_spool() &&
+        (!ctx->recipient_addresses.empty() || !smtp->durable_spool_recipient_allowed(recipient))) {
+        engine_.reply_then_settle(session, "550 5.7.1 Only one pinned local recipient is allowed",
+                                  SmtpsState::WAIT_RCPT_TO);
+        return;
+    }
+#endif
 
     // 认证客户端（465/587 提交）：允许任意收件人（含外部域名，按提交模式转发）
     if (ctx->is_authenticated) {
@@ -686,6 +701,15 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_data_data(
     std::shared_ptr<pr::SessionBase<ConnectionType>> session)
 {
     auto* smtp_session = dynamic_cast<SmtpsSession<ConnectionType>*>(session.get());
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    if (smtp_session && !smtp_session->durable_spool_allows_data()) {
+        auto transition = engine_.begin_transition(session, std::nullopt);
+        transition.finish_closing();
+        session->do_async_write("451 Requested action aborted: durable spool admission rejected\r\n",
+            [](auto s, const std::error_code&) { s->close(); });
+        return;
+    }
+#endif
     if (smtp_session) smtp_session->create_mail_on_data_command();
 
     // shape A 收口：354 + 落 IN_MESSAGE + 续读，不 drain（旧的"写回调里
@@ -900,6 +924,31 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
                 if (!c->spf_checked) { c->spf_result = vr->spf.result; c->spf_checked = true; }
                 c->verification_run = true;
             }
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+            if (smtp_session->uses_durable_spool()) {
+                using persist_storage::SmtpSpoolCompletion;
+                const auto timeout = std::chrono::milliseconds(
+                    std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config)->inbound_persist_wait_timeout_ms);
+                if (smtp_session->async_submit_durable_spool(timeout, [session, transition](SmtpSpoolCompletion result) {
+                        if (session->is_closed()) return;
+                        if (result == SmtpSpoolCompletion::durable) {
+                            static_cast<SmtpsSession<ConnectionType>*>(session.get())->reset_mail_state();
+                            static_cast<MailServerBase*>(session->get_server())->increment_mails_accepted();
+                            // The record is recoverable, but the INBOX may not be visible yet.
+                            transition->finish(SmtpsState::WAIT_MAIL_FROM, "250 OK");
+                            return;
+                        }
+                        transition->finish_closing();
+                        session->do_async_write("451 Requested action aborted: durable spool unavailable\r\n",
+                            [](auto s, const std::error_code&) { s->close(); });
+                    })) return;
+                smtp_session->discard_current_mail();
+                transition->finish_closing();
+                session->do_async_write("451 Requested action aborted: durable spool admission rejected\r\n",
+                    [](auto s, const std::error_code&) { s->close(); });
+                return;
+            }
+#endif
             // submit_mail_to_queue() may take ownership. Versioned storage requires
             // a confirmed DB commit even if the current ACK policy changes.
             const auto* message = smtp_session->get_mail();

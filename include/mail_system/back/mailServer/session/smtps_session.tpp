@@ -338,14 +338,7 @@ void SmtpsSession<ConnectionType>::create_mail_on_data_command() {
 }
 
 template <typename ConnectionType>
-persist_storage::SubmitOwnedMailResult SmtpsSession<ConnectionType>::submit_mail_to_queue() {
-    persist_storage::SubmitOwnedMailResult result;
-    if (!this->get_mail()) {
-        result.error = "no current mail";
-        LOG_SESSION_WARN("No mail to submit");
-        return result;
-    }
-
+void SmtpsSession<ConnectionType>::finalize_submission_metadata() {
     if (!context_.parsed_subject.empty()) {
         this->get_mail()->subject = context_.parsed_subject;
     }
@@ -357,7 +350,17 @@ persist_storage::SubmitOwnedMailResult SmtpsSession<ConnectionType>::submit_mail
     for (auto& att : context_.streamed_attachments) {
         this->get_mail()->attachments.push_back(std::move(att));
     }
+}
 
+template <typename ConnectionType>
+persist_storage::SubmitOwnedMailResult SmtpsSession<ConnectionType>::submit_mail_to_queue() {
+    persist_storage::SubmitOwnedMailResult result;
+    if (!this->get_mail()) {
+        result.error = "no current mail";
+        LOG_SESSION_WARN("No mail to submit");
+        return result;
+    }
+    finalize_submission_metadata();
     const auto& body_path = this->get_mail()->body_path;
     if (storage::is_pending_local_segment_key(body_path)) {
         result.error = "local segment locator is not committed";
@@ -395,6 +398,57 @@ persist_storage::SubmitOwnedMailResult SmtpsSession<ConnectionType>::submit_mail
 
     return result;
 }
+
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+template <typename ConnectionType>
+bool SmtpsSession<ConnectionType>::async_submit_durable_spool(
+    std::chrono::milliseconds timeout, persist_storage::SmtpDurableSpool::Complete complete) {
+    using persist_storage::SmtpSpoolCompletion;
+    const auto* message = this->get_mail();
+    if (!durable_spool_ || !message) return false;
+    finalize_submission_metadata();
+    if (context_.is_authenticated || context_.shard_index != 0 || message->to.size() != 1 ||
+        message->ids.size() != 1 || !durable_spool_->accepts_recipient(message->to.front()) ||
+        message->save_sent_copy || !message->source_message_id.empty() || !message->attachments.empty() ||
+        !storage::is_local_segment_key(message->body_path) || storage::is_pending_local_segment_key(message->body_path))
+        return false;
+
+    struct Wait {
+        std::shared_ptr<pr::net::ITimer> timer;
+        persist_storage::SmtpDurableSpool::Complete complete;
+    };
+    auto executor = this->get_connection().executor();
+    auto wait = std::make_shared<Wait>(Wait{executor->make_timer(), std::move(complete)});
+    const auto finish = [wait](SmtpSpoolCompletion result) {
+        // Both the timer and the writer notification dispatch on this executor.
+        if (!wait->complete) return;
+        auto notify = std::move(wait->complete);
+        try { wait->timer->cancel(); } catch (...) {}
+        notify(result);
+    };
+    persist_storage::SmtpSpoolMail record{message->id, message->ids.front(), static_cast<int64_t>(message->send_time),
+                                         message->body_path, message->from, message->subject};
+    const bool admitted = durable_spool_->submit(std::move(record), message->to.front(),
+        [executor, finish](SmtpSpoolCompletion result) {
+        try { executor->post([finish, result] { finish(result); }); }
+        catch (...) { LOG_SESSION_ERROR("Cannot dispatch durable spool completion"); }
+    });
+    if (!admitted) return false;
+
+    // Accepted staging work may become durable even if this connection closes
+    // or times out. The session must no longer compensate by discarding it.
+    mail_.reset();
+    try {
+        wait->timer->expires_after(timeout);
+        wait->timer->async_wait([finish](const std::error_code& error) {
+            if (!error) finish(SmtpSpoolCompletion::unknown);
+        });
+    } catch (...) {
+        finish(SmtpSpoolCompletion::unknown);
+    }
+    return true;
+}
+#endif
 
 template <typename ConnectionType>
 void SmtpsSession<ConnectionType>::transfer_mail_ownership_to_outbound() {

@@ -33,7 +33,10 @@ protected:
         std::unique_ptr<pr::SslConnection> conn, const ListenerConfig& lc) override;
 
 private:
-    const bool m_localFinalizerExperiment;
+    bool m_smtpDbExperiment = false;
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    std::shared_ptr<persist_storage::SmtpDurableSpool> m_durableSpool;
+#endif
     std::shared_ptr<TraditionalSmtpsFsm<pr::TcpConnection>> m_tcp_fsm;
     std::shared_ptr<TraditionalSmtpsFsm<pr::SslConnection>> m_ssl_fsm;
 
