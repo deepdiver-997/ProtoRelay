@@ -808,6 +808,15 @@ std::string MySQLService::get_service_name() const {
     return "MySQL";
 }
 
+bool MySQLService::prepare_worker_thread() noexcept {
+    struct ThreadContext {
+        const bool ready = mysql_thread_init() == 0;
+        ~ThreadContext() { if (ready) mysql_thread_end(); }
+    };
+    thread_local const ThreadContext context;
+    return context.ready;
+}
+
 MySQLService& MySQLService::get_instance() {
     std::lock_guard<std::mutex> lock(s_mutex);
     if (!s_instance) {

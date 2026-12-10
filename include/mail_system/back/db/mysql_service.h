@@ -104,6 +104,11 @@ public:
 
     std::string get_service_name() const override;
 
+    // Dedicated DB workers must call this before touching a MySQL handle
+    // created on another thread. On failure, do not use the pool on that worker.
+    // A successful initialization is paired with cleanup on thread exit.
+    static bool prepare_worker_thread() noexcept;
+
     // 获取单例实例
     static MySQLService& get_instance();
 
