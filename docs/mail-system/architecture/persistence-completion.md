@@ -16,7 +16,7 @@ Webmail 通过 MailSubmissionService 写正文并移交队列，不连接本机 
 | accepted=false | 未接收，rejected_mail 返还所有权，error 给出背压/关机等原因 |
 | accepted=true | 已进入内存队列，得到 PersistSubmissionTicket；不表示崩溃可恢复 |
 | ticket.async_wait(executor, timeout, callback) | 非阻塞等待，回调总在指定 executor 的 strand 上执行 |
-| SUCCESS | DB 模式的主分片元数据/outbox 事务已经确认提交；去重命中另带 deduplicated=true |
+| SUCCESS | 主分片元数据/outbox 事务已确认时附带 `publication=confirmed`；去重命中另带 `deduplicated=true`。仅完成文件写入仍可成功，但不表示发布 |
 | FAILED / CANCELLED | 处理失败或在开始之前取消；失败事务等待 rollback 完成才发布结果 |
 | timed_out=true | 该次等待结束，持久化终态可能尚未确定；不改写共享持久化状态 |
 
@@ -48,6 +48,12 @@ executor 上用 ticket 的完成通知/定时器竞争一次应答：成功后 2
 超时后 451 关闭。已关闭的 session 忽略晚到通知。after_enqueue 仍由配置显式选择，
 维持原来的内存入队后应答语义，不把它改称 durable acceptance。
 
+DATA 收尾通过 `SmtpsSession::async_submit_mail` 交接已经提交的 MIME 定位及定稿元数据。
+SMTP 的新正文布局由配置的存储 provider 决定，与选哪个发布队列无关。
+回执区分内存入队、无 DB 接收、本地日志耐久和已发布；只有已发布才通知 IMAP IDLE。
+明确未入队的邮件仍由 session 处理；交接后，SMTP 不因等待超时或结果不明做补偿性删除。
+旧 `PersistentQueue` 仍不写本地元数据 journal，原有事务清理规则不变。
+
 同进程 MailSubmissionService 已使用相同的事务完成通知，无需持有 SmtpsServer 指针或
 再造持久化轮询。Webmail 的 Sent 关联也在主分片事务内；SMTP 的传统客户端行为不变。
 
@@ -76,8 +82,12 @@ IMAP 通知。超时或丢掉回复不撤回已持久的任务；段内容不因
 完成共享有界事件队列，给每个在途槽保留完成空间。发布通过不内联的整批异步接口借还
 公共 `MySQLPool` 租约；独立发布池配额不与 RCPT 共用，当前 DB 执行器可以用阻塞驱动，
 spool 不持有连接或 SQL 线程。调度者只允许每个 INBOX 一个在途批次，以日志顺序写入
-多行 SQL；不同 INBOX 可乱序确认。恢复从日志分页重建，不另存消费游标。独立批量
-命名空间检查所有未发布记录，不能用这条路径接管未排空的旧日志。
+多行 SQL；不同 INBOX 可乱序确认。恢复从日志分页重建，不另存消费游标。记录中的
+`body_locator` 是已经提交的 `local-segment-v1` 定位，发布时原样写入现有的
+`mails.body_path`；历史单文件收件走旧队列，不产生这种日志。日志命名空间绑定规范化正文根、
+MySQL 实例 UUID、schema 和发布 profile（批量路径有独立后缀）。启动会在接收之前校验
+未发布记录的命名空间、mail ID、固定 INBOX 和 UIDVALIDITY；不能把未排空的日志指给另一组
+根目录、库或收件路径。命名空间是重放校验，不能代替备份恢复时对正文实际存在的核验。
 
 批事务对固定 INBOX 校验 UIDVALIDITY，使用共享的 schema 就绪锁、该 INBOX 的排他锁
 和现有 UID 触发器。私有 fixture 的 InnoDB 凭据与邮件、收件关系、INBOX 和 UID 在
@@ -108,7 +118,18 @@ SMTP 在发 `354` 之前读取内存压力状态。不足时返回临时 `451`�
 压力只限制新收件，不阻止 SQL 排空、checkpoint 或元数据回收；调低上限后重启可以先
 处理已有积压。明确无追加与结果不明分别处理，任何已回 `250` 的记录都不撤销。
 
+## 启用边界
+
+当前可合入的是默认关闭的实验实现，不是生产发布模式。启用前需要验证多收件人和出站、
+长时间积压与拒收恢复、凭据保留和正文回收，以及 DB/正文/journal 的一致备份与恢复。
+合并不会迁移历史文件，也不会改变已有 SMTP ACK 策略。性能结果见 [SMTP 基准总览](../../../test/bench/smtp/REPORT.md)
+和 [durable spool 实验](../../../test/bench/smtp/durable-spool.md)。
+
 ## 验证
+
+`test/bench/smtp/smtp_durable_spool_test.py --case mixed` 在同一隔离 INBOX 依次写入历史单文件、
+普通队列的段正文及 spool 的段正文。后两封只产生段 locator，没有单文件副本；只有 spool
+写发布日志。最后通过同一个 IMAP 读取端逐封比较原始 MIME 字节，并核对 UID 和 UIDNEXT。
 
 专项测试为 `persist_submission_test` 和 `smtp_persist_ack_test`，覆盖受控的单 worker
 饥饿时序、提交前无 250、提交与取消竞争、超时后晚到成功、回滚完成边界、完成前后
@@ -116,12 +137,16 @@ SMTP 在发 `354` 之前读取内存压力状态。不足时返回临时 `451`�
 [专项复盘](../../bugfixes/2026-10-18-persist-completion-callback.md)。
 
 ```sh
-cmake --build build-release --target persist_submission_test smtp_persist_ack_test -j 8
-ctest --test-dir build-release -R 'persist_submission_test|smtp_persist_ack_test' --output-on-failure
-.venv/bin/python test/scripts/webmail_send_smoke.py --db-config config/db_config.json
+./build.sh Release && bash test/run_all_tests.sh --no-build
+# 以下入口要求已有段存储实验构建，并且只使用分配的私有回环夹具。
+python3 -B test/bench/smtp/smtp_durable_spool_test.py --bin-dir build/segment --case all
+python3 -B test/bench/smtp/smtp_durable_spool_batch_test.py --bin-dir build/segment --case all
 ```
 
-本轮验收：Release 全构建及 34/34 CTest 通过；`persist_submission_test`、
+新增负例验证临时定位、错误 mail ID、日志定位与 payload 不一致，以及重启时错误命名空间或
+邮箱代次；拒绝后仍能用原配置恢复同一条未发布记录。
+
+2026-10-18 历史验收：Release 全构建及 34/34 CTest 通过；`persist_submission_test`、
 `smtp_persist_ack_test`、`smtps_fsm_concurrency_test` 在 ASan/UBSan 下通过
 （macOS 使用 ASAN_OPTIONS=detect_leaks=0）。真实本机 HTTP 登录→SMTP AUTH→
 持久化→To/Cc 收件箱与正文读取、配额及注销闭环通过，未向外部账号发信。

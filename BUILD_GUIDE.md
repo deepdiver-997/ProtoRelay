@@ -273,11 +273,14 @@ python3 cl.py --mode mta-relay --messages 10 --concurrency 2 --verbose
 ```
 
 ### 性能压测（C++ smtp_client，推荐）
+
+隔离环境的运行方法与完整矩阵见 [SMTP 基准索引](test/bench/smtp/REPORT.md#运行方法)。
+
 ```bash
 # 启动服务器
 ./build/smtpsServer -c config/smtpsConfig.json
 
-# 全矩阵压测（详见 test/bench/bench-report.md）
+# 四象限客户端示例
 ./build/smtp_client --pipe --reuse --t 32 --msgs 50000   # 最大吞吐
 ./build/smtp_client --seq --reuse --t 16 --msgs 5000     # MTA 中继模拟
 ./build/smtp_client --pipe --t 4 --msgs 5000             # pipeline per-conn

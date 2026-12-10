@@ -42,6 +42,22 @@ local cache publication. Existing MIME parser tests exercise legacy JSON compati
 
 `mail_object_key_layout_test` checks legacy key vectors, generic placement, configuration parsing, decorator lifetime and metadata forwarding. Remote provider checks construct layouts without performing HTTP requests.
 
+## Persisted body locator
+
+| Body layout | Value stored in `mails.body_path` | How it is read |
+| --- | --- | --- |
+| Historical single file or whole object | The existing file path or object key | The configured shard provider opens the whole MIME |
+| Local rolling segment | `local-segment-v1/<segment>/<offset>/<length>/<mail_id>` | The local segment reader validates the referenced frame and returns its exact MIME |
+| S3 split write | `mail-split-v1/...` root key | The S3 mail reader follows the manifest or reads its raw variant and returns the exact MIME |
+
+These are values in the same column, not different schemas. The layout prefix
+is not a shard, bucket or root selector: historical file paths and S3 object keys
+are not interchangeable, and the configured shard still has to select a compatible
+provider and the original storage. A missing provider never turns a versioned key
+into a filesystem path for IMAP FETCH or SEARCH. To roll back a layout, stop new
+writes but keep compatible readers and the referenced storage until all live
+references have been retired. Cross-backend migration is not a config-only switch.
+
 ## S3 SMTP split objects
 
 Database, routing, and storage configuration select the backends a process uses.
@@ -90,8 +106,12 @@ one PUT for every workload.
 and IMAP must use the same root; an exclusive writer lock allows one writer and
 any number of readers on that machine. Provision the root's parent before
 startup. The experiment requires plain MySQL, one shard without overrides, and
-`after_persist` with external delivery off and local recipients for SMTP writes. Legacy local files, attachment paths and non-SMTP writes stay on the
-existing provider. No production configuration or S3 behavior is changed.
+`after_persist` with external delivery off and local recipients for SMTP writes.
+With `write_smtp` enabled, both the stock `PersistentQueue` and the durable SMTP
+spool write new SMTP MIME only as `local-segment-v1`; the publication mode does
+not choose a body layout. The same provider reads historical local files using
+stored keys. Attachment paths and non-SMTP writes stay on the existing provider.
+No production configuration or S3 behavior is changed.
 
 Segments store complete MIME as length- and checksum-framed records. The writer
 bounds staged bytes, queued work and batch age, and rolls before exceeding the
@@ -118,9 +138,11 @@ atomically and waiting for old readers.
 [SMTP fixture](../mail-system/architecture/persistence-completion.md#回环实验本地持久入队后的-smtp-回执).
 The producer supplies a stable mail ID, a storage namespace, an opaque **committed**
 body locator, and a versioned publication payload after body commit and metadata
-finalization. The queue rejects provisional local segment keys but does not open,
-parse, rewrite, or reclaim the body. Metadata segments, frame offsets, and the
-state snapshot are implementation details of append, pending read, and confirmation.
+finalization. The generic journal rejects provisional local segment keys but does
+not open, parse, rewrite, or reclaim the body. Its metadata offsets are not MIME
+offsets. The SMTP fixture additionally requires a final local-segment locator
+whose embedded mail ID matches the publication record. It copies that locator
+unchanged into `mails.body_path`; the journal is not in the IMAP read path.
 The production SMTP path is unchanged.
 
 Use a dedicated existing directory on a local filesystem with one locked owner.
@@ -151,12 +173,14 @@ publish checkpoint. The current segment stays until rotation. Limits bound
 admission, not the lifetime of any referenced body, and these tests do not
 establish physical power-loss durability.
 
-Body writes go through `MailBodyWriter` and the provider's `IWriteStream`; reads
-use `IStorageProvider` with keys from `IMailObjectKeyLayout` or stored locators.
-The provider adapter can resolve a versioned locator to a file, an object or an
-indexed extent without exposing that lookup to the caller. This does not change
-the repository's separate SQL publication contract or make provisional keys
-publishable. Existing `local-segment-v1` locators contain physical offsets and
+SMTP body writes go through `MailBodyWriter::open_smtp` and the provider's
+`IWriteStream`. Only a successful `CommittedMailBody` result populates
+`mail.body_path`; the key used to open a stream is not a publication reference.
+Streams that assign a final locator at commit use `ICommittedMailBodyLocator`.
+Reads use `IStorageProvider` with the stored locator, independent of the current
+write policy. The provider resolves it to a file, an object, or an indexed extent.
+This does not change the repository's SQL publication contract. Existing
+`local-segment-v1` locators contain physical offsets and
 are not rewritten by this journal. If body compaction is needed, a future
 version can use logical segment/slot keys and a provider-owned immutable index
 per segment generation.

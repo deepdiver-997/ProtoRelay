@@ -2,7 +2,7 @@
 # SMTP 压测 profiling 闭环 —— 高负载下采样找热点，输出 top-N 热点表。
 #
 # 流程: 起 release smtpsServer → 后台压测（smtp_client 发信）→ 采样服务 PID N 秒
-#       → 折叠成 top-N 热点表 → 追加进 smtp/REPORT.md。
+#       → 折叠成 top-N 热点表 → 写入 build/smtp-profiles/run.XXXXXX/report.md。
 #
 # 平台: macOS `sample`（内置）/ Linux `perf`（见 imap/profile.sh 同款说明）。
 #
@@ -17,8 +17,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"   # smtp/ → bench/ → test/ → 根
-BENCH_DIR="$ROOT/test/bench"
-REPORT="$BENCH_DIR/smtp/REPORT.md"
+PROFILE_DIR="$ROOT/build/smtp-profiles"
 
 SERVER="$ROOT/build-release/smtpsServer"
 CONFIG="${CONFIG:-$ROOT/config/smtpsConfig.json}"
@@ -51,6 +50,10 @@ fi
 CLIENT="$ROOT/build/smtp_client"
 [[ -x "$CLIENT" ]] || { echo "[error] smtp_client not built: cmake --build build --target smtp_client -j 4" >&2; exit 1; }
 [[ -f "$CONFIG" ]] || { echo "[error] config not found: $CONFIG" >&2; exit 1; }
+
+mkdir -p "$PROFILE_DIR"
+RUN_DIR="$(mktemp -d "$PROFILE_DIR/run.XXXXXX")"
+REPORT="$RUN_DIR/report.md"
 
 STAMP="$(date '+%Y-%m-%d %H:%M')"
 UNAME="$(uname -s)"
@@ -126,8 +129,8 @@ fi
     echo "|---------|---------|"
     echo "$TOP_TABLE"
     echo ""
-} >> "$REPORT"
+} > "$REPORT"
 
-echo "[profile] done — 热点 top-$TOPN 已追加到 $REPORT"
+echo "[profile] done — 热点 top-$TOPN 已写入 $REPORT"
 echo "----- 采样 top-$TOPN -----"
 echo "$TOP_TABLE"
