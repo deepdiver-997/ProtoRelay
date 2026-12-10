@@ -269,6 +269,7 @@ void committed_result_survives_cancel_shutdown_and_postcommit_exception() {
         assert(!submission.ticket.completion->result() && f.repository->copies == 0);
         f.finalize(); auto result = submission.ticket.completion->result();
         assert(result && result->status == PersistStatus::SUCCESS && !result->deduplicated);
+        assert(result->publication == PublishConfirmation::confirmed);
         assert(f.repository->copies == 1 && f.repository->erases == 0 && std::filesystem::exists(body));
         assert(!f.queue->inflight_count() && f.repository->pool->returns == 2);
         std::filesystem::remove(body);
@@ -284,6 +285,7 @@ void cleanup_is_deferred_and_keeps_distinct_terminal_outcomes() {
         const bool failed = disposition == PersistenceDisposition::failed;
         assert(result->status == (failed ? PersistStatus::FAILED : PersistStatus::SUCCESS));
         assert(result->deduplicated == (disposition == PersistenceDisposition::deduplicated));
+        assert(result->publication == (result->deduplicated ? PublishConfirmation::confirmed : PublishConfirmation::none));
         assert(f.repository->copies == 0 && f.repository->erases == (failed ? 1 : 0));
         assert(std::filesystem::exists(body) == (disposition == PersistenceDisposition::file_only));
         assert(!f.queue->inflight_count()); std::filesystem::remove(body);
@@ -350,6 +352,7 @@ void uncertain_split_commit_never_erases_objects_or_rows() {
         f.workers->drain();
         const auto result = submission.ticket.completion->result();
         assert(result && result->status == (committed ? PersistStatus::SUCCESS : PersistStatus::FAILED));
+        assert(result->publication == (committed ? PublishConfirmation::confirmed : PublishConfirmation::unknown));
         if (!committed) assert(result->error == "primary failed");
         assert(shard_zero->removed.empty() && written->removed.empty() && !f.repository->erases);
         assert(f.repository->copies == (committed ? 1 : 0) && !f.queue->inflight_count());

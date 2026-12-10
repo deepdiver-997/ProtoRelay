@@ -7,7 +7,6 @@
 #include "mail_system/back/inbound/inbound_verifier.h"
 #include "mail_system/back/mailServer/idle_push_registry.h"
 #include "mail_system/back/storage/i_storage_provider.h"
-#include "mail_system/back/storage/mail_body_key.h"
 #include "mail_system/back/common/mime_parser.h"
 #include <filesystem>
 #include <stdexcept>
@@ -54,58 +53,6 @@ inline bool ip_in_trusted_networks(const std::string& ip,
 template <typename ConnectionType>
 void TraditionalSmtpsFsm<ConnectionType>::cleanup_streamed_attachments(SmtpsContext* ctx) {
     if (ctx) algorithm::cleanup_streamed_attachments(*ctx);
-}
-
-template <typename ConnectionType>
-void TraditionalSmtpsFsm<ConnectionType>::cleanup_mail_files(mail* m) {
-    if (!m->body_path.empty()) std::remove(m->body_path.c_str());
-    for (const auto& p : m->attachments)
-        if (!p.filepath.empty()) std::remove(p.filepath.c_str());
-}
-
-// ========== 持久化函数实现 ==========
-template <typename ConnectionType>
-bool TraditionalSmtpsFsm<ConnectionType>::persist_mails_sync(
-    SmtpsSession<ConnectionType>* session, std::string& error)
-{
-    if (!session->mail_) { LOG_SMTP_DETAIL_WARN("No mail to persist"); return true; }
-    LOG_SMTP_DETAIL_DEBUG("Starting to persist 1 mail");
-    auto& m = session->mail_;
-    LOG_SMTP_DETAIL_DEBUG("Mail ID: {} Body size: {}", m->id, m->body.size());
-    LOG_SMTP_DETAIL_DEBUG("Saving to file: {}", m->body_path);
-
-    if (m->persist_status == mail_system::persist_storage::PersistStatus::SUCCESS) {
-        LOG_SMTP_DETAIL_DEBUG("Mail already persisted, skipping");
-        return true;
-    } else {
-        if (m->persist_status == mail_system::persist_storage::PersistStatus::PENDING) {
-            LOG_SMTP_DETAIL_DEBUG("Mail persist status not started, skipping");
-            m->persist_status = mail_system::persist_storage::PersistStatus::CANCELLED;
-        }
-        cleanup_mail_files(m.get());
-        LOG_SMTP_DETAIL_DEBUG("Cleaned up previous mail files due to failed persist");
-        return false;
-    }
-    LOG_SMTP_DETAIL_DEBUG("All mails persisted successfully");
-    return true;
-}
-
-template <typename ConnectionType>
-bool TraditionalSmtpsFsm<ConnectionType>::persist_and_reply(std::shared_ptr<pr::SessionBase<ConnectionType>> session) {
-    auto* smtp_session = static_cast<SmtpsSession<ConnectionType>*>(session.get());
-    std::string error;
-    bool ok = persist_mails_sync(smtp_session, error);
-    std::string reply = ok ? "221 Bye\r\n" : ("451 " + error + "\r\n");
-    session->do_async_write(reply,
-        [](std::shared_ptr<pr::SessionBase<ConnectionType>> s, const std::error_code& ec) mutable {
-            if (ec) LOG_SMTP_DETAIL_ERROR("Error sending QUIT reply: {}", ec.message());
-            auto timer = s->get_connection().executor()->make_timer();
-            timer->expires_after(std::chrono::milliseconds(100));
-            timer->async_wait([s, timer](const std::error_code& ec) mutable {
-                if (!ec) s->close();
-            });
-        });
-    return ok;
 }
 
 // ========== 初始化 ==========
@@ -798,13 +745,12 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_commit(
     // Local providers mmap; remote providers reconstruct/download just once.
     const bool has_body = smtp_session->get_mail() && !smtp_session->get_mail()->body_path.empty();
     const std::string body_key = has_body ? smtp_session->get_mail()->body_path : std::string{};
-    const bool split = storage::is_split_mail_key(body_key);
-    const bool versioned = storage::is_versioned_mail_body_key(body_key);
-    auto router = smtp_session->get_server()->get_shard_router();
-    auto provider = has_body && router ? router->get_storage(static_cast<size_t>(ctx->shard_index)) : nullptr;
+    const auto provider = smtp_session->body_provider_;
+    const bool requires_provider = smtp_session->body_requires_provider_;
+    const bool skip_unneeded_read = smtp_session->body_skip_unneeded_read_;
     const bool verify_dkim = !cfg->perf_mode && !ctx->verification_run && cfg->inbound_dkim_mode != "off";
-    const bool preparse = !split || std::dynamic_pointer_cast<pr::storage::IObjectMetadataCache>(provider);
-    auto fail_read = [session, transition, smtp_session, cleanup = router && (!versioned || provider)](const std::string& error) {
+    const bool preparse = !skip_unneeded_read || std::dynamic_pointer_cast<pr::storage::IObjectMetadataCache>(provider);
+    auto fail_read = [session, transition, smtp_session, cleanup = !requires_provider || provider](const std::string& error) {
         LOG_SMTP_DETAIL_ERROR("DATA_END cannot read stored message: {}", error);
         if (cleanup) smtp_session->discard_current_mail();
         else smtp_session->reset_mail_state(); // Never treat a versioned object key as a path.
@@ -813,16 +759,16 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_commit(
             [](std::shared_ptr<pr::SessionBase<ConnectionType>> s, const std::error_code&) { s->close(); });
     };
 
-    if (versioned && !provider) {
+    if (requires_provider && !provider) {
         fail_read("missing shard storage provider");
         return;
     }
     auto trace = smtp_session->pipeline_trace();
     if (trace) trace->mark(diagnostics::SmtpStage::read_start);
-    if (split && !preparse && !verify_dkim) {
+    if (!preparse && !verify_dkim) {
         if (trace) trace->mark(diagnostics::SmtpStage::read_end);
         finish_data_end_after_read(session, transition, cfg);
-        return; // Successful split commit already verified the stored objects.
+        return; // Neither optional consumer needs a read-back after commit.
     }
     if (!provider) {
         // Only a legacy path may use the filesystem directly.
@@ -848,12 +794,12 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_commit(
     }
 
     provider->async_open_read(body_key,
-        [session, transition, cfg, fail_read, versioned, preparse, verify_dkim, trace](
+        [session, transition, cfg, fail_read, requires_provider, preparse, verify_dkim, trace](
             std::unique_ptr<pr::IReadStream> stream, const storage::IoError& read_err) {
             if (trace) trace->mark(diagnostics::SmtpStage::read_end);
             try {
                 if (!stream) {
-                    if (versioned || verify_dkim) {
+                    if (requires_provider || verify_dkim) {
                         fail_read(read_err.message);
                         return;
                     }
@@ -884,11 +830,7 @@ void TraditionalSmtpsFsm<ConnectionType>::parse_and_save_mime_tree(
         return;
     }
     parse_mime_tree(raw, smtp_session->get_mail()->mime_root);
-    auto* ctx = static_cast<SmtpsContext*>(smtp_session->get_context());
-    auto router = smtp_session->get_server()->get_shard_router();
-    auto provider = ctx && router ? router->get_storage(
-                              static_cast<size_t>(ctx->shard_index)) : nullptr;
-    auto metadata = mime_metadata_store_for(provider);
+    auto metadata = mime_metadata_store_for(smtp_session->body_provider_);
     save_mime_tree(metadata, smtp_session->get_mail()->body_path,
                    smtp_session->get_mail()->mime_root);
 }
@@ -924,96 +866,54 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
                 if (!c->spf_checked) { c->spf_result = vr->spf.result; c->spf_checked = true; }
                 c->verification_run = true;
             }
-#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
-            if (smtp_session->uses_durable_spool()) {
-                using persist_storage::SmtpSpoolCompletion;
-                const auto timeout = std::chrono::milliseconds(
-                    std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config)->inbound_persist_wait_timeout_ms);
-                if (smtp_session->async_submit_durable_spool(timeout, [session, transition](SmtpSpoolCompletion result) {
-                        if (session->is_closed()) return;
-                        if (result == SmtpSpoolCompletion::durable) {
-                            static_cast<SmtpsSession<ConnectionType>*>(session.get())->reset_mail_state();
-                            static_cast<MailServerBase*>(session->get_server())->increment_mails_accepted();
-                            // The record is recoverable, but the INBOX may not be visible yet.
-                            transition->finish(SmtpsState::WAIT_MAIL_FROM, "250 OK");
-                            return;
-                        }
-                        transition->finish_closing();
-                        session->do_async_write("451 Requested action aborted: durable spool unavailable\r\n",
-                            [](auto s, const std::error_code&) { s->close(); });
-                    })) return;
-                smtp_session->discard_current_mail();
-                transition->finish_closing();
-                session->do_async_write("451 Requested action aborted: durable spool admission rejected\r\n",
-                    [](auto s, const std::error_code&) { s->close(); });
-                return;
-            }
-#endif
-            // submit_mail_to_queue() may take ownership. Versioned storage requires
-            // a confirmed DB commit even if the current ACK policy changes.
-            const auto* message = smtp_session->get_mail();
-            const bool versioned = message && storage::is_versioned_mail_body_key(message->body_path);
+            const auto config = std::atomic_load(&smtp_session->get_server()->m_config);
+            const auto timeout = std::chrono::milliseconds(config->inbound_persist_wait_timeout_ms);
             auto trace = smtp_session->pipeline_trace();
-            auto submit_result = smtp_session->submit_mail_to_queue();
-            if (!submit_result.accepted) {
-                smtp_session->discard_current_mail();
-                transition->finish_closing();
-                session->do_async_write("451 Requested action aborted: insufficient storage or backend pressure\r\n",
-                    [](std::shared_ptr<pr::SessionBase<ConnectionType>> s, const std::error_code&) mutable { s->close(); });
-                return;
-            }
-            const bool ack_after_enqueue = !versioned &&
-                std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config)->inbound_ack_mode == InboundAckMode::AFTER_ENQUEUE;
-            if (ack_after_enqueue) {
-                smtp_session->reset_mail_state();
-                static_cast<MailServerBase*>(session->get_server())->increment_mails_accepted();
-                // stash 目标 WAIT_QUIT 不适用：DATA_END 成功的真实写点是下一
-                // 事务的 WAIT_MAIL_FROM（desc 已按实际行为修订），显式给出。
-                transition->finish(SmtpsState::WAIT_MAIL_FROM, "250 OK");
-                return;
-            }
-            // 在连接 executor 上等待完成/超时，不占用持久化需要的 worker。
-            // transition 的 pause 已在 DATA_END 武定时生效，无需再 set_paused。
-            const auto timeout = std::chrono::milliseconds(
-                std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config)->inbound_persist_wait_timeout_ms);
-            smtp_session->async_wait_pending_mail(timeout, [session, transition, trace](persist_storage::PersistResult result) {
-                auto* smtp = static_cast<SmtpsSession<ConnectionType>*>(session.get());
-                if (session->is_closed()) { smtp->clear_pending_mail_submission(); return; }
-                if (!result.timed_out && result.status == persist_storage::PersistStatus::SUCCESS) {
-                    // IDLE 推送钩子：投递事务已提交（mails / mail_recipients /
-                    // mail_mailbox 关联行落库）。对每个 RCPT 收件人地址通知注册表；
-                    // 注册表在锁外把后续动作 post 到各 IMAP 会话自己的 executor，
-                    // 本线程（连接 executor）零阻塞。非本域收件人在注册表里查不到
-                    // 条目，是纯 map miss，无需预先过滤。
-                    // （AFTER_ENQUEUE 应答模式不走这里：确认时持久化尚未完成，
-                    // 不推；那些会话靠 NOOP/重 SELECT 收敛，属 MVP 后续工作。）
-                    if (auto* c = static_cast<SmtpsContext*>(session->get_context())) {
-                        for (const auto& rcpt : c->recipient_addresses) {
-                            IdlePushRegistry::instance().notify_account(rcpt);
+            smtp_session->async_submit_mail(config->inbound_ack_mode, timeout,
+                [session, transition, trace = std::move(trace)](SmtpSubmissionResult result) {
+                    using Outcome = SmtpSubmissionOutcome;
+                    if (session->is_closed()) return;
+                    auto* smtp = static_cast<SmtpsSession<ConnectionType>*>(session.get());
+                    const char* error_reply = "451 Requested action aborted: local processing error\r\n";
+                    switch (result.outcome) {
+                    case Outcome::published:
+                        // A journal ACK or an in-memory admission is not an INBOX event.
+                        if (auto* c = static_cast<SmtpsContext*>(session->get_context())) {
+                            for (const auto& rcpt : c->recipient_addresses)
+                                IdlePushRegistry::instance().notify_account(rcpt);
                         }
+                        if (trace) {
+                            trace->mark(diagnostics::SmtpStage::ack_ready);
+                            try {
+                                const auto line = trace->finish_line();
+                                if (!line.empty()) LOG_SMTP_INFO("{}", line);
+                            } catch (...) {} // Sampling must never prevent a confirmed ACK.
+                        }
+                        [[fallthrough]];
+                    case Outcome::queued:
+                    case Outcome::without_database:
+                    case Outcome::journaled:
+                        smtp->reset_mail_state();
+                        smtp->get_server()->increment_mails_accepted();
+                        transition->finish(SmtpsState::WAIT_MAIL_FROM, "250 OK");
+                        return;
+                    case Outcome::refused:
+                        error_reply = "451 Requested action aborted: insufficient storage or backend pressure\r\n";
+                        break;
+                    case Outcome::timed_out:
+                        error_reply = "451 Requested action aborted: local processing timeout\r\n";
+                        break;
+                    case Outcome::unknown:
+                        error_reply = "451 Requested action aborted: local processing outcome unknown\r\n";
+                        break;
+                    case Outcome::failed:
+                        break;
                     }
-                    smtp->reset_mail_state();
-                    static_cast<MailServerBase*>(session->get_server())->increment_mails_accepted();
-                    if (trace) {
-                        trace->mark(diagnostics::SmtpStage::ack_ready);
-                        try {
-                            const auto line = trace->finish_line();
-                            if (!line.empty()) { LOG_SMTP_INFO("{}", line); }
-                        } catch (...) {} // Sampling must never prevent a confirmed ACK.
-                    }
-                    transition->finish(SmtpsState::WAIT_MAIL_FROM, "250 OK");
-                    return;
-                }
-                LOG_SMTP_WARN("Persistence acknowledgement failed mail_id={} timeout={} reason={}",
-                              result.mail_id, result.timed_out, result.error);
-                if (result.timed_out) smtp->cancel_pending_mail_submission();
-                smtp->clear_pending_mail_submission();
-                transition->finish_closing();
-                session->do_async_write(result.timed_out
-                    ? "451 Requested action aborted: local processing timeout\r\n"
-                    : "451 Requested action aborted: local processing error\r\n",
-                    [](auto s, const std::error_code&) { s->close(); });
-            });
+                    // For an admitted mail the sink retains ownership, including on a late commit.
+                    LOG_SMTP_WARN("Submission not acknowledged mail_id={} reason={}", result.mail_id, result.error);
+                    transition->finish_closing();
+                    session->do_async_write(error_reply, [](auto s, const std::error_code&) { s->close(); });
+                });
         } catch (const std::exception& e) {
             LOG_SMTP_DETAIL_ERROR("DATA_END processing exception: {}", e.what());
             if (smtp_session) smtp_session->discard_current_mail();
@@ -1046,7 +946,7 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
             } else if (cfg->inbound_dkim_mode == "off") {
                 inbound::InboundVerifier::verify_all_async(*dns,
                     client_ip, mail_from, helo, headers, {}, *cfg, std::move(complete), spf);
-            } else if (!storage::is_versioned_mail_body_key(body_path)) {
+            } else if (!smtp_session->body_requires_provider_) {
                 inbound::InboundVerifier::verify_all_from_file_async(*dns,
                     client_ip, mail_from, helo, headers, body_path, *cfg, std::move(complete), spf);
             } else {

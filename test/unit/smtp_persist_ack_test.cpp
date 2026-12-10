@@ -77,7 +77,7 @@ struct UnreadableSplitStorage : pr::storage::NullStorageProvider, storage::IMail
     std::atomic<unsigned> reads{0}, removals{0};
 };
 
-enum class Scenario { Success, Closed, Timeout, SplitReadFailure, SplitAfterEnqueue };
+enum class Scenario { Success, Closed, Timeout, Enqueue, Refused, SplitReadFailure, SplitAfterEnqueue };
 bool run(Scenario scenario) {
     const auto directory = test_support::temp_root() / ("smtp-persist-ack-" + std::to_string(getpid()));
     auto io = std::make_shared<pr::IOThreadPool>(1); io->start();
@@ -96,7 +96,8 @@ bool run(Scenario scenario) {
     queue->set_pressure_config({100, 0, 0});
     ServerConfig cfg; cfg.perf_mode = true; cfg.apply_perf_mode(); cfg.use_database = false;
     cfg.inbound_ack_mode = InboundAckMode::AFTER_PERSIST; cfg.inbound_persist_wait_timeout_ms = scenario == Scenario::Timeout ? 30 : 1000;
-    if (unreadable) cfg.inbound_ack_mode = InboundAckMode::AFTER_ENQUEUE;
+    if (unreadable || scenario == Scenario::Enqueue) cfg.inbound_ack_mode = InboundAckMode::AFTER_ENQUEUE;
+    if (scenario == Scenario::Refused) queue->shutdown();
     if (scenario == Scenario::SplitReadFailure) {
         cfg.perf_mode = false;
         cfg.inbound_dkim_mode = "soft";
@@ -111,21 +112,41 @@ bool run(Scenario scenario) {
     context->sender_address = "sender@test.local"; context->recipient_addresses = {"rcpt@test.local"};
     session->set_current_state(static_cast<int>(SmtpsState::IN_MESSAGE));
     session->create_mail_on_data_command(); session->parse_smtp_command("Subject: test\r\n\r\nhello\r\n.\r\n");
-    const auto body = session->get_mail()->body_path;
+    assert(session->get_mail()->body_path.empty());
+    const auto body = dynamic_cast<storage::IMailObjectKeyLayout&>(*storage)
+                          .build_smtp_mail_body_key(session->get_mail()->id);
+    auto watcher = std::make_shared<int>(0);
+    std::atomic<unsigned> idle_notifications{0};
+    if (scenario == Scenario::Enqueue || scenario == Scenario::Success) {
+        IdlePushRegistry::instance().register_watcher("rcpt@test.local", watcher, [&] { ++idle_notifications; });
+    }
     fsm->process_event(session, SmtpsEvent::DATA_END);
-    if (scenario == Scenario::SplitReadFailure) {
+    if (scenario == Scenario::SplitReadFailure || scenario == Scenario::Refused) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
         while (std::chrono::steady_clock::now() < deadline && wire->written().empty())
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        assert(wire->written() == "451 Requested action aborted: local processing error\r\n");
-        assert(unreadable->reads == 1 && unreadable->removals == 1);
+        if (scenario == Scenario::SplitReadFailure) {
+            assert(wire->written() == "451 Requested action aborted: local processing error\r\n");
+            assert(unreadable->reads == 1 && unreadable->removals == 1);
+        } else {
+            assert(wire->written() == "451 Requested action aborted: insufficient storage or backend pressure\r\n");
+            assert(!std::filesystem::exists(body));
+        }
         assert(queue->inflight_count() == 0 && server->mails_accepted_total_.load() == 0);
         finish_session(session);
         queue->shutdown(); workers->stop(); io->stop();
+        std::filesystem::remove_all(directory);
         return true;
     }
     assert(workers->wait_held());
-    assert(wire->written().find("250 OK") == std::string::npos);
+    if (scenario == Scenario::Enqueue) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (std::chrono::steady_clock::now() < deadline && wire->written().empty())
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        assert(wire->written() == "250 OK\r\n" && queue->inflight_count() == 1 && idle_notifications == 0);
+    } else {
+        assert(wire->written().find("250 OK") == std::string::npos);
+    }
     if (scenario == Scenario::SplitAfterEnqueue) {
         workers->release();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
@@ -169,6 +190,11 @@ bool run(Scenario scenario) {
     std::ifstream input(body, std::ios::binary);
     const std::string stored((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
     const auto accepted = server->mails_accepted_total_.load();
+    if (scenario == Scenario::Enqueue || scenario == Scenario::Success) {
+        IdlePushRegistry::instance().unregister_watcher("rcpt@test.local", watcher.get());
+        // This router has no DB. Neither enqueue nor file-only SUCCESS means publication.
+        assert(response == "250 OK\r\n" && kept_body && accepted == 1 && idle_notifications == 0);
+    }
     finish_session(session);
     queue->shutdown(); workers->stop(); io->stop();
     fsm.reset(); server.reset(); queue.reset();
@@ -176,13 +202,16 @@ bool run(Scenario scenario) {
     if (!worker_free) { std::cerr << "FAIL: after_persist occupied the only worker while persistence was waiting\n"; return false; }
     if (scenario == Scenario::Success) assert(response == "250 OK\r\n" && kept_body && stored.find("hello") != std::string::npos && accepted == 1);
     if (scenario == Scenario::Closed) assert(response.empty() && kept_body && stored.find("hello") != std::string::npos && accepted == 0);
-    if (scenario == Scenario::Timeout) assert(response.find("451 ") == 0 && !kept_body && accepted == 0);
+    if (scenario == Scenario::Timeout)
+        assert(response == "451 Requested action aborted: local processing timeout\r\n" && !kept_body && accepted == 0);
     return true;
 }
 int main() {
     if (!run(Scenario::Success)) return 1;
     assert(run(Scenario::Closed));
     assert(run(Scenario::Timeout));
+    assert(run(Scenario::Enqueue));
+    assert(run(Scenario::Refused));
     assert(run(Scenario::SplitReadFailure));
     assert(run(Scenario::SplitAfterEnqueue));
     std::cout << "PASS: after_persist waits without blocking workers; split provider read failure rejects before ACK\n";

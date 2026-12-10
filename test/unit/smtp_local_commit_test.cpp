@@ -27,7 +27,7 @@ using namespace std::chrono_literals;
 using namespace mail_system;
 
 namespace {
-enum class Scenario { Success, Closed, Reset, Failure };
+enum class Scenario { Success, Closed, ClosedBeforeAdmission, Reset, Failure };
 
 struct Gate {
     std::promise<void> entered;
@@ -119,8 +119,20 @@ void run(Scenario scenario) {
         session->set_current_state(static_cast<int>(SmtpsState::IN_MESSAGE));
         session->create_mail_on_data_command();
         session->parse_smtp_command("Subject: test\r\n\r\nhello\r\n.\r\n");
-        body = session->get_mail()->body_path;
-        fsm->process_event(session, SmtpsEvent::DATA_END);
+        assert(session->get_mail()->body_path.empty()); // An open key is not a publication locator.
+        body = storage->build_smtp_mail_body_key(session->get_mail()->id);
+        if (scenario == Scenario::ClosedBeforeAdmission) {
+            session->commit_body_async([session, &body](bool ok, const storage::IoError&) {
+                assert(ok && session->get_mail()->body_path == body && std::filesystem::exists(body));
+                session->close();
+                assert(session->is_closed());
+                session->async_submit_mail(InboundAckMode::AFTER_PERSIST, 1s, [](SmtpSubmissionResult) {
+                    assert(false && "closed session must not receive a submission completion");
+                });
+            });
+        } else {
+            fsm->process_event(session, SmtpsEvent::DATA_END);
+        }
     });
     get(entered);
     assert(runtime->snapshot().commits_running == 1);
@@ -175,6 +187,7 @@ void run(Scenario scenario) {
 int main() {
     run(Scenario::Success);
     run(Scenario::Closed);
+    run(Scenario::ClosedBeforeAdmission);
     run(Scenario::Reset);
     run(Scenario::Failure);
     std::cout << "smtp_local_commit_test: 4 cases passed\n";

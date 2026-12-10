@@ -305,10 +305,11 @@ bool PersistentQueue::process_task() {
     const size_t storage_shard = item->storage_shard.value_or(0);
     push_queue_metrics();
     auto once = std::make_shared<std::atomic<bool>>(false);
-    auto finish = [this, ticket, message, once, trace = item->trace](PersistStatus status, std::string error = {}) {
+    auto finish = [this, ticket, message, once, trace = item->trace](
+        PersistStatus status, std::string error = {}, PublishConfirmation publication = PublishConfirmation::none) {
         if (once->exchange(true)) return;
         if (trace) trace->mark(SmtpStage::ticket_done);
-        try { ticket.complete(status, std::move(error), message && message->deduplicated_inbound); }
+        try { ticket.complete(status, std::move(error), message && message->deduplicated_inbound, publication); }
         catch (...) { LOG_PERSISTENT_QUEUE_ERROR("Cannot notify persistence observer mail_id={}", ticket.mail_id); }
         finish_task(); // No further queue access: its destructor may now proceed.
     };
@@ -331,9 +332,13 @@ bool PersistentQueue::process_task() {
         }
         const bool success = result.success();
         const bool duplicate = result.disposition == repository::PersistenceDisposition::deduplicated;
-        const bool preserve = (versioned || result.batch_publication) &&
-                              (result.transaction == repository::PersistenceTransaction::commit_uncertain ||
-                               result.transaction == repository::PersistenceTransaction::rollback_failed);
+        const bool uncertain = result.transaction == repository::PersistenceTransaction::commit_uncertain ||
+                               result.transaction == repository::PersistenceTransaction::rollback_failed;
+        const bool preserve = (versioned || result.batch_publication) && uncertain;
+        auto publication = PublishConfirmation::none;
+        if (!success && uncertain) publication = PublishConfirmation::unknown;
+        else if (success && result.disposition != repository::PersistenceDisposition::file_only)
+            publication = PublishConfirmation::confirmed;
         message->deduplicated_inbound = duplicate;
         if (!success && result.db_failure)
             log_db_failure("primary", message->id, result.source_shard, *result.db_failure);
@@ -341,19 +346,20 @@ bool PersistentQueue::process_task() {
             // No deferred or fallback cleanup when DB references may survive.
             LOG_PERSISTENT_QUEUE_WARN("Retaining mail_id={} after unconfirmed transaction: {}",
                                       message->id, result.error);
-            finish(PersistStatus::FAILED, std::move(result.error));
+            finish(PersistStatus::FAILED, std::move(result.error), publication);
             return;
         }
         try {
             auto finalize = [this, request, message, persistence_repository, outbound_snapshot, result = std::move(result),
-                             finish, remove_files, versioned, storage_shard, inline_local]() mutable {
+                             finish, remove_files, versioned, storage_shard, inline_local, publication]() mutable {
                 if (request.trace) request.trace->mark_finalizer(inline_local);
                 if (!result.success()) {
                     // The transaction was never started or rolled back; an ID-only
                     // DELETE could target an older row, not this exclusive key.
                     if (!versioned && !result.batch_publication) cleanup_failed_metadata(*message, persistence_repository);
                     remove_files();
-                    finish(PersistStatus::FAILED, std::move(result.error)); return;
+                    finish(PersistStatus::FAILED, std::move(result.error), publication);
+                    return;
                 }
                 // Post-commit failures cannot trigger failed-mail cleanup, revoke a
                 // successful ticket, or delete files retained by committed rows.
@@ -378,7 +384,7 @@ bool PersistentQueue::process_task() {
                         }
                     }
                 } catch (...) { LOG_PERSISTENT_QUEUE_WARN("Post-commit handoff failed mail_id={}", message->id); }
-                finish(PersistStatus::SUCCESS);
+                finish(PersistStatus::SUCCESS, {}, publication);
             };
             if (inline_local) {
                 finalize(); // Only after the stock inline repository has unwound.
@@ -388,7 +394,8 @@ bool PersistentQueue::process_task() {
             }
         } catch (...) {
             if (!success || duplicate) remove_files();
-            finish(success ? PersistStatus::SUCCESS : PersistStatus::FAILED, success ? "" : "Cannot schedule persistence cleanup");
+            finish(success ? PersistStatus::SUCCESS : PersistStatus::FAILED,
+                   success ? "" : "Cannot schedule persistence cleanup", publication);
         }
     };
     try {

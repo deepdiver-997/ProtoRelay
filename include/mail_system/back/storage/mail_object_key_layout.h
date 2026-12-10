@@ -16,6 +16,15 @@ public:
     virtual std::string build_attachment_key(std::uint64_t mail_id,
                                               const std::string& original_filename) = 0;
 };
+
+// Optional write-stream capability when the key used to open the stream is not
+// its final mail-body locator. Empty means no committed locator is available.
+class ICommittedMailBodyLocator {
+public:
+    virtual ~ICommittedMailBodyLocator() = default;
+    virtual std::string committed_locator() const = 0;
+};
+
 // One instance belongs to one concrete application provider. Decorators forward
 // that same instance instead of restarting its attachment sequence.
 class MailObjectKeyLayout final : public IMailObjectKeyLayout {

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <deque>
 #include <mutex>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -219,10 +220,71 @@ void disk_reserve_refuses_new_data_but_drains_recovery() {
     reopened.shutdown();
 }
 
+template <typename Exception, typename Fn>
+void expect_failure(Fn fn) {
+    try {
+        fn();
+    } catch (const Exception&) {
+        return;
+    }
+    assert(false && "expected incompatible publication record to be rejected");
+}
+
+void rejects_incompatible_locators_and_replay_identities() {
+    const test_support::TestTempRoot tmp;
+    const auto mail = mail_for(1);
+    const auto record = encode_smtp_spool_record(mail, kTarget, kNamespace);
+    for (const std::string& locator : {std::string("local-segment-v1/pending/101/0123456789abcdef0123456789abcdef"),
+                                       mail_for(2).body_locator}) {
+        auto invalid = mail;
+        invalid.body_locator = locator;
+        expect_failure<std::invalid_argument>([&] { encode_smtp_spool_record(invalid, kTarget, kNamespace); });
+    }
+    auto mismatched = record;
+    // Valid syntax and the right mail ID are insufficient: the payload pins the exact locator.
+    mismatched.body_locator = "local-segment-v1/0123456789abcdef0123456789abcdef/512/120/101";
+    expect_failure<std::invalid_argument>([&] { decode_smtp_spool_record(mismatched, kTarget, kNamespace); });
+
+    {
+        DurablePublishQueue journal(tmp.path());
+        assert(journal.append_batch({record}));
+    }
+    auto unexpected_submit = [](const auto&, const auto&, auto, auto) {
+        assert(false && "incompatible startup must never dispatch pending records");
+        return false;
+    };
+    expect_failure<std::runtime_error>([&] {
+        SmtpDurableSpool spool(tmp.path(), kNamespace + "-elsewhere", kTarget, unexpected_submit, SmtpSpoolHold::none);
+    });
+    auto different_epoch = kTarget;
+    ++different_epoch.uidvalidity;
+    expect_failure<std::invalid_argument>([&] {
+        SmtpDurableSpool spool(tmp.path(), kNamespace, different_epoch, unexpected_submit, SmtpSpoolHold::none);
+    });
+    {
+        DurablePublishQueue journal(tmp.path());
+        const auto status = journal.status();
+        assert(status.written_through == 1 && status.published_through == 0);
+        const auto pending = journal.read_pending(2, 1024 * 1024);
+        assert(pending.size() == 1);
+        expect_entry(pending.front(), 1);
+    }
+    {
+        FakePublisher publisher;
+        SmtpDurableSpool reopened(tmp.path(), kNamespace, kTarget, publisher.submitter(), SmtpSpoolHold::none);
+        publisher.next_attempt(1)({SmtpSpoolPublication::inserted, 1});
+        reopened.shutdown();
+    }
+    DurablePublishQueue journal(tmp.path());
+    assert(journal.status().published_through == 1);
+    assert(journal.read_pending(2, 1024 * 1024).empty());
+}
+
 } // namespace
 
 int main() {
     completion_has_room_with_full_staging();
     span_pressure_reopens_only_at_low_watermark();
     disk_reserve_refuses_new_data_but_drains_recovery();
+    rejects_incompatible_locators_and_replay_identities();
 }

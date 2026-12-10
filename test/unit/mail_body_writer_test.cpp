@@ -16,6 +16,8 @@
 #include <thread>
 #include <fstream>
 #include <memory>
+#include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -62,6 +64,7 @@ public:
         int  fail_at_write = -1;
         int  write_count = 0;
         IoError write_error = IoError::permanent("injected write failure");
+        std::optional<IoError> commit_error;
     };
 
     explicit RecordingWriteStream(State* st) : st_(st) {}
@@ -77,7 +80,11 @@ public:
         st_->writes.push_back(RecordedWrite{offset, std::string(data, size)});
         return true;
     }
-    bool commit(IoError&) override { st_->committed = true; return true; }
+    bool commit(IoError& error) override {
+        if (st_->commit_error) { error = *st_->commit_error; return false; }
+        st_->committed = true;
+        return true;
+    }
     void abort() noexcept override { st_->aborted = true; }
 
 private:
@@ -273,6 +280,160 @@ static void test_append_stream_rejects_out_of_order() {
     expect_true(!stream->write_at(8192, "tail", 4, err), "out-of-order write rejected");
     expect_true(err.message.find("out-of-order") != std::string::npos, "error names the cause");
     expect_str(p.appended, "abc", "rejected write did not reach the backend");
+}
+
+class LateLocatorStream final : public RecordingWriteStream, public ICommittedMailBodyLocator {
+public:
+    LateLocatorStream(State* state, std::string locator)
+        : RecordingWriteStream(state), locator_(std::move(locator)) {}
+    std::string committed_locator() const override { return locator_; }
+private:
+    std::string locator_;
+};
+
+class SmtpProvider final : public CountingProvider, public IMailObjectKeyLayout {
+public:
+    explicit SmtpProvider(std::string key) : key(std::move(key)) {}
+    std::string build_mail_body_key(std::uint64_t) override { return "non-smtp-key"; }
+    std::string build_attachment_key(std::uint64_t, const std::string&) override { return {}; }
+    std::string build_smtp_mail_body_key(std::uint64_t) override {
+        if (throw_layout) throw std::runtime_error("injected key resolution failure");
+        return key;
+    }
+    std::unique_ptr<IWriteStream> open_write(const std::string& locator, IoError& error) override {
+        opened_key = locator;
+        if (open_error) { error = *open_error; return nullptr; }
+        if (late_locator) return std::make_unique<LateLocatorStream>(&state, *late_locator);
+        return std::make_unique<RecordingWriteStream>(&state);
+    }
+
+    std::string key, opened_key;
+    std::optional<std::string> late_locator;
+    std::optional<IoError> open_error;
+    RecordingWriteStream::State state;
+    bool throw_layout = false;
+};
+
+static void test_smtp_known_locator_and_policy() {
+    for (const bool split : {false, true}) {
+        auto provider = std::make_shared<SmtpProvider>(split ? "mail-split-v1/42-0123456789abcdef0123456789abcdef" : "legacy/42");
+        auto writer = MailBodyWriter::open_smtp(provider, 42, "ignored-root");
+        assert(writer->valid() && !writer->failed() && !writer->committed());
+        assert(provider->opened_key == provider->key);
+        IoError error;
+        assert(writer->write("data", 4, error));
+        std::function<void()> dispatched;
+        int calls = 0;
+        auto check = [&](std::optional<CommittedMailBody> body, const IoError& err) {
+            ++calls;
+            assert(writer->committed() && body && body->locator == provider->key && err.code == 0);
+            assert(body->requires_provider == split && body->requires_confirmed_publication == split);
+            assert(body->skip_read_without_metadata_or_verification == split);
+        };
+        writer->commit_body_async(check, [&](auto completion) { dispatched = std::move(completion); });
+        assert(provider->state.committed && dispatched && calls == 0 && !writer->committed());
+        dispatched();
+        assert(calls == 1 && writer->committed());
+        writer->commit_body_async(check); // Replays the same final result without new I/O.
+        assert(calls == 2 && provider->state.writes.size() == 1);
+        writer.reset();
+        assert(!provider->state.aborted && !provider->removed);
+    }
+}
+
+static void test_smtp_open_and_commit_errors() {
+    auto expect_failure = [](const std::shared_ptr<MailBodyWriter>& writer, int code, bool retryable) {
+        assert(writer && writer->failed() && !writer->valid());
+        bool called = false;
+        writer->commit_body_async([&](auto body, const IoError& error) {
+            called = true;
+            assert(!body && !writer->committed());
+            assert(error.code == code && error.retryable() == retryable && !error.message.empty());
+        });
+        assert(called);
+    };
+    expect_failure(MailBodyWriter::open_smtp(std::make_shared<CountingProvider>(), 42, ""), 0, false);
+    auto provider = std::make_shared<SmtpProvider>("");
+    expect_failure(MailBodyWriter::open_smtp(provider, 42, ""), 0, false);
+    assert(provider->opened_key.empty());
+    provider->throw_layout = true;
+    expect_failure(MailBodyWriter::open_smtp(provider, 42, ""), EIO, true);
+    assert(provider->opened_key.empty());
+    provider->throw_layout = false;
+    provider->key = "legacy/42";
+    provider->open_error = IoError::retryable("admission full", EBUSY);
+    expect_failure(MailBodyWriter::open_smtp(provider, 42, ""), EBUSY, true);
+
+    provider->open_error.reset();
+    provider->state.commit_error = IoError::retryable("commit outcome unknown", ETIMEDOUT);
+    auto writer = MailBodyWriter::open_smtp(provider, 42, "");
+    int calls = 0;
+    auto check = [&](auto body, const IoError& error) {
+        ++calls;
+        assert(!body && !writer->committed() && writer->failed() && !provider->removed);
+        assert(error.retryable() && error.code == ETIMEDOUT && error.message == "commit outcome unknown");
+    };
+    writer->commit_body_async(check);
+    writer->commit_body_async(check);
+    assert(calls == 2);
+    writer.reset();
+    assert(provider->state.aborted && !provider->removed);
+}
+
+static void test_smtp_invalid_late_locator_rejected() {
+    const std::string provisional = "local-segment-v1/pending/42/0123456789abcdef0123456789abcdef";
+    for (const auto& locator : {std::string{}, provisional, std::string("local-segment-v1/malformed"),
+                                std::string("local-segment-v1/0123456789abcdef0123456789abcdef/0/5/43"),
+                                std::string("legacy/42")}) {
+        auto provider = std::make_shared<SmtpProvider>(provisional);
+        provider->late_locator = locator;
+        auto writer = MailBodyWriter::open_smtp(provider, 42, "");
+        bool called = false;
+        writer->commit_body_async([&](auto body, const IoError& error) {
+            called = true;
+            assert(!body && error.retryable() && error.code == EIO);
+            assert(provider->state.committed && !writer->committed() && writer->failed());
+        });
+        assert(called);
+        writer.reset();
+        assert(!provider->removed);
+    }
+}
+
+static void test_smtp_abort_during_handoff() {
+    auto provider = std::make_shared<SmtpProvider>("legacy/42");
+    auto writer = MailBodyWriter::open_smtp(provider, 42, "");
+    std::function<void()> dispatched;
+    bool called = false;
+    writer->commit_body_async([&](auto body, const IoError& error) {
+        called = true;
+        assert(!body && error.retryable() && error.code == ECANCELED && !writer->committed());
+    }, [&](auto completion) { dispatched = std::move(completion); });
+    assert(dispatched && !called);
+    writer->abort();
+    dispatched();
+    assert(called && provider->state.aborted && !provider->removed);
+}
+
+static void test_smtp_null_provider_legacy_path() {
+    const auto dir = test_support::temp_root() / "mail_body_writer_test";
+    for (const auto& root : {dir.string(), dir.string() + '/', dir.string() + "/backslash\\"}) {
+        auto writer = MailBodyWriter::open_smtp(nullptr, 42, root);
+        IoError error;
+        assert(writer->valid() && writer->write("data", 4, error));
+        const auto expected = root.back() == '\\' ? root + "42" : (dir / "42").string();
+        bool called = false;
+        writer->commit_body_async([&](auto body, const IoError& err) {
+            called = true;
+            assert(body && body->locator == expected && err.code == 0);
+            assert(!body->requires_provider && !body->requires_confirmed_publication);
+            assert(!body->skip_read_without_metadata_or_verification);
+        });
+        assert(called && writer->committed());
+        std::ifstream file(expected, std::ios::binary);
+        assert(std::string(std::istreambuf_iterator<char>(file), {}) == "data");
+    }
+    std::filesystem::remove_all(dir);
 }
 
 // 8. LocalFileWriteStream 真实文件往返 + abort 清理
@@ -492,6 +653,11 @@ int main() {
     test_failure_propagates();
     test_retryable_data_failure_survives_until_commit();
     test_append_stream_rejects_out_of_order();
+    test_smtp_known_locator_and_policy();
+    test_smtp_open_and_commit_errors();
+    test_smtp_invalid_late_locator_rejected();
+    test_smtp_abort_during_handoff();
+    test_smtp_null_provider_legacy_path();
     test_local_file_round_trip();
     test_read_side_backend_agnostic();
     test_async_read_defaults_inline();

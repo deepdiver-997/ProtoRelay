@@ -1,20 +1,19 @@
 #include "mail_system/back/storage/local_segment_provider.h"
 
 #include "framework/log/log_macros.h"
+#include "mail_system/back/storage/local_segment_locator.h"
 
 #include <openssl/rand.h>
 
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
 #include <deque>
 #include <filesystem>
 #include <future>
-#include <limits>
 #include <mutex>
 #include <stdexcept>
 #include <string_view>
@@ -33,10 +32,13 @@ namespace {
 
 using pr::IoError;
 using Clock = std::chrono::steady_clock;
+namespace locator = local_segment_locator;
+using locator::kHeaderBytes;
+using locator::kMaxOffset;
+using locator::kMaxRecordBytes;
+using locator::Locator;
+using locator::parse_final;
 constexpr std::string_view kMagic = "PRLSREC1";
-constexpr std::uint64_t kHeaderBytes = 32;
-constexpr std::uint64_t kMaxRecordBytes = 256ULL * 1024 * 1024; // format limit, independent of writer settings
-constexpr std::uint64_t kMaxOffset = std::numeric_limits<off_t>::max();
 constexpr std::size_t kBlockBytes = 16 * 1024;
 using Header = std::array<char, kHeaderBytes>;
 
@@ -75,47 +77,12 @@ std::string nonce() {
 
 std::string filename(std::string_view id) { return "segment-" + std::string(id) + ".dat"; }
 
-bool valid_nonce(std::string_view token) {
-    return token.size() == 32 && std::all_of(token.begin(), token.end(), [](char c) {
-        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-    });
-}
-
-bool uint_token(std::string_view token, std::uint64_t& value) {
-    if (token.empty() || token.size() > 20 || (token.size() > 1 && token[0] == '0')) return false;
-    auto result = std::from_chars(token.data(), token.data() + token.size(), value);
-    return result.ec == std::errc{} && result.ptr == token.data() + token.size();
-}
-
-std::string_view take_token(std::string_view& tail) {
-    const auto slash = tail.find('/');
-    if (slash == std::string_view::npos) return {};
-    const auto token = tail.substr(0, slash);
-    tail.remove_prefix(slash + 1);
-    return token;
-}
-
-struct Locator {
-    std::string_view segment_id;
-    std::uint64_t offset = 0;
-    std::uint64_t length = 0;
-    std::uint64_t mail_id = 0;
-};
-
-bool parse_final(std::string_view key, Locator& loc) {
-    if (!is_local_segment_key(key) || key.size() > kLocalSegmentKeyPrefix.size() + 32 + 3 * (1 + 20)) return false;
-    key.remove_prefix(kLocalSegmentKeyPrefix.size());
-    loc.segment_id = take_token(key);
-    return valid_nonce(loc.segment_id) && uint_token(take_token(key), loc.offset) &&
-        uint_token(take_token(key), loc.length) && uint_token(key, loc.mail_id) &&
-        loc.length <= kMaxRecordBytes && loc.offset <= kMaxOffset - kHeaderBytes - loc.length;
-}
-
 bool parse_pending(std::string_view key, std::uint64_t& mail_id) {
-    if (!is_pending_local_segment_key(key) || key.size() > kLocalSegmentPendingPrefix.size() + 20 + 1 + 32)
-        return false;
+    constexpr auto kMaxPendingKeyBytes =
+        kLocalSegmentPendingPrefix.size() + locator::kMaxUintChars + 1 + locator::kNonceChars;
+    if (!is_pending_local_segment_key(key) || key.size() > kMaxPendingKeyBytes) return false;
     key.remove_prefix(kLocalSegmentPendingPrefix.size());
-    return uint_token(take_token(key), mail_id) && valid_nonce(key);
+    return locator::uint_token(locator::take_token(key), mail_id) && locator::valid_nonce(key);
 }
 
 std::string final_key(std::string_view segment, std::uint64_t offset,
@@ -721,7 +688,7 @@ struct LocalSegmentProvider::State : std::enable_shared_from_this<State> {
     LocalSegmentStats counters;
 };
 
-struct LocalSegmentProvider::State::Stream final : pr::IWriteStream, ILocalSegmentCommittedKey {
+struct LocalSegmentProvider::State::Stream final : pr::IWriteStream, ICommittedMailBodyLocator {
     Stream(std::weak_ptr<State> state, std::uint64_t mail_id)
         : state_(std::move(state)), attempt_(std::make_shared<Attempt>(mail_id)) {}
 
@@ -780,7 +747,7 @@ struct LocalSegmentProvider::State::Stream final : pr::IWriteStream, ILocalSegme
         if (auto state = state_.lock()) state->discard(*attempt_, true);
     }
 
-    std::string committed_key() const override {
+    std::string committed_locator() const override {
         if (!attempt_->published.load(std::memory_order_acquire)) return {};
         return attempt_->key;
     }

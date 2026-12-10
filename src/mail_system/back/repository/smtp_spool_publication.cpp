@@ -6,7 +6,7 @@
 #include "mail_system/back/db/mysql_pool.h"
 #include "mail_system/back/db/mysql_service.h"
 #include "mail_system/back/db/sql_queries.h"
-#include "mail_system/back/storage/mail_body_key.h"
+#include "mail_system/back/storage/local_segment_locator.h"
 
 #include <openssl/sha.h>
 
@@ -26,7 +26,6 @@
 #include <system_error>
 #include <utility>
 #include <vector>
-#include <sys/types.h>
 
 namespace mail_system::persist_storage {
 namespace {
@@ -43,7 +42,7 @@ constexpr std::size_t kMaxSubject = 64 * 1024; // Preserve the original; apply D
 constexpr uint64_t kMaxDbId = std::numeric_limits<int64_t>::max();
 constexpr uint64_t kMaxUidNext = std::numeric_limits<uint32_t>::max();
 constexpr uint64_t kMaxSendTime = std::numeric_limits<std::time_t>::max();
-constexpr std::size_t kMaxLocator = storage::kLocalSegmentKeyPrefix.size() + 32 + 3 * (1 + 20);
+constexpr std::size_t kMaxLocator = storage::local_segment_locator::kMaxFinalKeyBytes;
 constexpr std::size_t kMinPayload = kMagic.size() + 6 * 8 + 5 * 4;
 constexpr std::size_t kMaxPayload = kMinPayload + kMaxNamespace + kMaxLocator + 2 * kMaxAddress + kMaxSubject;
 
@@ -74,30 +73,9 @@ bool decimal(std::string_view text, uint64_t& value) {
     return parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size();
 }
 
-std::string_view take_component(std::string_view& key) {
-    const auto slash = key.find('/');
-    if (slash == std::string_view::npos) return {};
-    const auto part = key.substr(0, slash);
-    key.remove_prefix(slash + 1);
-    return part;
-}
-
 bool valid_final_key(std::string_view key, uint64_t mail_id) {
-    // The provider's parser is private. Match its v1 frame and numeric bounds,
-    // and additionally require the locator's embedded mail ID to match the record.
-    constexpr uint64_t kFrameHeader = 32;
-    constexpr uint64_t kMaxBody = 256ULL * 1024 * 1024;
-    constexpr uint64_t kMaxOffset = std::numeric_limits<off_t>::max();
-    if (key.size() > kMaxLocator || !storage::is_local_segment_key(key)) return false;
-    key.remove_prefix(storage::kLocalSegmentKeyPrefix.size());
-    const auto segment = take_component(key);
-    if (segment.size() != 32 || !std::all_of(segment.begin(), segment.end(), [](char c) {
-            return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-        })) return false;
-    uint64_t offset = 0, length = 0, embedded_id = 0;
-    return decimal(take_component(key), offset) && decimal(take_component(key), length) &&
-        decimal(key, embedded_id) && embedded_id == mail_id && length <= kMaxBody &&
-        offset <= kMaxOffset - kFrameHeader - length;
+    storage::local_segment_locator::Locator loc;
+    return storage::local_segment_locator::parse_final(key, loc) && loc.mail_id == mail_id;
 }
 
 bool valid_mail(const SmtpSpoolMail& mail) {

@@ -1,5 +1,6 @@
 #include "mail_system/back/persist_storage/smtp_durable_spool.h"
 #include "mail_system/back/common/logger.h"
+#include "mail_system/back/storage/mail_body_key.h"
 
 #include <algorithm>
 #include <array>
@@ -744,6 +745,10 @@ bool SmtpDurableSpool::allows_data(std::string_view recipient) const {
 }
 
 bool SmtpDurableSpool::submit(SmtpSpoolMail mail, std::string_view recipient, Complete complete) {
+    // The fixture's durability proof only covers committed local segments.
+    // Record encoding also checks the full locator and its embedded mail ID.
+    if (!storage::is_local_segment_key(mail.body_locator) || storage::is_pending_local_segment_key(mail.body_locator))
+        return false;
     return impl_->submit(std::move(mail), recipient, std::move(complete));
 }
 

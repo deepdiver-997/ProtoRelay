@@ -32,8 +32,9 @@ std::optional<PersistResult> PersistCompletion::result() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return result_;
 }
-bool PersistSubmissionTicket::complete(PersistStatus terminal, std::string error, bool deduplicated) const {
-    return completion->complete({mail_id, terminal, std::move(error), deduplicated, false}, status);
+bool PersistSubmissionTicket::complete(PersistStatus terminal, std::string error, bool deduplicated,
+                                       PublishConfirmation publication) const {
+    return completion->complete({mail_id, terminal, std::move(error), deduplicated, false, publication}, status);
 }
 namespace {
 class Wait : public std::enable_shared_from_this<Wait> {

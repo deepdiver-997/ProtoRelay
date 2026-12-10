@@ -1,8 +1,7 @@
 #pragma once
 
 #include <exception>
-#include "mail_system/back/storage/mail_object_key_layout.h"
-#include "mail_system/back/storage/mail_body_key.h"
+#include <stdexcept>
 #include "mail_system/back/mailServer/smtps_server.h"
 #include "mail_system/back/mailServer/outbound/outbound_types.hpp"
 #include "mail_system/back/mailServer/outbound/mx_routing_utils.h"
@@ -168,9 +167,9 @@ void SmtpsSession<ConnectionType>::commit_body_async(
     auto dispatch_failed = std::make_shared<std::atomic<bool>>(false);
     auto trace = pipeline_trace_;
     if (trace) trace->mark(diagnostics::SmtpStage::data_end);
-    writer->commit_async(
+    writer->commit_body_async(
         [self = this->shared_from_this(), writer, mail_id, dispatch_failed, cb = std::move(cb)]
-        (bool ok, const storage::IoError& error) mutable {
+        (std::optional<storage::CommittedMailBody> body, const storage::IoError& error) mutable {
             // A failed executor cannot safely run protocol cleanup on the storage
             // thread. Leave the paused connection to its watchdog/root quiescence;
             // never continue to a success ACK or touch owner-thread mail state.
@@ -181,28 +180,18 @@ void SmtpsSession<ConnectionType>::commit_body_async(
             auto* s = static_cast<SmtpsSession<ConnectionType>*>(self.get());
             if (s->is_closed() || s->body_writer_ != writer ||
                 !s->get_mail() || s->get_mail()->id != mail_id) return;
-            if (!ok) {
+            if (!body) {
                 LOG_SESSION_ERROR("Failed to commit mail body for mail {}: {} (retryable={})",
                                   mail_id, error.message, error.retryable());
                 s->handle_write_failure();
             } else {
-#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
-                auto& path = s->get_mail()->body_path;
-                if (storage::is_pending_local_segment_key(path)) {
-                    std::string committed_key;
-                    try { committed_key = writer->committed_key(); } catch (...) {}
-                    if (!storage::is_local_segment_key(committed_key) ||
-                        storage::is_pending_local_segment_key(committed_key)) {
-                        s->handle_write_failure();
-                        if (cb) cb(false, storage::IoError::retryable("missing committed segment locator", EIO));
-                        return;
-                    }
-                    path.swap(committed_key);
-                }
-#endif
+                s->get_mail()->body_path = std::move(body->locator);
+                s->body_requires_provider_ = body->requires_provider;
+                s->body_requires_confirmed_publication_ = body->requires_confirmed_publication;
+                s->body_skip_unneeded_read_ = body->skip_read_without_metadata_or_verification;
                 LOG_SESSION_INFO("Committed mail body, {} bytes", writer->bytes_total());
             }
-            if (cb) cb(ok, error);
+            if (cb) cb(bool(body), error);
         },
         [executor = std::move(executor), self = this->shared_from_this(), writer,
          mail_id, dispatch_failed, trace](std::function<void()> completion) {
@@ -226,22 +215,11 @@ void SmtpsSession<ConnectionType>::commit_body_async(
 
 template <typename ConnectionType>
 void SmtpsSession<ConnectionType>::handle_write_failure() {
-    if (!this->get_mail()) {
-        return;
-    }
-
-    if (this->get_mail()->persist_status == persist_storage::PersistStatus::PENDING) {
-        this->get_mail()->persist_status = persist_storage::PersistStatus::CANCELLED;
-        LOG_SESSION_WARN("Mail {} write failed, marked as CANCELLED", this->get_mail()->id);
-    } else {
-        LOG_SESSION_WARN("Mail {} write failed after processing started, submitting delete task", this->get_mail()->id);
-        if (persistent_queue_) {
-            // 队列在本次调用内同步快照分片/id 后自行投递异步擦除；这里不得把
-            // mail* 捕获进工作线程 lambda：session 复位（mail_ = nullptr）可能
-            // 先于任务执行，池线程延迟解引用即 use-after-free（ASan 实证）。
-            persistent_queue_->delete_task(*this->get_mail());
-        }
-    }
+    if (!mail_ || mail_->persist_status != persist_storage::PersistStatus::PENDING) return;
+    // A writer failure precedes admission. Aborting its stream cannot require
+    // compensation in a publication queue that has never seen this message.
+    mail_->persist_status = persist_storage::PersistStatus::CANCELLED;
+    LOG_SESSION_WARN("Mail {} write failed, marked as CANCELLED", mail_->id);
 }
 
 template <typename ConnectionType>
@@ -292,46 +270,12 @@ void SmtpsSession<ConnectionType>::create_mail_on_data_command() {
     this->get_mail()->subject = "(无主题)";
     this->get_mail()->persist_status = persist_storage::PersistStatus::PENDING;
 
-    auto storage_provider = this->get_server()->m_shardRouter->get_storage(
-        static_cast<size_t>(this->context_.shard_index));
-    if (storage_provider) {
-        try {
-            auto& layout = dynamic_cast<storage::IMailObjectKeyLayout&>(*storage_provider);
-            this->get_mail()->body_path = layout.build_smtp_mail_body_key(this->get_mail()->id);
-        } catch (const std::exception& error) {
-            LOG_SESSION_ERROR("Cannot resolve mail body object key: {}", error.what());
-            // Match open_write failure: no stream, CANCELLED, and DATA_END
-            // rejects commit instead of accepting an empty body or local path.
-            handle_write_failure();
-            return;
-        }
-    } else {
-        auto cfg = std::atomic_load(&this->get_server()->m_config);
-        std::string body_path = cfg->mail_storage_path;
-        if (!body_path.empty() && body_path.back() != '/' && body_path.back() != '\\') {
-            body_path.push_back('/');
-        }
-        body_path += std::to_string(this->get_mail()->id);
-        this->get_mail()->body_path = body_path;
-    }
-
-    // 整个 DATA 阶段只打开一次写入句柄，写入位置由 MailBodyWriter 用显式 offset 管理。
-    // 没有 storage provider 时直接用本地文件流，不再各处重复手写 ofstream。
-    storage::IoError open_error;
-    std::unique_ptr<storage::IWriteStream> stream;
-    if (storage_provider) {
-        stream = storage_provider->open_write(this->get_mail()->body_path, open_error);
-    } else {
-        stream = storage::LocalFileWriteStream::open(this->get_mail()->body_path, open_error);
-    }
-    if (!stream) {
-        LOG_SESSION_ERROR("Failed to open mail body write stream for {}: {}",
-                          this->get_mail()->body_path, open_error.message);
-        body_writer_ = std::make_shared<storage::MailBodyWriter>(std::move(open_error));
-        handle_write_failure();
-        return;
-    }
-    body_writer_ = std::make_shared<storage::MailBodyWriter>(std::move(stream));
+    body_storage_shard_ = static_cast<std::size_t>(context_.shard_index);
+    body_provider_ = get_server()->m_shardRouter->get_storage(body_storage_shard_);
+    const auto cfg = std::atomic_load(&get_server()->m_config);
+    // The open key belongs to the writer; mail_->body_path stays empty until commit.
+    body_writer_ = storage::MailBodyWriter::open_smtp(body_provider_, mail_->id, cfg->mail_storage_path);
+    if (body_writer_->failed()) handle_write_failure();
 
     LOG_SESSION_INFO("Created mail {} on DATA command, from: {}, recipients: {}",
         this->get_mail()->id, this->get_mail()->from, this->get_mail()->to.size());
@@ -353,50 +297,72 @@ void SmtpsSession<ConnectionType>::finalize_submission_metadata() {
 }
 
 template <typename ConnectionType>
-persist_storage::SubmitOwnedMailResult SmtpsSession<ConnectionType>::submit_mail_to_queue() {
-    persist_storage::SubmitOwnedMailResult result;
-    if (!this->get_mail()) {
-        result.error = "no current mail";
-        LOG_SESSION_WARN("No mail to submit");
-        return result;
+void SmtpsSession<ConnectionType>::async_submit_mail(
+    InboundAckMode ack_mode, std::chrono::milliseconds timeout, SubmitComplete complete) {
+    using Outcome = SmtpSubmissionOutcome;
+    if (submitting_mail_id_) throw std::logic_error("SMTP submission is already in progress");
+    if (this->is_closed()) {
+        discard_current_mail(); // Verification can complete after the connection closes.
+        return;
+    }
+    if (!mail_ || mail_->body_path.empty()) {
+        complete({Outcome::refused, mail_ ? mail_->id : 0, "no committed mail body"});
+        return;
     }
     finalize_submission_metadata();
-    const auto& body_path = this->get_mail()->body_path;
-    if (storage::is_pending_local_segment_key(body_path)) {
-        result.error = "local segment locator is not committed";
-        return result;
+    const auto mail_id = mail_->id;
+    submitting_mail_id_ = mail_id;
+    auto finish = [self = std::static_pointer_cast<SmtpsSession>(this->shared_from_this()),
+                   mail_id, complete = std::move(complete)](Outcome outcome, std::string error = {},
+                                                            std::shared_ptr<std::atomic<bool>> cancel = {}) {
+        if (self->submitting_mail_id_ != mail_id) return;
+        if (outcome == Outcome::refused) self->discard_current_mail();
+        else self->submitting_mail_id_ = 0;
+        if (self->is_closed()) return;
+        if (cancel) cancel->store(true, std::memory_order_release);
+        complete({outcome, mail_id, std::move(error)});
+    };
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    if (durable_spool_) {
+        if (!async_submit_durable_spool(timeout, [finish](auto result) {
+                using Completion = persist_storage::SmtpSpoolCompletion;
+                if (result == Completion::durable) finish(Outcome::journaled);
+                else if (result == Completion::unknown) finish(Outcome::unknown, "durable spool result unknown");
+                else finish(Outcome::failed, "durable spool append rejected");
+            })) finish(Outcome::refused, "durable spool admission rejected");
+        return;
     }
-    if (!persistent_queue_ && storage::is_versioned_mail_body_key(body_path)) {
-        result.error = "versioned mail body publication requires a persistence queue";
-        return result;
-    }
-    if (persistent_queue_) {
-        auto owned_mail = this->get_mail_ptr();
-        result = persistent_queue_->submit_owned_mail(std::move(owned_mail),
-                                                      static_cast<std::size_t>(context_.shard_index), pipeline_trace_);
-        if (!result.accepted) {
-            this->mail_ = std::move(result.rejected_mail);
-            LOG_SESSION_ERROR("Failed to submit mail {} to persistent queue: {}",
-                              this->get_mail() ? this->get_mail()->id : 0,
-                              result.error);
-            return result;
+#endif
+    if (!persistent_queue_) {
+        if (body_requires_confirmed_publication_) {
+            finish(Outcome::refused, "mail body requires a persistence queue");
+            return;
         }
-        pending_submission_ = result.ticket;
-        LOG_SESSION_INFO("Submitted mail {} to persistent queue", pending_submission_.mail_id);
-    } else {
-        // 压测 / 无 DB 模式：直接标记接受
-        result.accepted = true;
-        result.ticket.mail_id = this->get_mail()->id;
-        result.ticket.status = this->get_mail()->persist_status;
-        result.ticket.complete(persist_storage::PersistStatus::SUCCESS);
-        pending_submission_ = result.ticket;
-        LOG_SESSION_INFO("Mail {} accepted without persistence (null queue)", this->get_mail()->id);
-        // 无 DB 中继直投（引擎存在 + 有外部收件人才生效）。放在最后：可能
-        // 转移 mail_ 所有权，上面的日志/票据读取须先完成。
         transfer_mail_ownership_to_outbound();
+        finish(Outcome::without_database);
+        return;
     }
 
-    return result;
+    auto result = persistent_queue_->submit_owned_mail(get_mail_ptr(), body_storage_shard_, pipeline_trace_);
+    if (!result.accepted) {
+        mail_ = std::move(result.rejected_mail);
+        finish(Outcome::refused, std::move(result.error));
+        return;
+    }
+    LOG_SESSION_INFO("Submitted mail {} to persistent queue", mail_id);
+    if (!body_requires_confirmed_publication_ && ack_mode == InboundAckMode::AFTER_ENQUEUE) {
+        finish(Outcome::queued);
+        return;
+    }
+    result.ticket.async_wait(this->get_connection().executor(), timeout,
+        [finish = std::move(finish), cancel = result.ticket.cancel_requested](persist_storage::PersistResult persisted) {
+            using Publication = persist_storage::PublishConfirmation;
+            if (persisted.timed_out) finish(Outcome::timed_out, std::move(persisted.error), cancel);
+            else if (persisted.publication == Publication::unknown) finish(Outcome::unknown, std::move(persisted.error));
+            else if (persisted.status == persist_storage::PersistStatus::SUCCESS) {
+                finish(persisted.publication == Publication::confirmed ? Outcome::published : Outcome::without_database);
+            } else finish(Outcome::failed, std::move(persisted.error));
+        });
 }
 
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
@@ -406,11 +372,9 @@ bool SmtpsSession<ConnectionType>::async_submit_durable_spool(
     using persist_storage::SmtpSpoolCompletion;
     const auto* message = this->get_mail();
     if (!durable_spool_ || !message) return false;
-    finalize_submission_metadata();
-    if (context_.is_authenticated || context_.shard_index != 0 || message->to.size() != 1 ||
+    if (context_.is_authenticated || body_storage_shard_ != 0 || message->to.size() != 1 ||
         message->ids.size() != 1 || !durable_spool_->accepts_recipient(message->to.front()) ||
-        message->save_sent_copy || !message->source_message_id.empty() || !message->attachments.empty() ||
-        !storage::is_local_segment_key(message->body_path) || storage::is_pending_local_segment_key(message->body_path))
+        message->save_sent_copy || !message->source_message_id.empty() || !message->attachments.empty())
         return false;
 
     struct Wait {
@@ -478,8 +442,7 @@ void SmtpsSession<ConnectionType>::transfer_mail_ownership_to_outbound() {
         task->sender = owned->from;
         task->recipient = recipient;
         task->mail_ptr = std::make_shared<mail>(*owned);
-        if (auto router = get_server()->get_shard_router())
-            task->body_storage = router->get_storage(static_cast<size_t>(this->context_.shard_index));
+        task->body_storage = body_provider_;
         outbound->submit(std::move(task));
         ++handed;
     }
@@ -489,71 +452,10 @@ void SmtpsSession<ConnectionType>::transfer_mail_ownership_to_outbound() {
 }
 
 template <typename ConnectionType>
-void SmtpsSession<ConnectionType>::async_wait_pending_mail(
-    std::chrono::milliseconds timeout, persist_storage::PersistCompletion::Complete callback) {
-    pending_submission_.async_wait(this->get_connection().executor(), timeout, std::move(callback));
-}
-
-template <typename ConnectionType>
-bool SmtpsSession<ConnectionType>::check_mail_persist_status() {
-    if (!has_pending_mail_submission()) {
-        LOG_SESSION_WARN("No pending mail submission to check persist status");
-        return false;
-    }
-
-    auto status = get_pending_mail_persist_status();
-
-    if (status == persist_storage::PersistStatus::SUCCESS) {
-        LOG_SESSION_INFO("Mail {} persisted successfully", pending_submission_.mail_id);
-        return true;
-    }
-
-    if (status == persist_storage::PersistStatus::PENDING ||
-        status == persist_storage::PersistStatus::PROCESSING) {
-        // 仍在处理中，调用方应继续等待
-        LOG_SESSION_DEBUG("Mail {} still processing (status {})",
-                          pending_submission_.mail_id,
-                          static_cast<int>(status));
-        return false;
-    }
-
-    LOG_SESSION_ERROR("Mail {} persist failed with status {}",
-        pending_submission_.mail_id, static_cast<int>(status));
-    return false;
-}
-
-template <typename ConnectionType>
 void SmtpsSession<ConnectionType>::discard_current_mail() {
-    if (!this->get_mail()) {
-        return;
-    }
-    cleanup_mail_files(this->get_mail());
+    // An admitted submission no longer has a mail_ for the session to remove.
+    if (mail_) cleanup_mail_files(mail_.get());
     reset_mail_state();
-}
-
-template <typename ConnectionType>
-bool SmtpsSession<ConnectionType>::has_pending_mail_submission() const {
-    return pending_submission_.valid();
-}
-
-template <typename ConnectionType>
-persist_storage::PersistStatus SmtpsSession<ConnectionType>::get_pending_mail_persist_status() const {
-    if (!pending_submission_.valid()) {
-        return persist_storage::PersistStatus::CANCELLED;
-    }
-    return pending_submission_.status.load();
-}
-
-template <typename ConnectionType>
-void SmtpsSession<ConnectionType>::cancel_pending_mail_submission() {
-    if (pending_submission_.valid()) {
-        pending_submission_.request_cancel();
-    }
-}
-
-template <typename ConnectionType>
-void SmtpsSession<ConnectionType>::clear_pending_mail_submission() {
-    pending_submission_ = persist_storage::PersistSubmissionTicket{};
 }
 
 template <typename ConnectionType>
@@ -562,21 +464,18 @@ void SmtpsSession<ConnectionType>::cleanup_mail_files(mail* mail_ptr) {
         return;
     }
 
-    // An unfinished split upload owns its cleanup. Do not race its live PUTs with DELETE.
-    const bool split_upload_pending = storage::is_split_mail_key(mail_ptr->body_path) &&
-                                     (!body_writer_ || !body_writer_->committed());
-    if (!mail_ptr->body_path.empty() && !split_upload_pending) {
-        auto router = this->get_server()->get_shard_router();
-        auto provider = router ? router->get_storage(static_cast<size_t>(this->context_.shard_index)) : nullptr;
-        if (provider) {
+    // Only an unadmitted, committed body has a locator here. Partial writes
+    // are still owned by the stream; its abort handles them on reset.
+    if (!mail_ptr->body_path.empty()) {
+        if (body_provider_) {
             storage::IoError error;
-            if (provider->remove_object(mail_ptr->body_path, error)) {
+            if (body_provider_->remove_object(mail_ptr->body_path, error)) {
                 LOG_SESSION_INFO("Cleaned up mail body: {}", mail_ptr->body_path);
             } else {
                 LOG_SESSION_WARN("Failed to clean up mail body: {}, error={}", mail_ptr->body_path, error.message);
             }
-        } else if (storage::is_versioned_mail_body_key(mail_ptr->body_path)) {
-            LOG_SESSION_WARN("Cannot clean up versioned mail_id={} without storage provider", mail_ptr->id);
+        } else if (body_requires_provider_) {
+            LOG_SESSION_WARN("Cannot clean up mail_id={} without its storage provider", mail_ptr->id);
         } else if (std::remove(mail_ptr->body_path.c_str()) == 0) {
             LOG_SESSION_INFO("Deleted mail body file: {}", mail_ptr->body_path);
         } else {
@@ -619,9 +518,11 @@ void SmtpsSession<ConnectionType>::reset_mail_state() {
     // than relying on destruction when the session drops its own reference.
     if (body_writer_) body_writer_->abort();
     body_writer_.reset();
+    body_provider_.reset();
+    body_requires_provider_ = body_requires_confirmed_publication_ = body_skip_unneeded_read_ = false;
     pipeline_trace_.reset();
     body_line_folder_.reset();
-    clear_pending_mail_submission();
+    submitting_mail_id_ = 0;
 
     context_.mail_data.clear();
     context_.header_buffer.clear();

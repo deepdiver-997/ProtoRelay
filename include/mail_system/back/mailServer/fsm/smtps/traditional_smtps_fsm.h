@@ -143,10 +143,6 @@ public:
 
 private:
     static void cleanup_streamed_attachments(SmtpsContext* ctx);
-    static void cleanup_mail_files(mail* mail);
-
-    bool persist_mails_sync(SmtpsSession<ConnectionType>* session, std::string& error);
-    bool persist_and_reply(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
 
     void register_handlers();
 

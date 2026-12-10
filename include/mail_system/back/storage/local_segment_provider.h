@@ -27,12 +27,6 @@ struct LocalSegmentStorageConfig {
     std::uint64_t max_batch_bytes = 16ULL * 1024 * 1024; // includes framing
 };
 
-class ILocalSegmentCommittedKey {
-public:
-    virtual ~ILocalSegmentCommittedKey() = default;
-    virtual std::string committed_key() const = 0;
-};
-
 struct LocalSegmentStats {
     std::uint64_t records = 0;
     std::uint64_t file_syncs = 0;

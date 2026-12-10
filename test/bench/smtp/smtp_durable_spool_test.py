@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Check SMTP durable ACK and replay with a private MySQL and loopback SMTP/IMAP.
+"""Check SMTP durable ACK, replay and mixed storage with private loopback services.
 
 From the agent worktree: python3 test/bench/smtp/smtp_durable_spool_test.py
 Use --case control for a stock after_persist smoke test, --case lock for both
-UID-row-lock arms (A), or --case recovery for the two SMTP SIGKILL cuts (B).
+UID-row-lock arms (A), --case recovery for the two SMTP SIGKILL cuts (B), or
+--case mixed for legacy, stock segment and durable segment writes to one INBOX.
 Requires the local-segment server binaries (default build/segment), a current
 MySQL with performance_schema.data_lock_waits, and bcrypt-capable htpasswd.
 This is an SMTP process-crash test, not a power-loss test.
@@ -191,7 +192,6 @@ class Case:
         self.root = probe.root / name
         self.root.mkdir()
         self.journal = self.root / 'journal'
-        self.journal.mkdir()
         self.recipient = f'durable-{recipient_label}@{DOMAIN}'
         sql(self.db, f"INSERT INTO users (mail_address,password,name) "
                      f"VALUES ('{self.recipient}','{probe.imap_hash}','Durable spool fixture');",
@@ -204,7 +204,8 @@ class Case:
         require(self.epoch > 0 and self.first_uid == 1, 'fresh INBOX has invalid UID state')
 
     @contextmanager
-    def server(self, protocol, phase, *, spool=False, hold=None, recipients=None, batch=None, connections=None):
+    def server(self, protocol, phase, *, spool=False, legacy_smtp=False, hold=None, recipients=None,
+               batch=None, connections=None):
         if batch is None:
             require(recipients is None and connections is None, 'batch settings provided for a legacy profile')
         else:
@@ -217,6 +218,7 @@ class Case:
                                  and hold in ('before-publish', 'after-commit')), 'invalid crash guard')
         is_smtp = protocol == 'smtp'
         require(is_smtp or not spool, 'durable spool is SMTP-only')
+        require(not legacy_smtp or (is_smtp and not spool), 'legacy storage is a stock SMTP-only profile')
         port = self.probe.ports[protocol]
         check_port(port)
         name = f'{protocol}-{phase}'
@@ -234,11 +236,13 @@ class Case:
             'log_level': 'info', 'log_to_console': True, 'log_to_file': False,
             'storage': {'provider': 'local',
                         'local': {'mail_path': str(self.root / 'mail'),
-                                  'attachment_path': str(self.root / 'attachments'), 'commit_mode': 'offload'},
-                        'local_segment': {'root': str(self.root / 'segments'), 'write_smtp': is_smtp,
-                                          'max_batch_records': 1, 'max_segment_bytes': 64 << 20,
-                                          'batch_wait_ms': 2}},
+                                  'attachment_path': str(self.root / 'attachments'), 'commit_mode': 'offload'}},
         }
+        if not legacy_smtp:
+            conf['storage']['local_segment'] = {
+                'root': str(self.root / 'segments'), 'write_smtp': is_smtp,
+                'max_batch_records': 1, 'max_segment_bytes': 64 << 20, 'batch_wait_ms': 2,
+            }
         env = dict(self.probe.env)
         if spool:
             journal = self.journal
@@ -247,9 +251,9 @@ class Case:
                 env[DURABLE_ENV + 'RECIPIENT'] = self.recipient
             else:
                 journal = self.root / 'journal-batch'
-                journal.mkdir(exist_ok=True)
                 env.update({DURABLE_ENV + 'RECIPIENTS': ','.join(recipients), DURABLE_ENV + 'BATCH': str(batch),
                             DURABLE_ENV + 'CONNECTIONS': str(connections)})
+            journal.mkdir(exist_ok=True)
             env[DURABLE_ENV + 'ROOT'] = str(journal)
             if hold is not None:
                 env[DURABLE_ENV + 'HOLD'] = hold
@@ -314,7 +318,8 @@ class Case:
                                  f"AND l.LOCK_TYPE='RECORD' AND l.LOCK_DATA='{self.mailbox}' LIMIT 1;",
                         label='UID row-lock observation'))
 
-    def snapshot(self, count):
+    def snapshot(self, count, *, legacy_count=0):
+        require(0 <= legacy_count <= count, 'invalid legacy message count')
         # Entire private schema in one non-locking, independent MySQL snapshot.
         state, counts, *rows = sql(self.db,
             'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; START TRANSACTION READ ONLY; '
@@ -333,10 +338,14 @@ class Case:
         require(tuple(map(int, counts.split())) == (count, count, count, count, 0, 0) and len(rows) == count,
                 f'{self.name}: incorrect mail, recipient, INBOX, UID, outbox or attachment rows')
         result = []
-        for line in rows:
+        for index, line in enumerate(rows):
             mail_id, uid, recipient_id, membership_id, subject, key = line.split('\t')
-            require(key.startswith('local-segment-v1/') and not key.startswith('local-segment-v1/pending/'),
-                    'DB did not reference a committed local segment body')
+            if index < legacy_count:
+                require(key == str(self.root / 'mail' / mail_id),
+                        'DB did not reference the legacy single file')
+            else:
+                require(key.startswith('local-segment-v1/') and not key.startswith('local-segment-v1/pending/'),
+                        'DB did not reference a committed local segment body')
             result.append(MailRow(int(mail_id), int(uid), int(recipient_id), int(membership_id), subject, key))
         require([row.uid for row in result] == list(range(self.first_uid, self.first_uid + count))
                 and len({row.mail_id for row in result}) == len({row.body_key for row in result}) == count,
@@ -349,6 +358,13 @@ class Case:
     def body(self, label):
         return f'durable body marker {self.name}/{label}'
 
+    def accepted_mime(self, label):
+        # These short CRLF lines need neither folding nor dot unstuffing.
+        # The final CRLF-dot-CRLF is framing, not part of the stored MIME.
+        return (f'From: {SENDER}\r\nTo: {self.recipient}\r\nSubject: {self.subject(label)}\r\n'
+                'MIME-Version: 1.0\r\nContent-Type: text/plain; charset=us-ascii\r\n\r\n'
+                f'{self.body(label)}').encode('ascii')
+
     @contextmanager
     def send_data(self, label):
         # Use separate send/getreply operations to observe DATA while holding the lock.
@@ -359,14 +375,14 @@ class Case:
             smtp_expect(smtp.mail(SENDER), 250, 'MAIL FROM')
             smtp_expect(smtp.rcpt(self.recipient), 250, 'RCPT TO')
             smtp_expect(smtp.docmd('DATA'), 354, 'DATA')
-            smtp.send((f'From: {SENDER}\r\nTo: {self.recipient}\r\nSubject: {self.subject(label)}\r\n'
-                       'MIME-Version: 1.0\r\nContent-Type: text/plain; charset=us-ascii\r\n\r\n'
-                       f'{self.body(label)}\r\n.\r\n').encode('ascii'))
+            smtp.send(self.accepted_mime(label) + b'\r\n.\r\n')
             yield smtp
         finally:
             smtp.close()
 
-    def check_imap(self, rows, labels):
+    def check_imap(self, rows, labels, *, exact=False):
+        require(len(rows) == len(labels), 'IMAP verification needs one expected message per UID')
+
         def ok(reply, command):
             status, data = reply
             require(status == 'OK', f'IMAP {command} failed')
@@ -389,6 +405,8 @@ class Case:
                 header, raw = literals[0]
                 rest = b' '.join(part for part in reply if isinstance(part, bytes))
                 require(re.search(rb'\bUID ' + uid + rb'\b', header + b' ' + rest), 'IMAP FETCH UID mismatch')
+                if exact:
+                    require(raw == self.accepted_mime(label), f'IMAP MIME literal differs byte-for-byte for {label}')
                 mime = BytesParser(policy=policy.default).parsebytes(raw)
                 require(mime['Subject'] == self.subject(label) and mime['To'] == self.recipient and
                         mime['From'] == SENDER and mime['Message-ID'] is None and
@@ -491,6 +509,82 @@ def check_recovery(probe):
           flush=True)
 
 
+def check_mixed_body_coverage(case, rows, labels):
+    # The legacy file is the entire ordinary body store, even after both
+    # segment deliveries. Looking at the DB alone would miss shadow writes.
+    legacy = Path(rows[0].body_key)
+    ordinary = {path for path in (case.root / 'mail').rglob('*') if path.is_file()}
+    require(ordinary == {legacy}, 'ordinary body store contains a missing legacy file or a shadow write')
+    require(legacy.read_bytes() == case.accepted_mime(labels[0]), 'legacy body bytes changed')
+
+    segment_root = case.root / 'segments'
+    segments = {}
+    for row, label in zip(rows[1:], labels[1:]):
+        locator = re.fullmatch(r'local-segment-v1/([0-9a-f]{32})/(0|[1-9][0-9]{0,19})/'
+                               r'([1-9][0-9]{0,19})/([1-9][0-9]{0,19})', row.body_key)
+        require(locator is not None, f'{label}: invalid final segment locator')
+        segment_id, offset, length, mail_id = locator.groups()
+        offset, length, mail_id = int(offset), int(length), int(mail_id)
+        expected = case.accepted_mime(label)
+        require(mail_id == row.mail_id and length == len(expected), f'{label}: locator ID or length mismatch')
+        path = segment_root / f'segment-{segment_id}.dat'
+        segments.setdefault(path, []).append((offset, length, mail_id, expected))
+
+    require(set(segment_root.glob('segment-*.dat')) == set(segments), 'missing or unreferenced segment files')
+    for path, records in segments.items():
+        # Every byte is covered by exactly one located v1 frame (32-byte
+        # header plus MIME). IMAP readback also exercises the provider's CRC.
+        with path.open('rb') as segment:
+            for offset, length, mail_id, expected in sorted(records):
+                require(segment.tell() == offset, 'segment locators leave a gap or overlap')
+                header = segment.read(32)
+                require(len(header) == 32 and header[:8] == b'PRLSREC1' and
+                        int.from_bytes(header[8:16], 'big') == length and
+                        int.from_bytes(header[16:24], 'big') == mail_id and header[28:] == bytes(4),
+                        'segment frame header does not match its locator')
+                require(segment.read(length) == expected, 'segment frame MIME differs from the accepted DATA')
+            require(segment.read(1) == b'', 'unreferenced bytes at the end of a segment')
+
+
+def check_mixed(probe):
+    case = probe.new_case('mixed')
+    labels = ('legacy', 'stock-segment', 'durable-segment')
+    rows = []
+    for count, label in enumerate(labels, 1):
+        spool = label == 'durable-segment'
+        with case.server('smtp', label, legacy_smtp=label == 'legacy', spool=spool) as server:
+            with case.send_data(label) as smtp:
+                smtp_expect(smtp.getreply(), 250, f'final DATA for {label}')
+            if spool:
+                [(seq, ack_id)] = server.wait_markers('ACK')
+                require(seq == 1 and server.wait_markers('PUBLISHED') == [(seq, 0)] and
+                        server.markers('PUBLISH_START') == [(seq, 'memory')] and not server.markers('BLOCKED'),
+                        'durable arm did not checkpoint exactly one new, unblocked publication from memory')
+            else:
+                require(all(not server.markers(kind) for kind in MARKERS), f'{label}: stock SMTP enabled the spool')
+
+        # Stop one SMTP child before starting the next with the same body roots.
+        current = case.snapshot(count, legacy_count=1)
+        row = current[-1]
+        require(current[:-1] == rows and row.subject == case.subject(label) and
+                min(row.mail_id, row.recipient_id, row.membership_id) > 0,
+                f'{label}: unexpected new mail identity or earlier identities changed')
+        if spool:
+            require(row.mail_id == ack_id, 'durable ACK mail ID differs from the published DB row')
+            require(all(path.is_file() and path.stat().st_size > 0 for path in
+                        (case.journal / 'publish.state', case.journal / f'publish-{seq}.log')),
+                    'durable arm did not leave a journal checkpoint and record')
+        else:
+            require(not list(case.root.glob('journal*')), f'{label}: stock SMTP created a journal')
+        check_mixed_body_coverage(case, current, labels[:count])
+        rows = current
+
+    case.check_imap(rows, labels, exact=True)
+    require(case.snapshot(3, legacy_count=1) == rows, 'mixed storage identities changed during IMAP readback')
+    print('PASS mixed: legacy, stock segment and durable segment in one INBOX; exact locators, UIDs and MIME',
+          flush=True)
+
+
 @contextmanager
 def isolated_probe(bin_dir, *, extra_binaries=()):
     agent = agent_settings()
@@ -530,7 +624,7 @@ def isolated_probe(bin_dir, *, extra_binaries=()):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=Path, default=WORKTREE / 'build/segment')
-    parser.add_argument('--case', choices=('all', 'control', 'lock', 'recovery'), default='all')
+    parser.add_argument('--case', choices=('all', 'control', 'lock', 'recovery', 'mixed'), default='all')
     args = parser.parse_args()
     with isolated_probe(args.bin_dir) as probe:
         if args.case in ('all', 'lock', 'control'):
@@ -539,6 +633,8 @@ def main():
             check_lock(probe, spool=True)
         if args.case in ('all', 'recovery'):
             check_recovery(probe)
+        if args.case in ('all', 'mixed'):
+            check_mixed(probe)
 
 
 def interrupt(_signum, _frame):

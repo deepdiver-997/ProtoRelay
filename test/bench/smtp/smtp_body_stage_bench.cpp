@@ -146,7 +146,7 @@ Json run(std::string_view mode, bool mixed, unsigned count, unsigned batch, unsi
         last = std::max(last, result.done);
         service.push_back(ms(job.admitted, result.done));
         total.push_back(ms(rate ? arrivals.due(job.index) : job.admitted, result.done));
-        if (append) keys[job.index] = dynamic_cast<ILocalSegmentCommittedKey&>(*job.stream).committed_key();
+        if (append) keys[job.index] = dynamic_cast<ICommittedMailBodyLocator&>(*job.stream).committed_locator();
         pending.pop_front();
     };
     try {

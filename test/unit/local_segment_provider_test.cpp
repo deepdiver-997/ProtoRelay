@@ -2,6 +2,7 @@
 #undef NDEBUG
 #endif
 #include "mail_system/back/storage/local_segment_provider.h"
+#include "mail_system/back/storage/mail_body_writer.h"
 
 #include <atomic>
 #include <cassert>
@@ -14,6 +15,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -127,7 +129,7 @@ std::unique_ptr<IWriteStream> open(LocalSegmentProvider& provider, std::uint64_t
 }
 
 std::string committed_key(IWriteStream& stream) {
-    return dynamic_cast<ILocalSegmentCommittedKey&>(stream).committed_key();
+    return dynamic_cast<ICommittedMailBodyLocator&>(stream).committed_locator();
 }
 
 void write(IWriteStream& stream, std::string_view data, std::uint64_t offset = 0) {
@@ -225,6 +227,32 @@ void batch_count_and_publication_barriers() {
     assert(stats.records == 4 && stats.file_syncs == 3 && stats.dir_syncs == 1);
     assert(stats.buffered_bytes == 0 && stats.peak_buffered_bytes <= cfg.max_buffered_bytes);
     assert(segment_files(tmp).size() == 1);
+}
+
+void smtp_writer_delivers_final_locator_on_owner_handoff() {
+    TempRoot tmp;
+    auto inner = std::make_shared<Inner>();
+    auto provider = make_local_segment_provider(inner, tmp.config());
+    IoError error;
+    assert(provider->ensure_ready(error));
+    auto writer = MailBodyWriter::open_smtp(provider, 42, {});
+    assert(writer->valid() && writer->write("hello", 5, error));
+
+    std::promise<std::function<void()>> posted;
+    auto handoff = posted.get_future();
+    std::optional<CommittedMailBody> body;
+    writer->commit_body_async([&](auto result, const IoError& err) {
+        assert(result && err.code == 0 && writer->committed());
+        body = std::move(result);
+    }, [&](auto completion) { posted.set_value(std::move(completion)); });
+    auto completion = wait(handoff);
+    assert(!writer->committed() && !body);
+    completion();
+    assert(body && is_local_segment_key(body->locator) && !is_pending_local_segment_key(body->locator));
+    assert(body->requires_provider && body->requires_confirmed_publication);
+    assert(!body->skip_read_without_metadata_or_verification);
+    assert(read(*provider, body->locator) == "hello" && inner->removes == 0);
+    provider->close();
 }
 
 void batch_bytes_and_age() {
@@ -559,6 +587,7 @@ void restart_after_interrupted_append(bool synced) {
 
 int main() {
     batch_count_and_publication_barriers();
+    smtp_writer_delivers_final_locator_on_owner_handoff();
     batch_bytes_and_age();
     rolling_restart_and_legacy_delegation();
     malformed_locators_and_damaged_frames_fail_closed();
