@@ -8,6 +8,7 @@ file-offload. No IMAP, schema setup, restart, or external delivery.
 
 import argparse
 from collections import Counter, defaultdict
+from contextlib import contextmanager
 import fcntl
 import json
 import math
@@ -36,6 +37,7 @@ DB_CLIENTS = (16, 64)
 SWEEP_CLIENTS = (64, 128, 256)
 SWEEP_SPREAD_INBOXES = 64
 SWEEP_MESSAGES = 4096
+MAX_PACED_SCHEDULE_S = 60  # smtp_client bounds the nominal arrival window.
 EXPERIMENT_ENV = 'PROTORELAY_SMTP_DB_EXPERIMENT'
 MYSQL_OPS_ENV = 'PROTORELAY_MYSQL_NATIVE_OPS'
 MYSQL_OPS_MARKER = re.compile(r'\bMYSQL_NATIVE_OPS_V1\b')
@@ -58,6 +60,14 @@ CLIENT_TRANSPORT = re.compile(r'^client_transport=(blocking|multiplex) sessions=
 SMTP_MODES = {'new-seq': ('N', 'N'), 'reuse-seq': ('N', 'Y'), 'reuse-pipe': ('Y', 'Y')}
 SETUP_FIELDS = ('setup_n', 'tcp_p50_ms', 'tcp_p99_ms', 'greeting_p50_ms', 'greeting_p99_ms')
 CONNECTION_SETUP = re.compile('^setup_n=(\\d+)' + ''.join(f' {k}=({NUMBER})' for k in SETUP_FIELDS[1:]) + '$', re.M)
+PACED_MARKER = re.compile(r'\bSMTP_PACED_V1\b')
+PACED_COUNT_FIELDS = ('offered_rate', 'scheduled', 'connected_lanes', 'mail_started', 'data_written', 'accepted',
+                      'mail_in_window', 'data_in_window', 'accepted_in_window')
+PACED_PHASES = ('mail_lag', 'due_data', 'due_ack')
+PACED_TIME_FIELDS = ('schedule_ms', 'confirm_elapsed_ms') + tuple(
+    f'{phase}_{rank}_ms' for phase in PACED_PHASES for rank in ('p50', 'p99'))
+PACED_STATS = re.compile('SMTP_PACED_V1' + ''.join(f' {k}=([0-9]+)' for k in PACED_COUNT_FIELDS) +
+                         ''.join(f' {k}=({NUMBER})' for k in PACED_TIME_FIELDS))
 SAMPLE = re.compile(r'\bSMTP_PIPE(?:\s+|$)')
 KEY_VALUE = re.compile(r'(?:^|\s)([A-Za-z_][A-Za-z_0-9]*)=(-?\d+)(?=\s|$)')
 STAGES = ('data_write', 'end_to_ack', 'commit', 'storage_dispatch', 'reread', 'pre_enqueue',
@@ -97,6 +107,9 @@ def arguments():
     parser.add_argument('--mysql-native-ops', action='store_true', help='report MySQL client API attempt counters')
     parser.add_argument('--client-io-threads', type=int, choices=range(1, 9), metavar='N',
                         help='multiplex the same connection count on N client threads (stock connection sweep only)')
+    parser.add_argument('--offered-rate', type=int, metavar='N',
+                        help='pace measured mail at 1..100000 messages/s on one client I/O thread; requires an '
+                             'explicit warmed 64-client MySQL/file-offload reuse-seq sweep (stock or batch 4)')
     parser.add_argument('--repeats', type=int, default=1, help='repeats per client/arm (default: 1)')
     parser.add_argument('--messages-per-client', type=int, help='default: 16 (quick: 2)')
     parser.add_argument('--workers', type=int, default=4, help='SMTP worker threads (default: 4)')
@@ -115,6 +128,17 @@ def arguments():
     # Attributes used by the shared server/drain harness; these are fixed controls.
     parser.set_defaults(restart='graceful', max_segment_bytes=64 * MIB, batch_wait_ms=2)
     args = parser.parse_args()
+    if args.offered_rate is not None:
+        if not 1 <= args.offered_rate <= 100000:
+            parser.error('--offered-rate must be an integer in 1..100000')
+        if args.allow_451 or args.client_io_threads is not None:
+            parser.error('--offered-rate is strict and sets the measured client I/O thread count to 1; '
+                         'omit --allow-451 and --client-io-threads')
+        if (not args.connection_sweep or args.clients != [64] or args.arms != ['file-offload'] or
+            args.connector != 'mysql' or args.smtp_mode != 'reuse-seq' or not args.warm_mailboxes or
+            args.attachment_kib or args.finalizer or args.async_mailbox or args.metadata_batch not in (None, 4)):
+            parser.error('--offered-rate requires --connection-sweep --clients 64 --arms file-offload '
+                         '--connector mysql --smtp-mode reuse-seq --warm-mailboxes, tiny mail, and stock or batch 4')
     db_comparison = (args.connection_sweep or args.connector is not None or args.async_mailbox or
                      args.metadata_batch is not None)
     args.connector = args.connector or 'mysql'
@@ -172,6 +196,10 @@ def arguments():
         not 1 <= args.io_threads <= 32 or not 0 <= args.sample_every <= MAX_MESSAGES):
         parser.error(f'use distinct clients/arms; total messages must be 1..{MAX_MESSAGES}, repeats 1..8, '
                      f'workers and db-pool 1..64, io-threads 1..32, and sample-every 0..{MAX_MESSAGES}')
+    if (args.offered_rate is not None and
+        args.clients[0] * args.messages_per_client > MAX_PACED_SCHEDULE_S * args.offered_rate):
+        parser.error(f'--offered-rate allows at most {MAX_PACED_SCHEDULE_S} seconds of scheduled arrivals per cell; '
+                     'reduce --messages-per-client or increase the rate')
     args.planned_messages = planned
     return args
 
@@ -300,13 +328,90 @@ def mysql_native_ops(lines, enabled, accepted):
                 sql_attempts_per_connection=round(executions / stats['connected'], 4))
 
 
+def read_paced_stats(stdout):
+    lines = [line for line in stdout.splitlines() if PACED_MARKER.search(line)]
+    match = PACED_STATS.fullmatch(lines[0]) if len(lines) == 1 else None
+    if not match:
+        return lines, None
+    counts = len(PACED_COUNT_FIELDS)
+    try:
+        paced = dict(zip(PACED_COUNT_FIELDS, map(int, match.groups()[:counts])))
+        times = dict(zip(PACED_TIME_FIELDS, map(float, match.groups()[counts:])))
+    except ValueError:
+        return lines, None
+    if not all(map(math.isfinite, times.values())):
+        return lines, None
+    return lines, dict(paced, **times)
+
+
+def read_paced_progress(stdout, count):
+    marker = 'SMTP_PACED_PROGRESS_V1'
+    rows = [line.split() for line in stdout.splitlines() if line.startswith(marker)]
+    if len(rows) != 1 or len(rows[0]) != 4 or rows[0][0] != marker:
+        return None
+    fields = dict(field.split('=', 1) for field in rows[0][1:] if '=' in field)
+    if set(fields) != {'epoch_us', 'data_us', 'ack_us'}:
+        return None
+    epoch = fields['epoch_us']
+    if not epoch.isascii() or not epoch.isdecimal() or not 1 <= len(epoch) <= 18 or int(epoch) <= 0:
+        return None
+    epoch = int(epoch)
+    streams = []
+    for key in ('data_us', 'ack_us'):
+        ticks = fields[key].split(',')
+        if len(ticks) != count or not all(t.isascii() and t.isdecimal() and len(t) <= 9 for t in ticks):
+            return None
+        stream = [epoch + int(t) for t in ticks]
+        if any(a > b for a, b in zip(stream, stream[1:])):
+            return None
+        streams.append(stream)
+    data, ack = streams
+    if any(a < d for d, a in zip(data, ack)):
+        return None
+    return dict(epoch_us=epoch, data_us=data, ack_us=ack)
+
+
+def report_paced_client_failure(reason, offered_rate, count, stdout, stderr, returncode=None):
+    # TimeoutExpired exposes partial output as bytes even with text=True.
+    stdout, stderr = (data.decode(errors='replace') if isinstance(data, bytes) else data or ''
+                      for data in (stdout, stderr))
+    lines, paced = read_paced_stats(stdout)
+    counters = {k: int(v) for k, v in CLIENT_STATS.findall(stdout)
+                if k not in ('elapsed', 'p50_ms', 'p99_ms') and v.isdecimal() and len(v) <= 20}
+    # These are raw client observations: 451 and unattempted need not explain
+    # the full gap between the scheduled workload and the MAILs sent.
+    emit(event='smtp_failure', reason=reason, returncode=returncode, offered_rate=offered_rate,
+         planned_messages=count, counters=counters, data_ack_row_count=len(DATA_ACK.findall(stdout)),
+         paced=paced, paced_rows=lines, client_stderr=stderr)
+
+
+@contextmanager
+def paced_verification_diagnostics(smtp):
+    try:
+        yield
+    except (Exception, KeyboardInterrupt):
+        if 'paced' in smtp:
+            emit(event='smtp_failure', reason='paced cell did not finish verification or teardown',
+                 counters={k: smtp[k] for k in CLIENT_FIELDS if isinstance(smtp[k], int)},
+                 paced={k: v for k, v in smtp['paced'].items() if k != 'ack_msg_s'})
+        raise
+
+
 def run_smtp_load(executable, port, cwd, env, clients, count, sender, recipients, *, smtp_mode='reuse-seq',
-                  attachment_kib=0, io_threads=None, connection_stats=False, setup_stats=False, allow_451=False):
+                  attachment_kib=0, io_threads=None, connection_stats=False, setup_stats=False, allow_451=False,
+                  offered_rate=None, paced_progress=False):
+    if paced_progress and offered_rate is None:
+        raise ValueError('paced progress requires an offered rate')
     pipe, reuse = SMTP_MODES[smtp_mode]
     command = [str(executable), '--host', LOOPBACK, '--port', str(port),
-               '--pipe' if pipe == 'Y' else '--seq', '--time-data-ack', '--continue-on-failure',
-               '--t', str(clients), '--msgs', str(count), '--sender', sender, '--recipients', ','.join(recipients),
-               '--attachment-kib', str(attachment_kib)]
+               '--pipe' if pipe == 'Y' else '--seq', '--time-data-ack']
+    if offered_rate is None:
+        command.append('--continue-on-failure')
+    else:
+        io_threads = 1
+        allow_451 = False
+    command.extend(('--t', str(clients), '--msgs', str(count), '--sender', sender,
+                    '--recipients', ','.join(recipients), '--attachment-kib', str(attachment_kib)))
     if reuse == 'Y':
         command.append('--reuse')
     if connection_stats:
@@ -315,16 +420,37 @@ def run_smtp_load(executable, port, cwd, env, clients, count, sender, recipients
         command.append('--time-connection-setup')
     if io_threads:
         command.extend(('--client-io-threads', str(io_threads)))
+    if offered_rate is not None:
+        command.extend(('--offered-rate', str(offered_rate)))
+    if paced_progress:
+        command.append('--time-paced-progress')
     # The fixture server stays alive here; this call only reaps the load generator.
     cpu_before = resource.getrusage(resource.RUSAGE_CHILDREN)
     started = time.monotonic()
-    proc = subprocess.run(command, capture_output=True, text=True, env=env, cwd=cwd, timeout=90)
-    wall = time.monotonic() - started
+    try:
+        proc = subprocess.run(command, capture_output=True, text=True, env=env, cwd=cwd, timeout=90)
+    except subprocess.TimeoutExpired as exc:
+        if offered_rate is not None:
+            report_paced_client_failure('paced client timed out', offered_rate, count, exc.stdout, exc.stderr)
+        raise
+    exited = time.monotonic()
+    wall = exited - started
     cpu_after = resource.getrusage(resource.RUSAGE_CHILDREN)
     user = cpu_after.ru_utime - cpu_before.ru_utime
     system = cpu_after.ru_stime - cpu_before.ru_stime
+
+    def fail(reason):
+        if offered_rate is not None:
+            report_paced_client_failure(reason, offered_rate, count, proc.stdout, proc.stderr, proc.returncode)
+        raise RuntimeError(reason)
+
     rows = CLIENT_STATS.findall(proc.stdout)
-    stats = {k: (float(v) if k in ('elapsed', 'p50_ms', 'p99_ms') else int(v)) for k, v in rows}
+    try:
+        stats = {k: (float(v) if k in ('elapsed', 'p50_ms', 'p99_ms') else int(v)) for k, v in rows}
+    except ValueError:
+        if offered_rate is None:
+            raise
+        fail('invalid paced client SMTP counters')
     ack = DATA_ACK.findall(proc.stdout)
     thread_count = io_threads or clients
     if (not proc.stdout.startswith(f'pipe={pipe} reuse={reuse} threads={thread_count} ') or
@@ -335,33 +461,59 @@ def run_smtp_load(executable, port, cwd, env, clients, count, sender, recipients
         stats['elapsed'] <= 0 or len(ack) != 1 or int(ack[0][0]) != stats['ok'] or
         not all(math.isfinite(n) for n in (stats['elapsed'], stats['p50_ms'], stats['p99_ms'],
                                            float(ack[0][1]), float(ack[0][2])))):
-        emit(event='smtp_failure', returncode=proc.returncode,
-             counters={k: v for k, v in stats.items() if isinstance(v, int)}, data_ack_row_count=len(ack))
-        raise RuntimeError('expected exactly one final DATA 250 and DATA-ack timing per message; '
-                           'check for failures or a stale smtp_client build')
+        if offered_rate is None:
+            emit(event='smtp_failure', returncode=proc.returncode,
+                 counters={k: v for k, v in stats.items() if isinstance(v, int)}, data_ack_row_count=len(ack))
+        fail('expected exactly one final DATA 250 and DATA-ack timing per message; '
+             'check for failures or a stale smtp_client build')
+    paced_result = {}
+    if offered_rate is not None:
+        _, paced = read_paced_stats(proc.stdout)
+        if paced is None:
+            fail('expected exactly one finite SMTP_PACED_V1 row from the measured client')
+        if (paced['offered_rate'] != offered_rate or paced['connected_lanes'] != clients or
+            not paced['scheduled'] == paced['mail_started'] == paced['data_written'] == paced['accepted'] == count or
+            paced['accepted'] != stats['ok'] or
+            not 0 <= paced['accepted_in_window'] <= paced['data_in_window'] <= paced['mail_in_window'] <= count):
+            fail('SMTP paced workload counts did not reconcile with the plan and final DATA 250s')
+        if (paced['schedule_ms'] <= 0 or paced['confirm_elapsed_ms'] <= 0 or
+            any(paced[f'{phase}_p50_ms'] > paced[f'{phase}_p99_ms'] for phase in PACED_PHASES)):
+            fail('invalid SMTP paced schedule, confirmation duration, or phase percentiles')
+        ack_msg_s = paced['accepted'] / paced['confirm_elapsed_ms'] * 1000
+        if not math.isfinite(ack_msg_s):
+            fail('invalid SMTP paced acknowledgement throughput')
+        paced_result['paced'] = dict(paced, ack_msg_s=round(ack_msg_s, 2))
+        if paced_progress:
+            progress = read_paced_progress(proc.stdout, count)
+            if progress is None:
+                fail('expected chronological DATA and final 250 timestamps for the entire paced cohort')
+            # The exit estimate should not include parsing the progress stream.
+            paced_result['paced_progress'] = dict(progress, client_exit_monotonic=exited)
     transport, setup = None, None
     if connection_stats:
         matches = CLIENT_TRANSPORT.findall(proc.stdout)
         if len(matches) != 1:
-            raise RuntimeError('expected exactly one client transport statistics row')
+            fail('expected exactly one client transport statistics row')
         mode, sessions, peak_live = matches[0]
+        peak_live = int(peak_live)
         if (mode != ('multiplex' if io_threads else 'blocking') or int(sessions) != clients or
-            not 1 <= int(peak_live) <= min(clients, count)):
-            raise RuntimeError('client did not confirm the expected transport and live session count')
-        transport = dict(mode=mode, threads=thread_count, sessions=clients, peak_live=int(peak_live))
+            not 1 <= peak_live <= min(clients, count) or (offered_rate is not None and peak_live != clients)):
+            fail('client did not confirm the expected transport and live session count')
+        transport = dict(mode=mode, threads=thread_count, sessions=clients, peak_live=peak_live)
     if setup_stats:
         matches = CONNECTION_SETUP.findall(proc.stdout)
         expected = min(clients, count) if reuse == 'Y' else count
         if len(matches) != 1 or int(matches[0][0]) != expected:
-            raise RuntimeError('connection setup samples do not match the successful session plan')
+            fail('connection setup samples do not match the successful session plan')
         setup = {k: (int(v) if k == 'setup_n' else float(v)) for k, v in zip(SETUP_FIELDS, matches[0])}
         if not all(math.isfinite(v) for v in setup.values()):
-            raise RuntimeError('invalid connection setup timing')
+            fail('invalid connection setup timing')
     return dict(stats, data_ack_n=int(ack[0][0]), data_ack_p50_ms=float(ack[0][1]),
                 data_ack_p99_ms=float(ack[0][2]), client_transport=transport, connection_setup=setup,
                 client_process=dict(wall_s=round(wall, 6), user_s=round(user, 6), system_s=round(system, 6),
                                     mean_cpu_cores=round((user + system) / wall, 4),
-                                    cpu_us_per_250=round((user + system) * 1_000_000 / stats['ok'], 3)))
+                                    cpu_us_per_250=round((user + system) * 1_000_000 / stats['ok'], 3)),
+                **paced_result)
 
 
 class PipelineBench(Bench):
@@ -434,8 +586,9 @@ class PipelineBench(Bench):
                              clients, count, sender, recipients,
                              smtp_mode=(args.smtp_mode or 'reuse-seq') if not warmup else 'reuse-seq',
                              attachment_kib=args.attachment_kib, io_threads=None if warmup else args.client_io_threads,
-                             connection_stats=args.connection_sweep, setup_stats=bool(args.smtp_mode) and not warmup,
-                             allow_451=args.allow_451)
+                             connection_stats=args.connection_sweep,
+                             setup_stats=bool(args.smtp_mode) and not warmup and args.offered_rate is None,
+                             allow_451=args.allow_451, offered_rate=None if warmup else args.offered_rate)
 
     def verify_accepted_rows(self, root, batch, sender, attempted, smtp):
         expected = attempted
@@ -484,11 +637,14 @@ class PipelineBench(Bench):
                       messages=count, distribution=args.distribution, recipients=inboxes,
                       workers=args.workers, db_pool=args.db_pool, io_threads=args.io_threads,
                       sample_every=args.sample_every, attachment_kib=args.attachment_kib)
+        if args.offered_rate is not None:
+            params.update(offered_rate=args.offered_rate)
         emit(event='case_start', **params)
         if shutil.disk_usage(root).free < 128 * MIB + count * (8192 + 2048 * args.attachment_kib):
             raise RuntimeError('insufficient free scratch disk space for this workload')
         log_path = root / 'smtp-initial.log'
-        with self.accounts(sender, expected):
+        smtp = {}
+        with paced_verification_diagnostics(smtp), self.accounts(sender, expected):
             load_error = None
             warm_count = 0
             log_start = 0
@@ -503,7 +659,7 @@ class PipelineBench(Bench):
                         warm_count = warm['ok']
                         expected.update(recipients)
                         log_start = log_path.stat().st_size
-                    smtp = self.smtp_load(clients, count, sender, recipients)
+                    smtp.update(self.smtp_load(clients, count, sender, recipients))
                 except (Exception, KeyboardInterrupt) as exc:
                     # Even a failed load should drain outstanding writes before fixture cleanup.
                     load_error = exc
@@ -542,6 +698,8 @@ class PipelineBench(Bench):
                       warmup_verified=warm_count, db_rows=verified, distinct_ids=verified, inbox_rows=verified, uid_rows=uid_rows,
                       outbox_rows=0, smtp=smtp, db_startup=startup, metadata_batch_stats=metadata, mysql_native_ops=sql_ops,
                       smtp_msg_s=round(smtp['ok'] / smtp['elapsed'], 2), server_timing=timing)
+        if 'paced' in smtp:
+            result['paced'] = smtp.pop('paced')
         emit(event='case_result', **result)
         for subdir in ('mail', 'attachments', 'segments'):
             path = root / subdir
@@ -551,6 +709,7 @@ class PipelineBench(Bench):
 
     def run(self):
         args = self.args
+        pacing = {} if args.offered_rate is None else dict(offered_rate=args.offered_rate)
         emit(event='run', worktree=str(WORKTREE), run_dir=str(self.run_dir), logs_retained=args.keep_logs,
              binary_dir=str(args.bin_dir.resolve()), smtp_host=LOOPBACK, smtp_port=self.ports['smtp'],
              db_host=LOOPBACK, db_port=self.db_port, database=self.database, inbound_ack_mode='after_persist',
@@ -559,15 +718,16 @@ class PipelineBench(Bench):
              messages_per_client=args.messages_per_client, planned_messages=args.planned_messages,
              attachment_kib=args.attachment_kib, allow_451=args.allow_451, warm_mailboxes=args.warm_mailboxes,
              connection_sweep=args.connection_sweep, distribution=args.distribution,
-             client_io_threads=args.client_io_threads, smtp_mode=args.smtp_mode or 'reuse-seq',
+             client_io_threads=1 if pacing else args.client_io_threads, smtp_mode=args.smtp_mode or 'reuse-seq',
              mysql_native_ops=args.mysql_native_ops,
              file_max_pending_commits=max(SWEEP_CLIENTS) if args.connection_sweep else None,
              workers=args.workers, db_pool=args.db_pool, io_threads=args.io_threads,
              sample_every=args.sample_every, batch_wait_ms=args.batch_wait_ms,
              max_segment_bytes=args.max_segment_bytes, log_level='info',
              teardown='wait for full SMTP exit' if args.wait_for_process_exit else 'stop after SMTP drain',
-             smtp_latency='accepted transaction; first message includes connect and EHLO',
-             data_ack_latency='client terminator write complete to parsed final DATA 250')
+             smtp_latency=('accepted transaction; excludes preconnected setup' if pacing else
+                           'accepted transaction; first message includes connect and EHLO'),
+             data_ack_latency='client terminator write complete to parsed final DATA 250', **pacing)
         results = defaultdict(list)
         for clients in args.clients:
             for r in range(args.repeats):
@@ -575,13 +735,18 @@ class PipelineBench(Bench):
                 for position, arm in enumerate(args.arms[offset:] + args.arms[:offset], 1):
                     results[clients, arm].append(self.run_case(clients, r + 1, position, arm))
         for (clients, arm), rows in results.items():
+            paced_summary = {}
+            if pacing:
+                paced_summary['paced'] = dict(pacing, median_ack_msg_s=statistics.median(
+                    row['paced']['ack_msg_s'] for row in rows))
             emit(event='summary', clients=clients, arm=arm, repeats=len(rows),
                  connector=args.connector, db_experiment=args.experiment_mode, distribution=args.distribution,
                  median_smtp_msg_s=statistics.median(row['smtp_msg_s'] for row in rows),
                  median_smtp_p50_ms=statistics.median(row['smtp']['p50_ms'] for row in rows),
                  median_smtp_p99_ms=statistics.median(row['smtp']['p99_ms'] for row in rows),
                  median_data_ack_p50_ms=statistics.median(row['smtp']['data_ack_p50_ms'] for row in rows),
-                 median_data_ack_p99_ms=statistics.median(row['smtp']['data_ack_p99_ms'] for row in rows))
+                 median_data_ack_p99_ms=statistics.median(row['smtp']['data_ack_p99_ms'] for row in rows),
+                 **paced_summary)
 
 
 def main():

@@ -1,6 +1,7 @@
 // SMTP benchmark client: blocking by default, optional loopback Asio multiplexing.
 // Usage: smtp_client [--seq|--pipe] [--reuse] [--t SESSIONS] [--msgs M]
 //   [--client-io-threads N]  (loopback, --seq --reuse)
+//   [--offered-rate N] [--time-paced-progress]  (paced arrivals, one Asio reactor)
 //   [--connection-stats]
 //   [--host IPv4] [--port N|--ports N,N,...] [--local-ips IPv4,IPv4,...]
 //   [--sender ADDRESS] [--recipients ADDRESS,ADDRESS,...] [--attachment-kib N]
@@ -169,12 +170,14 @@ struct BenchConfig {
     int messages = 50000;
     int threads = 4; // Connection slots, and also thread count in blocking mode.
     int io_threads = 0;
+    int offered_rate = 0;
     bool connection_stats = false;
     bool pipeline = true;
     bool reuse = false;
     bool continue_on_failure = false;
     bool time_data_ack = false;
     bool time_connection_setup = false;
+    bool time_paced_progress = false;
     std::vector<std::string> local_ips = {"127.0.0.1"};
     std::vector<Message> mail;
     std::string attachment;
@@ -417,16 +420,95 @@ namespace asio = boost::asio;
 using Tcp = asio::ip::tcp;
 using Error = boost::system::error_code;
 
+// Owned by the single paced reactor. The virtual arrival schedule never
+// moves when a session is busy; only the actual dispatch can be delayed.
+struct PacedRun {
+    explicit PacedRun(const BenchConfig& config) : cfg(config) {
+        if (!cfg.offered_rate) return;
+        mail_lag.reserve(cfg.messages);
+        due_data.reserve(cfg.messages);
+        due_ack.reserve(cfg.messages);
+        if (cfg.time_paced_progress) {
+            data_us.reserve(cfg.messages);
+            ack_us.reserve(cfg.messages);
+        }
+    }
+
+    void start_schedule() {
+        auto anchor = Clock::now();
+        if (cfg.time_paced_progress) {
+            const auto wall = std::chrono::system_clock::now();
+            anchor += (Clock::now() - anchor) / 2;
+            const auto unix_epoch = wall + std::chrono::milliseconds(1);
+            epoch_us = std::chrono::duration_cast<std::chrono::microseconds>(unix_epoch.time_since_epoch()).count();
+        }
+        epoch = anchor + std::chrono::milliseconds(1);
+    }
+
+    Clock::time_point due(int ordinal) const {
+        return epoch + std::chrono::nanoseconds(1'000'000'000LL * ordinal / cfg.offered_rate);
+    }
+    Clock::time_point end() const { return due(cfg.messages); }
+
+    void start_mail(Clock::time_point scheduled, Clock::time_point now) {
+        // Recover ordinary timer jitter without releasing an overdue burst
+        // all at once. Window counters still expose any accumulated lag.
+        next_start = now + std::chrono::nanoseconds(500'000'000LL / cfg.offered_rate);
+        mail_lag.push_back(Milliseconds(now - scheduled).count());
+        if (now < end()) ++mail_in_window;
+    }
+    void data_written(Clock::time_point scheduled, Clock::time_point now) {
+        due_data.push_back(Milliseconds(now - scheduled).count());
+        if (cfg.time_paced_progress) data_us.push_back(std::chrono::duration_cast<std::chrono::microseconds>(now - epoch).count());
+        if (now < end()) ++data_in_window;
+    }
+    void ack(Clock::time_point scheduled, Clock::time_point now) {
+        due_ack.push_back(Milliseconds(now - scheduled).count());
+        if (cfg.time_paced_progress) ack_us.push_back(std::chrono::duration_cast<std::chrono::microseconds>(now - epoch).count());
+        last_ack = now;
+        if (now < end()) ++accepted_in_window;
+    }
+
+    const BenchConfig& cfg;
+    Clock::time_point epoch{}, next_start{}, last_ack{};
+    int connected_lanes = 0;
+    int mail_in_window = 0, data_in_window = 0, accepted_in_window = 0;
+    std::vector<double> mail_lag, due_data, due_ack;
+    std::int64_t epoch_us = 0;
+    std::vector<std::int64_t> data_us, ack_us;
+};
+
 // One reactor thread owns each lane. At most one socket operation and one
 // message are outstanding per lane; timer callbacks never advance the SMTP FSM.
 class AsyncLane {
 public:
-    AsyncLane(asio::io_context& io, int lane, const BenchConfig& cfg, WorkerStats& stats, ActiveConnections& active)
-        : socket_(io), timer_(io), cfg_(cfg), stats_(stats), active_(active), lane_(lane), quota_(messages_for_worker(lane, cfg)),
+    AsyncLane(asio::io_context& io, int lane, const BenchConfig& cfg, WorkerStats& stats,
+              ActiveConnections& active, PacedRun* paced)
+        : socket_(io), timer_(io), cfg_(cfg), stats_(stats), active_(active), paced_(paced),
+          lane_(lane), quota_(messages_for_worker(lane, cfg)),
           local_(asio::ip::make_address_v4(cfg.local_ips[lane % cfg.local_ips.size()]), 0),
-          remote_(asio::ip::make_address_v4(cfg.host), cfg.ports[lane % cfg.ports.size()]) {}
+          remote_(asio::ip::make_address_v4(cfg.host), cfg.ports[lane % cfg.ports.size()]) {
+        if (paced_) launch_timer_.emplace(io);
+    }
 
-    void start() { if (quota_ != 0) begin_mail(); }
+    void start() {
+        if (!quota_) return;
+        if (paced_) connect();
+        else begin_mail();
+    }
+
+    void start_paced() { if (quota_) schedule_mail(); }
+
+    void abort_paced() {
+        if (index_ < quota_) {
+            if (paced_inflight_) record_failure(stats_, -1, quota_ - index_ - 1);
+            else stats_.unattempted += quota_ - index_;
+            index_ = quota_;
+        } else if (connected_ && reply_ == Reply::quit) {
+            ++stats_.quit_errors;
+        }
+        close_socket();
+    }
 
 private:
     enum class Reply { greeting, ehlo, mail, rcpt, data, accepted, quit };
@@ -463,20 +545,37 @@ private:
             ++stats_.quit_errors;
             return;
         }
+        if (paced_ && !paced_inflight_) return; // Failed before any scheduled attempt.
         ++index_;
         record_failure(stats_, reply, cfg_.continue_on_failure ? 0 : quota_ - index_);
+        if (paced_) index_ = quota_; // Never replay; the remaining slots were not attempted.
         if (cfg_.continue_on_failure && index_ < quota_)
             asio::post(socket_.get_executor(), [this] { begin_mail(); });
     }
 
     const Message& message() const { return message_for(lane_, index_, cfg_); }
 
+    void schedule_mail() {
+        scheduled_ = paced_->due(index_ * cfg_.threads + lane_);
+        launch_timer_->expires_at(std::max(scheduled_, paced_->next_start));
+        launch_timer_->async_wait([this](const Error& error) {
+            if (error) return;
+            const auto now = Clock::now();
+            if (now < std::max(scheduled_, paced_->next_start)) return schedule_mail();
+            paced_->start_mail(scheduled_, now);
+            started_ = now;
+            paced_inflight_ = true;
+            send(message().mail_from, Reply::mail);
+        });
+    }
+
     void begin_mail() {
         started_ = Clock::now();
-        if (connected_) {
-            send(message().mail_from, Reply::mail);
-            return;
-        }
+        if (connected_) return send(message().mail_from, Reply::mail);
+        connect();
+    }
+
+    void connect() {
         reply_ = Reply::greeting;
         Error error, ignored;
         socket_.open(Tcp::v4(), error);
@@ -508,7 +607,10 @@ private:
             tail_ = {};
         }
         if (write_.empty()) {
-            if (reply_ == Reply::accepted) data_end_ = Clock::now();
+            if (reply_ == Reply::accepted) {
+                data_end_ = Clock::now();
+                if (paced_) paced_->data_written(scheduled_, data_end_);
+            }
             read_reply();
             return;
         }
@@ -558,13 +660,22 @@ private:
     void next() {
         switch (reply_) {
         case Reply::greeting: return send("EHLO t\r\n", Reply::ehlo);
-        case Reply::ehlo: return send(message().mail_from, Reply::mail);
+        case Reply::ehlo:
+            if (paced_) { ++paced_->connected_lanes; return; }
+            return send(message().mail_from, Reply::mail);
         case Reply::mail: return send(message().rcpt_to, Reply::rcpt);
         case Reply::rcpt: return send("DATA\r\n", Reply::data);
         case Reply::data: return send(message().data_prefix, Reply::accepted, cfg_.attachment);
         case Reply::accepted:
+            if (paced_) {
+                paced_->ack(scheduled_, Clock::now());
+                paced_inflight_ = false;
+            }
             record_acceptance(stats_, cfg_, started_, data_end_);
-            if (++index_ < quota_) return begin_mail();
+            if (++index_ < quota_) {
+                if (paced_) return schedule_mail();
+                return begin_mail();
+            }
             return send("QUIT\r\n", Reply::quit);
         case Reply::quit: return close_socket();
         }
@@ -575,6 +686,10 @@ private:
     const BenchConfig& cfg_;
     WorkerStats& stats_;
     ActiveConnections& active_;
+    PacedRun* const paced_;
+    std::optional<asio::steady_timer> launch_timer_;
+    bool paced_inflight_ = false;
+    Clock::time_point scheduled_{};
     const int lane_, quota_;
     const Tcp::endpoint local_, remote_;
     int index_ = 0;
@@ -587,14 +702,27 @@ private:
     Clock::time_point started_, data_end_;
 };
 
-static void multiplex(int shard, const BenchConfig& cfg, std::vector<WorkerStats>& stats, ActiveConnections& active) {
+static void multiplex(int shard, const BenchConfig& cfg, std::vector<WorkerStats>& stats,
+                      ActiveConnections& active, PacedRun* paced) {
     asio::io_context io(1);
     std::vector<std::unique_ptr<AsyncLane>> lanes;
     for (int lane = shard; lane < cfg.threads; lane += cfg.io_threads) {
-        lanes.push_back(std::make_unique<AsyncLane>(io, lane, cfg, stats[lane], active));
+        lanes.push_back(std::make_unique<AsyncLane>(io, lane, cfg, stats[lane], active, paced));
         lanes.back()->start();
     }
-    io.run();
+    if (!paced) { io.run(); return; }
+    const auto grace = std::chrono::seconds(2 * cfg.timeout);
+    io.run_for(grace);
+    if (!io.stopped() || paced->connected_lanes != std::min(cfg.threads, cfg.messages)) {
+        for (auto& lane : lanes) lane->abort_paced();
+        return;
+    }
+    // No session can start MAIL until every participating lane finished EHLO.
+    paced->start_schedule();
+    io.restart();
+    for (auto& lane : lanes) lane->start_paced();
+    io.run_until(paced->end() + grace);
+    if (!io.stopped()) for (auto& lane : lanes) lane->abort_paced();
 }
 
 static void latency_percentiles(std::vector<double>& samples, double& p50_ms, double& p99_ms) {
@@ -628,8 +756,10 @@ int main(int argc, char* argv[]) try {
         else if (a == "--continue-on-failure") cfg.continue_on_failure = true;
         else if (a == "--time-data-ack") cfg.time_data_ack = true;
         else if (a == "--time-connection-setup") cfg.time_connection_setup = true;
+        else if (a == "--time-paced-progress") cfg.time_paced_progress = true;
         else if (a == "--connection-stats") cfg.connection_stats = true;
         else if (a == "--client-io-threads") cfg.io_threads = parse_int(value(), a, 1, 8);
+        else if (a == "--offered-rate") cfg.offered_rate = parse_int(value(), a, 1, 100000);
         else if (a == "--t") cfg.threads = parse_int(value(), a, 1, std::numeric_limits<int>::max());
         else if (a == "--msgs") cfg.messages = parse_int(value(), a, 0, std::numeric_limits<int>::max());
         else if (a == "--port" || a == "--ports") {
@@ -680,12 +810,25 @@ int main(int argc, char* argv[]) try {
         }
         cfg.connection_stats = true;
     }
+    if (cfg.time_paced_progress && !cfg.offered_rate) {
+        throw std::invalid_argument("--time-paced-progress requires --offered-rate");
+    }
+    // The larger pressure cohort is for the tiny built-in DATA body only.
+    const int paced_message_cap = attachment_kib == 0 ? 32768 : 8192;
+    if (cfg.offered_rate && (cfg.io_threads != 1 || cfg.continue_on_failure || cfg.ports.size() != 1 ||
+                             cfg.messages < 1 || cfg.messages > paced_message_cap ||
+                             cfg.messages > 60 * cfg.offered_rate || attachment_kib > 64)) {
+        throw std::invalid_argument("--offered-rate requires one literal loopback reactor and port, no continue-on-failure, "
+                                    "at most 60 seconds of arrivals, and 1..32768 messages without an attachment "
+                                    "or 1..8192 with a <=64 KiB attachment");
+    }
     // A peer may close early after rejecting a command; handle it as a write failure.
     std::signal(SIGPIPE, SIG_IGN);
     prepare_messages(cfg, attachment_kib, sender, recipients);
 
     std::vector<WorkerStats> stats(cfg.threads);
     ActiveConnections active;
+    PacedRun paced(cfg);
     const int thread_count = cfg.io_threads ? cfg.io_threads : cfg.threads;
     std::vector<std::thread> threads;
     std::vector<std::exception_ptr> errors(cfg.io_threads);
@@ -704,7 +847,7 @@ int main(int argc, char* argv[]) try {
         for (int i = 0; i < thread_count; ++i) {
             if (cfg.io_threads) {
                 threads.emplace_back([&, i] {
-                    try { multiplex(i, cfg, stats, active); }
+                    try { multiplex(i, cfg, stats, active, cfg.offered_rate ? &paced : nullptr); }
                     catch (...) { errors[i] = std::current_exception(); }
                 });
             } else {
@@ -764,7 +907,36 @@ int main(int argc, char* argv[]) try {
         std::cout << "client_transport=" << (cfg.io_threads ? "multiplex" : "blocking")
                   << " sessions=" << cfg.threads << " peak_live=" << active.peak.load() << '\n';
     }
-    return failed != 0 || quit_errors != 0 ? 1 : 0;
+    if (cfg.offered_rate) {
+        double mail_p50, mail_p99, data_p50, data_p99, ack_p50, ack_p99;
+        latency_percentiles(paced.mail_lag, mail_p50, mail_p99);
+        latency_percentiles(paced.due_data, data_p50, data_p99);
+        latency_percentiles(paced.due_ack, ack_p50, ack_p99);
+        std::cout << "SMTP_PACED_V1 offered_rate=" << cfg.offered_rate << " scheduled=" << cfg.messages
+                  << " connected_lanes=" << paced.connected_lanes << " mail_started=" << paced.mail_lag.size()
+                  << " data_written=" << paced.due_data.size() << " accepted=" << paced.due_ack.size()
+                  << " mail_in_window=" << paced.mail_in_window << " data_in_window=" << paced.data_in_window
+                  << " accepted_in_window=" << paced.accepted_in_window
+                  << " schedule_ms=" << Milliseconds(paced.end() - paced.epoch).count()
+                  << " confirm_elapsed_ms=" << (accepted ? Milliseconds(paced.last_ack - paced.epoch).count() : 0)
+                  << " mail_lag_p50_ms=" << mail_p50 << " mail_lag_p99_ms=" << mail_p99
+                  << " due_data_p50_ms=" << data_p50 << " due_data_p99_ms=" << data_p99
+                  << " due_ack_p50_ms=" << ack_p50 << " due_ack_p99_ms=" << ack_p99 << '\n';
+        if (cfg.time_paced_progress) {
+            const auto print_ticks = [](const auto& ticks) {
+                const char* sep = "";
+                for (auto tick : ticks) { std::cout << sep << tick; sep = ","; }
+            };
+            // The reactor records chronological callbacks; writing only after it
+            // has finished avoids driving the fixture with per-event stdio.
+            std::cout << "SMTP_PACED_PROGRESS_V1 epoch_us=" << paced.epoch_us << " data_us=";
+            print_ticks(paced.data_us);
+            std::cout << " ack_us=";
+            print_ticks(paced.ack_us);
+            std::cout << '\n';
+        }
+    }
+    return failed != 0 || quit_errors != 0 || (cfg.offered_rate && unattempted != 0) ? 1 : 0;
 } catch (const std::exception& error) {
     std::cerr << "smtp_client: " << error.what() << '\n';
     return 2;
