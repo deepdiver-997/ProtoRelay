@@ -2167,6 +2167,38 @@ TEST(fetch_rfc822_sections) {
     std::cout << "  [PASS] fetch_rfc822_sections (MIME/HEADER/1/TEXT/2 all return data)" << std::endl;
 }
 
+static void test_search_body_without_provider() {
+    namespace fs = std::filesystem;
+    test_support::TestTempRoot root;
+    struct RestoreWorkingDirectory {
+        fs::path original = fs::current_path();
+        ~RestoreWorkingDirectory() {
+            std::error_code error;
+            fs::current_path(original, error);
+            assert(!error);
+        }
+    } restore;
+    // Versioned keys are relative: isolate the same-name files in the test root.
+    fs::current_path(root.path());
+    const std::string body = "Subject: collision\r\n\r\nTest body";
+    const auto write_body = [&](const std::string& path) {
+        fs::create_directories(fs::path(path).parent_path());
+        std::ofstream out(path, std::ios::binary);
+        out << body;
+        out.close();
+        assert(out.good());
+    };
+    for (const std::string key : {"mail-split-v1/42-0123456789abcdef0123456789abcdef",
+                                 "local-segment-v1/0123456789abcdef0123456789abcdef/0/31/42"}) {
+        write_body(key);
+        assert(search_read_body(nullptr, key).empty());
+    }
+    const std::string legacy_path = "mail/42";
+    write_body(legacy_path);
+    assert(search_read_body(nullptr, legacy_path) == body);
+    std::cout << "  [PASS] search_body_without_provider" << std::endl;
+}
+
 // 缺陷4：SEARCH HEADER 判据 —— 命中/不命中/字段不存在/大小写混排
 TEST(search_header_criteria) {
     auto io = std::make_shared<pr::IOThreadPool>(1); io->start();
@@ -2851,6 +2883,8 @@ int main() {
     std::cout << "IMAP FSM Test Suite\n==================\n";
 
     try {
+        // The collision test changes cwd; run before starting fixture threads.
+        test_search_body_without_provider();
         FsmTestFixture fx;
 
         // ── 基础命令 ──

@@ -2132,7 +2132,7 @@ bool collect_header_field(const std::string& header_block,
     return found;
 }
 
-// 邮件体正文文件读取（SEARCH HEADER 用；storage 缺席时退回本地 ifstream）
+// 邮件体正文文件读取（SEARCH HEADER 用；无 storage 时仅历史路径可用 ifstream）
 std::string search_read_body(const std::shared_ptr<storage::IStorageProvider>& storage,
                              const std::string& body_path) {
     if (body_path.empty()) return {};
@@ -2146,6 +2146,7 @@ std::string search_read_body(const std::shared_ptr<storage::IStorageProvider>& s
         LOG_FILE_IO_ERROR("Failed to read SEARCH body {}: {}", body_path, err.message);
         return {};
     }
+    if (storage::is_versioned_mail_body_key(body_path)) return {};
     std::ifstream in(body_path, std::ios::binary);
     if (!in.is_open()) return {};
     return std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
