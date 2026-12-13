@@ -739,12 +739,14 @@ void epoch_config_rules(PollerBackend backend) {
 
     // Malformed control payload: a protocol error, the link dies.
     server->send_epoch_config(std::string("\x01\x00", 2));
-    await([&] { return !client->ready(); });
-    {
+    // disconnect() clears ready() before it posts the on_state callback to the link
+    // executor: wait for the reported error itself, not for !ready().
+    await([&] {
         std::lock_guard<std::mutex> lock(client_errors_mutex);
-        assert(std::any_of(client_errors.begin(), client_errors.end(),
-                           [](std::error_code e) { return e == std::make_error_code(std::errc::protocol_error); }));
-    }
+        return std::any_of(client_errors.begin(), client_errors.end(),
+                           [](std::error_code e) { return e == std::make_error_code(std::errc::protocol_error); });
+    });
+    assert(!client->ready());
     client->stop();
     listener.stop();
     runtime.stop(true);
@@ -777,12 +779,14 @@ void revocation_cuts_link(PollerBackend backend) {
     // Epoch 2 arrives over the surviving b link: c is gone from the table.
     b_pool.link(0)->send_epoch_config(signed_epoch_update(
         cluster, 2, {{"a", cluster.keys.at("a").public_key}, {"b", cluster.keys.at("b").public_key}}, {"c"}));
-    await([&] { return a_store->epoch() == 2 && !to_c->ready(); });
-    {
+    // Same ordering as above: the revocation error is reported after ready() drops.
+    await([&] {
+        if (a_store->epoch() != 2) return false;
         std::lock_guard<std::mutex> lock(errors_mutex);
-        assert(std::any_of(to_c_errors.begin(), to_c_errors.end(),
-                           [](std::error_code e) { return e == std::make_error_code(std::errc::permission_denied); }));
-    }
+        return std::any_of(to_c_errors.begin(), to_c_errors.end(),
+                           [](std::error_code e) { return e == std::make_error_code(std::errc::permission_denied); });
+    });
+    assert(!to_c->ready());
     // to_b keeps working; to_c never dials again.
     await([&] { return b_pool.any_ready(); });
     const auto frozen = to_c->connect_attempts();
