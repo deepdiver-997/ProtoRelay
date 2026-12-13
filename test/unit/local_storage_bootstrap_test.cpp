@@ -4,8 +4,14 @@
 #include "mail_system/back/bootstrap.h"
 #include "mail_system/back/db/null_db_pool.h"
 #include "mail_system/back/mailServer/mail_server_base.h"
+#include "mail_system/back/storage/routed_mail_body_provider.h"
 #include "framework/storage/local_file_storage_provider.h"
 
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+#include <fcntl.h>
+#include <sys/file.h>
+#include <unistd.h>
+#endif
 #include <cassert>
 #include <fstream>
 #include <future>
@@ -173,6 +179,268 @@ void reload_startup_only() {
            resources.local_storage_runtime->config());
 }
 
+void reload_preserves_snowflake_identity() {
+    auto config = configuration("snowflake-reload");
+    config.snowflake_worker_id = 17;
+    config.snowflake_datacenter_id = 31;
+    config.snowflake_identity_explicit = true;
+    bootstrap::ShutdownScope shutdown;
+    auto resources = bootstrap::assemble(config);
+    shutdown.add_resources(resources);
+    TestServer explicit_server(config, resources.io_pool, resources.worker_pool, resources.shard_router);
+    auto inherited = configuration("snowflake-inherited");
+    inherited.inherit_snowflake_identity(config);
+    TestServer inherited_server(inherited, resources.io_pool, resources.worker_pool, resources.shard_router);
+
+    const auto path = test_support::temp_path("snowflake-reload.json");
+    auto write = [&](const nlohmann::json& json) {
+        std::ofstream output(path);
+        output << json;
+    };
+    const auto original = explicit_server.config_snapshot();
+    write({{"snowflake_worker_id", 17}, {"snowflake_datacenter_id", 30}});
+    assert(!explicit_server.reload_config(path));
+    assert(!inherited_server.reload_config(path));
+    write({{"log_level", "debug"}});
+    assert(!explicit_server.reload_config(path));
+    assert(explicit_server.config_snapshot() == original);
+    assert(inherited_server.reload_config(path));
+    assert(std::atomic_load(&inherited_server.m_config)->snowflake_identity() == config.snowflake_identity());
+    write({{"snowflake_worker_id", 17}, {"snowflake_datacenter_id", 31}, {"log_level", "debug"}});
+    assert(explicit_server.reload_config(path));
+    assert(explicit_server.config_snapshot()->log_level == "debug");
+    assert(std::atomic_load(&explicit_server.m_config)->snowflake_identity() == config.snowflake_identity());
+}
+
+namespace storage = mail_system::storage;
+using nlohmann::json;
+
+json routed_profile(const std::string& root, const std::string& kind = "local_file") {
+    return {{"sources", json::array({{{"id", "fixture"}, {"kind", kind}, {"root", root}}})},
+            {"smtp_write_source", "fixture"}};
+}
+
+void routed_config_parsing() {
+    assert(!storage::StorageConfig::from_json(json::object()).body_routing);
+    auto profile = routed_profile("new-storage");
+    auto& sources = profile.at("sources");
+    sources.push_back({{"id", "segments"}, {"kind", "local_segment"}, {"root", "/segments"},
+                       {"max_batch_records", 32}, {"max_segment_bytes", 32ULL << 20}, {"batch_wait_ms", 5}});
+    sources.push_back({{"id", "objects"}, {"kind", "s3_split"}, {"s3", {
+        {"endpoint", "http://127.0.0.1:9000"}, {"bucket", "mail-fixture"}, {"access_key", "test-key"},
+        {"secret_key", "test-secret"}, {"timeout_ms", 2500}, {"split_upload_concurrency", 8},
+        {"use_path_style", false}, {"max_write_buffer_bytes", 32ULL << 20}}}});
+    auto config = storage::StorageConfig::from_json({{"body_routing", profile}}, "/config");
+    assert(config.body_routing && config.body_routing->smtp_write_source == "fixture");
+    const auto& parsed = config.body_routing->sources;
+    assert(parsed.size() == 3 && parsed[0].root == "/config/new-storage");
+    assert(parsed[1].kind == storage::MailBodySourceKind::local_segment);
+    assert(parsed[1].local_segment.max_batch_records == 32 && parsed[1].local_segment.batch_wait_ms == 5);
+    assert(parsed[2].kind == storage::MailBodySourceKind::s3_split);
+    assert(parsed[2].s3.timeout_ms == 2500 && parsed[2].s3.split_upload_concurrency == 8 && !parsed[2].s3.use_path_style);
+
+    auto rejects = [](const json& bad) {
+        try {
+            (void)storage::StorageConfig::from_json({{"body_routing", bad}}, "/config");
+        } catch (const std::invalid_argument& error) {
+            assert(std::string(error.what()).find("test-secret") == std::string::npos);
+            return;
+        }
+        assert(false && "malformed body routing config was accepted");
+    };
+    rejects(nullptr);
+    rejects(json::object());
+    rejects({{"sources", json::array()}});
+    for (const auto& selection : {json(nullptr), json(1), json(""), json("missing")}) {
+        auto bad = profile;
+        bad["smtp_write_source"] = selection;
+        rejects(bad);
+    }
+    for (const auto& id : {"segments", "bad/id", "UPPER", "", "this-is-a-store-id-that-is-too-long"}) {
+        auto bad = profile;
+        bad["sources"][0]["id"] = id;
+        rejects(bad);
+    }
+    for (const auto& root : {json(1), json(""), json(std::string("/root\0other", 11))}) {
+        auto bad = profile;
+        bad["sources"][0]["root"] = root;
+        rejects(bad);
+    }
+    auto bad = profile;
+    bad["sources"][0]["kind"] = "other";
+    rejects(bad);
+    bad = profile;
+    bad["sources"][0]["s3"] = json::object();
+    rejects(bad);
+    bad = profile;
+    bad["sources"][1]["write_smtp"] = true;
+    rejects(bad);
+    bad = profile;
+    bad["sources"][1]["max_batch_records"] = -1;
+    rejects(bad);
+    bad = profile;
+    bad["sources"][2]["s3"]["split_upload_concurrency"] = 33;
+    rejects(bad);
+    bad = profile;
+    bad["sources"][2]["s3"]["endpoint"] = "http://test-secret:password@127.0.0.1";
+    rejects(bad);
+    bad = profile;
+    bad["sources"][2]["s3"].erase("secret_key");
+    rejects(bad);
+}
+
+void routed_registry_and_markers() {
+    auto config = configuration("routing-read", true);
+    const auto root = test_support::temp_path("routed-store");
+    const auto marker = root + "/.protorelay-store-id";
+    const auto profile = routed_profile(root);
+    config.storage.body_routing = storage::BodyRoutingConfig::from_json(profile, "");
+    std::filesystem::create_directory(root);
+
+    auto reject_marker = [&] {
+        bool failed = false;
+        try { (void)bootstrap::assemble(config); }
+        catch (const std::runtime_error& error) {
+            const std::string message(error.what());
+            failed = message.find("body_routing marker") != std::string::npos;
+            assert(message.find(root) == std::string::npos);
+            assert(message.find("wrong-secret") == std::string::npos);
+        }
+        assert(failed);
+    };
+    reject_marker();
+    assert(!std::filesystem::exists(marker));
+    for (const auto* bytes : {"wrong-secret", "fixture\r\n", "fixture\n\n", "fixture "}) {
+        std::ofstream(marker, std::ios::binary) << bytes;
+        reject_marker();
+    }
+    std::filesystem::remove(marker);
+    const auto other = test_support::temp_path("different-store-marker");
+    std::ofstream(other) << "fixture";
+    std::filesystem::create_symlink(other, marker);
+    reject_marker();
+    std::filesystem::remove(marker);
+
+    const std::string nonce(32, 'a');
+    const auto key = storage::make_routed_mail_body_locator("fixture", "file-v1/42/" + nonce);
+    assert(!key.empty());
+    std::ofstream(root + "/42-" + nonce) << "routed body";
+    for (const auto* bytes : {"fixture", "fixture\n"}) {
+        std::ofstream(marker) << bytes;
+        bootstrap::ShutdownScope shutdown;
+        auto resources = bootstrap::assemble(config);  // Shared profile is read-only without SMTP role.
+        shutdown.add_resources(resources);
+        for (std::size_t shard = 0; shard < 3; ++shard) {
+            auto routed = std::dynamic_pointer_cast<storage::RoutedMailBodyProvider>(resources.shard_router->get_storage(shard));
+            assert(routed && !routed->has_active_smtp_writer());
+            std::string body;
+            pr::IoError error;
+            assert(routed->read_all(key, body, error) && body == "routed body");
+            assert(routed->build_mail_body_key(42) == routed->build_smtp_mail_body_key(42));
+        }
+    }
+
+    bootstrap::Options smtp;
+    smtp.enable_routed_smtp_writes = true;
+    auto expect_write_rejection = [&](const ServerConfig& candidate) {
+        bool rejected = false;
+        try { (void)bootstrap::assemble(candidate, smtp); }
+        catch (const std::invalid_argument& error) {
+            rejected = std::string(error.what()).find("Routed SMTP writes require") != std::string::npos;
+        }
+        assert(rejected);
+    };
+    expect_write_rejection(config); // Not a MySQL writer.
+    auto approved = configuration("routing-writer-gate");
+    approved.storage.body_routing = config.storage.body_routing;
+    approved.use_database = true;
+    approved.db_pool_config.achieve = "mysql";
+    approved.external_delivery_enabled = false;
+    assert(bootstrap::routed_smtp_write_config_is_safe(approved));
+    auto unsafe = approved;
+    unsafe.external_delivery_enabled = true;
+    expect_write_rejection(unsafe);
+    unsafe = approved;
+    unsafe.inbound_ack_mode = mail_system::InboundAckMode::AFTER_ENQUEUE;
+    expect_write_rejection(unsafe);
+    unsafe = approved;
+    unsafe.router_config.shard_count = 2;
+    expect_write_rejection(unsafe);
+    unsafe = approved;
+    unsafe.trusted_relay_networks = {"127.0.0.1"};
+    expect_write_rejection(unsafe);
+    unsafe = approved;
+    unsafe.router_config.shards = {{"", root}};
+    expect_write_rejection(unsafe);
+    unsafe = approved;
+    unsafe.storage.local_segment.write_smtp = true;
+    expect_write_rejection(unsafe);
+    unsafe = approved;
+    unsafe.storage.s3.split_smtp_attachments = true;
+    expect_write_rejection(unsafe);
+}
+
+void routed_segment_reader_does_not_lock() {
+    auto config = configuration("routing-segment-reader");
+    const auto root = test_support::temp_path("routed-segments");
+    config.storage.body_routing = storage::BodyRoutingConfig::from_json(routed_profile(root, "local_segment"), "");
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    std::filesystem::create_directory(root);
+    std::ofstream(root + "/.protorelay-store-id") << "fixture\n";
+    const int writer = ::open((root + "/.writer.lock").c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    assert(writer >= 0 && ::flock(writer, LOCK_EX | LOCK_NB) == 0);
+    bootstrap::ShutdownScope shutdown;
+    auto resources = bootstrap::assemble(config);
+    shutdown.add_resources(resources);
+    const auto route = std::dynamic_pointer_cast<storage::RoutedMailBodyProvider>(resources.shard_router->get_storage(0));
+    assert(route && !route->has_active_smtp_writer() && !resources.local_segments);
+    ::close(writer);
+#else
+    bool rejected = false;
+    try { (void)bootstrap::assemble(config); }
+    catch (const std::invalid_argument& error) {
+        rejected = std::string(error.what()).find("ENABLE_LOCAL_SEGMENT_STORAGE") != std::string::npos;
+    }
+    assert(rejected);
+#endif
+}
+
+void routed_reload_is_startup_only() {
+    auto config = configuration("routed-reload");
+    const auto root = test_support::temp_path("routed-reload-store");
+    const auto profile = routed_profile(root);
+    std::filesystem::create_directory(root);
+    std::ofstream(root + "/.protorelay-store-id") << "fixture";
+    config.storage.body_routing = storage::BodyRoutingConfig::from_json(profile, "");
+    bootstrap::ShutdownScope shutdown;
+    auto resources = bootstrap::assemble(config);
+    shutdown.add_resources(resources);
+    TestServer server(config, resources.io_pool, resources.worker_pool, resources.shard_router);
+    const auto original = server.config_snapshot();
+    const auto path = test_support::temp_path("routed-reload.json");
+    auto write = [&](const json& body_routing) {
+        json storage_json{{"local", {{"mail_path", config.storage.local.mail_path},
+                                     {"attachment_path", config.storage.local.attachment_path}}}};
+        if (!body_routing.is_null()) storage_json["body_routing"] = body_routing;
+        std::ofstream output(path);
+        output << json{{"log_level", "debug"}, {"storage", storage_json}};
+    };
+    write(nullptr);  // Removal of the registry needs a restart, too.
+    assert(!server.reload_config(path));
+    auto changed = profile;
+    changed.erase("smtp_write_source");
+    write(changed);
+    assert(!server.reload_config(path));
+    changed = profile;
+    changed["sources"][0]["root"] = root + "/other";
+    write(changed);
+    assert(!server.reload_config(path));
+    assert(server.config_snapshot() == original);
+    write(profile);
+    assert(server.reload_config(path));
+    assert(server.config_snapshot()->log_level == "debug");
+}
+
 void metrics_are_per_exporter_and_deduplicated() {
     auto config = configuration("metrics", true);
     bootstrap::ShutdownScope shutdown;
@@ -295,6 +563,11 @@ void shutdown_keeps_completion_executor_alive(bool fail_startup) {
 int main() {
     assemble_sharing_and_isolation();
     reload_startup_only();
+    reload_preserves_snowflake_identity();
+    routed_config_parsing();
+    routed_registry_and_markers();
+    routed_segment_reader_does_not_lock();
+    routed_reload_is_startup_only();
     metrics_are_per_exporter_and_deduplicated();
     shutdown_keeps_completion_executor_alive(false);
     shutdown_keeps_completion_executor_alive(true);

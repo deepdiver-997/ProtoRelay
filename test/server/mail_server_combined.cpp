@@ -136,6 +136,25 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+        // SMTP owns segment writes; the independently assembled IMAP provider
+        // must read the same root without taking the exclusive writer lock.
+        if (smtp_config.storage.local_segment.root != imap_config.storage.local_segment.root)
+            throw std::runtime_error("Combined server requires matching storage.local_segment roots");
+        imap_config.storage.local_segment.write_smtp = false;
+#endif
+
+        // Both listeners use one process-wide sequence. An omitted identity can
+        // inherit its peer's explicit identity, but two explicit IDs must agree.
+        smtp_config.inherit_snowflake_identity(imap_config);
+        imap_config.inherit_snowflake_identity(smtp_config);
+        if (smtp_config.snowflake_identity() != imap_config.snowflake_identity()) {
+            throw std::runtime_error("Combined server requires matching snowflake_worker_id/"
+                                     "snowflake_datacenter_id values in SMTP and IMAP configs");
+        }
+        algorithm::initialize_snowflake_generator(smtp_config.snowflake_worker_id,
+                                                  smtp_config.snowflake_datacenter_id);
+
         // ================================================================
         // 3. 初始化日志系统（使用 SMTP 配置中的日志设置）
         // ================================================================
@@ -158,7 +177,9 @@ int main(int argc, char* argv[]) {
         // ================================================================
         if (smtp_config.io_backend != imap_config.io_backend)
             throw std::runtime_error("Combined server requires matching io_backend values");
-        auto smtp_res = mail_system::bootstrap::assemble(smtp_config);
+        mail_system::bootstrap::Options smtp_options;
+        smtp_options.enable_routed_smtp_writes = true;
+        auto smtp_res = mail_system::bootstrap::assemble(smtp_config, smtp_options);
         shutdown.add_resources(smtp_res);
         auto io_pool = smtp_res.io_pool;
         auto work_pool = smtp_res.worker_pool;

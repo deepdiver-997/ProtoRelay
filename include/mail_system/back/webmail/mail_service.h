@@ -9,6 +9,7 @@
 #include "mail_system/back/common/mime_parser.h"
 #include "mail_system/back/repository/webmail_read_repository.h"
 #include "mail_system/back/router/i_shard_router.h"
+#include "mail_system/back/storage/routed_mail_body_provider.h"
 #include "mail_system/back/webmail/mime_view.h"
 #include <cstddef>
 #include <cstdint>
@@ -122,8 +123,9 @@ private:
         int shard = 0;
         if (router) { int r = router->route(address); if (r >= 0) shard = r; }
         auto provider = router ? router->get_storage(static_cast<size_t>(shard)) : nullptr;
-        if (!provider || body_path.empty()) {
-            LOG_AT("WEBAPI", warn, "message {}: no storage provider or empty body_path",
+        if (!provider || body_path.empty() ||
+            !storage::can_use_mail_body_provider(provider.get(), body_path, ctx->detail.id)) {
+            LOG_AT("WEBAPI", warn, "message {}: missing body location or storage source",
                    ctx->detail.id);
             ctx->detail.ok = true;
             ctx->cb(std::move(ctx->detail));

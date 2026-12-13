@@ -57,6 +57,9 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
 
     pr_add_unit_test(mail_body_writer_test SRCS test/unit/mail_body_writer_test.cpp
         LIBS protorelay_mail_storage)
+    foreach(_routed_test routed_mail_body_provider_test routed_local_file_provider_test)
+        pr_add_unit_test(${_routed_test} SRCS test/unit/${_routed_test}.cpp LIBS protorelay_mail_storage)
+    endforeach()
 
     pr_add_unit_test(local_storage_runtime_test SRCS test/unit/local_storage_runtime_test.cpp
         LIBS protorelay_storage)
@@ -92,6 +95,8 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
 
     pr_add_unit_test(server_config_test SRCS test/unit/server_config_test.cpp
         LIBS protorelay_storage)
+    pr_add_unit_test(snowflake_generator_test SRCS test/unit/snowflake_generator_test.cpp
+        src/mail_system/back/algorithm/snow.cpp)
 
     pr_add_unit_test(mapped_file_test SRCS test/unit/mapped_file_test.cpp)
 
@@ -166,7 +171,14 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
     add_executable(async_db_adapter_test test/unit/async_db_adapter_test.cpp)
     target_include_directories(async_db_adapter_test PRIVATE "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/test/unit")
     target_link_libraries(async_db_adapter_test PRIVATE Threads::Threads)
+    add_executable(async_transaction_executor_test test/unit/async_transaction_executor_test.cpp)
+    target_include_directories(async_transaction_executor_test PRIVATE "${PROJECT_SOURCE_DIR}/include")
+    target_link_libraries(async_transaction_executor_test PRIVATE Threads::Threads)
 
+    add_executable(mysql_pool_test test/unit/mysql_pool_test.cpp)
+    target_link_libraries(mysql_pool_test PRIVATE protorelay_db_mysql)
+    pr_add_unit_test(mysql_error_snapshot_test SRCS test/unit/mysql_error_snapshot_test.cpp
+        LIBS protorelay_db_mysql)
     pr_add_unit_test(account_authentication_test SRCS test/unit/account_authentication_test.cpp
         LIBS protorelay_mail_core)
     add_executable(mailbox_repository_test
@@ -184,7 +196,7 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
         setup_mail_target(${_repository}_test)
     endforeach()
 
-    foreach(_completion imap_completion_repository webmail_persistence_repository pop3_repository account_repository persistence_repository persistent_queue_contract)
+    foreach(_completion imap_completion_repository webmail_persistence_repository pop3_repository account_repository persistence_repository persistent_queue_contract smtp_metadata_batch_repository)
         add_executable(${_completion}_test test/unit/${_completion}_test.cpp)
         target_include_directories(${_completion}_test PRIVATE "${PROJECT_SOURCE_DIR}/test/unit")
         setup_mail_target(${_completion}_test)
@@ -193,6 +205,29 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
 
     pr_add_unit_test(mail_object_key_layout_test SRCS test/unit/mail_object_key_layout_test.cpp
         LIBS protorelay_mail_storage)
+    if(ENABLE_S3_STORAGE)
+        foreach(_s3_test split_mail_format_test s3_upload_batcher_test)
+            pr_add_unit_test(${_s3_test} SRCS test/unit/${_s3_test}.cpp LIBS protorelay_mail_storage)
+        endforeach()
+        pr_add_unit_test(s3_split_mail_provider_test SRCS test/unit/s3_split_mail_provider_test.cpp
+            LIBS protorelay_mail_storage CURL::libcurl)
+    endif()
+
+    if(ENABLE_LOCAL_SEGMENT_STORAGE)
+        pr_add_unit_test(local_segment_provider_test SRCS test/unit/local_segment_provider_test.cpp
+            LIBS protorelay_mail_storage)
+        add_executable(smtp_durable_spool_test test/unit/smtp_durable_spool_test.cpp)
+        target_include_directories(smtp_durable_spool_test PRIVATE "${PROJECT_SOURCE_DIR}/test/unit")
+        setup_mail_target(smtp_durable_spool_test)
+        target_link_libraries(smtp_durable_spool_test PRIVATE protorelay_mail_core)
+        add_test(NAME smtp_durable_spool_test COMMAND smtp_durable_spool_test)
+        set_tests_properties(smtp_durable_spool_test PROPERTIES TIMEOUT 45)
+    endif()
+
+    add_executable(durable_publish_queue_test
+        src/mail_system/back/persist_storage/durable_publish_queue.cpp test/unit/durable_publish_queue_test.cpp)
+    target_include_directories(durable_publish_queue_test PRIVATE "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/test/unit")
+    target_link_libraries(durable_publish_queue_test PRIVATE Threads::Threads)
 
     add_executable(smtp_client_contract_test
         src/mail_system/back/smtp_client/client_session.cpp test/unit/smtp_client_contract_test.cpp)
@@ -415,6 +450,8 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
 
     add_executable(smtp_client test/bench/smtp/smtp_client.cpp)
     target_compile_features(smtp_client PRIVATE cxx_std_17)
+    target_include_directories(smtp_client SYSTEM PRIVATE ${Boost_INCLUDE_DIRS})
+    target_link_libraries(smtp_client PRIVATE Threads::Threads)
     add_executable(imap_client test/bench/imap/imap_client.cpp)
     target_compile_features(imap_client PRIVATE cxx_std_17)
     add_executable(pop3_client test/bench/pop3/pop3_client.cpp)
@@ -422,6 +459,17 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
 
     add_executable(dispatch_bench test/bench/fsm/dispatch_bench.cpp)
     target_compile_features(dispatch_bench PRIVATE cxx_std_17)
+
+    add_executable(smtp_metadata_stage_bench test/bench/smtp/smtp_metadata_stage_bench.cpp
+        src/mail_system/back/db/sql_queries.cpp)
+    setup_mail_target(smtp_metadata_stage_bench)
+    target_include_directories(smtp_metadata_stage_bench SYSTEM PRIVATE ${MYSQL_INCLUDE_DIRS})
+    target_link_libraries(smtp_metadata_stage_bench PRIVATE protorelay_db_mysql)
+    if(ENABLE_LOCAL_SEGMENT_STORAGE)
+        add_executable(smtp_body_stage_bench test/bench/smtp/smtp_body_stage_bench.cpp)
+        setup_mail_target(smtp_body_stage_bench)
+        target_link_libraries(smtp_body_stage_bench PRIVATE protorelay_mail_storage)
+    endif()
 
     pr_add_unit_test(outbound_smoke)
 endif()

@@ -109,7 +109,7 @@ ProtoRelay 按模块抽象构建，而不是把逻辑耦合在单体里：
 
 - `after_enqueue` 更适合追求吞吐和低尾延迟的场景，但 `250 OK` 不再等价于“已经可靠持久化”
 - `after_persist` 更保守，适合优先保证持久化语义的场景，但吞吐会受到持久化完成时延影响
-- **全矩阵压测（C++ `smtp_client`）**：详见 `test/bench/bench-report.md`
+- **历史 SMTP 压测（C++ `smtp_client`）**：各轮条件及完整矩阵见 [SMTP 基准索引](test/bench/smtp/REPORT.md)。
   - seq+reuse（local file storage, 无 DB）：**18,278 msg/s** @ 8 线程
   - pipe+reuse（null storage + null DB）：**72,303 msg/s** @ 32 线程 — 纯 FSM+TCP 上限
   - pipe+reuse（真实磁盘 + MySQL, 重构前）：**12,502 msg/s** @ 32 线程

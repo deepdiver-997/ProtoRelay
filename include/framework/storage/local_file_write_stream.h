@@ -15,6 +15,7 @@ class LocalStorageRuntime;
 class LocalFileWriteStream : public IWriteStream {
 public:
     // Instance-local syscall seams for deterministic failure/concurrency tests.
+    // For exclusive streams the fsync seam handles both the file and its directory.
     // Production providers leave both empty and always use real pwrite/fsync.
     struct Operations {
         std::function<std::ptrdiff_t(int, const char*, std::size_t, std::uint64_t)> pwrite;
@@ -23,6 +24,12 @@ public:
 
     static std::unique_ptr<LocalFileWriteStream> open(
         const std::string& path, IoError& error,
+        std::shared_ptr<LocalStorageRuntime> runtime = {}, Operations operations = {});
+
+    // Create a unique file in an existing directory. Owns a duplicate of the
+    // directory fd until completion; both file data and its name are synced.
+    static std::unique_ptr<LocalFileWriteStream> open_exclusive_at(
+        int directory_fd, const std::string& basename, IoError& error,
         std::shared_ptr<LocalStorageRuntime> runtime = {}, Operations operations = {});
 
     ~LocalFileWriteStream() override;

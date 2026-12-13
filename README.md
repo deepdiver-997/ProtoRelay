@@ -129,7 +129,7 @@ Operational note:
 
 - `after_enqueue` improves throughput and tail latency, but `250 OK` no longer guarantees durable persistence.
 - `after_persist` is safer for durability, but throughput is bounded by persistence completion latency.
-- **Full benchmark matrix (C++ `smtp_client`)**: see `test/bench/bench-report.md`
+- **Historical SMTP benchmark figures (C++ `smtp_client`)**: see the [SMTP benchmark index](test/bench/smtp/REPORT.md) for per-round conditions and the full matrices.
   - seq+reuse (local file storage, no DB): **18,278 msg/s** @ 8 threads
   - pipe+reuse (null storage + null DB): **72,303 msg/s** @ 32 threads — 纯 FSM+TCP 上限
   - pipe+reuse (real disk + MySQL, refactor前): **12,502 msg/s** @ 32 threads

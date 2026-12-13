@@ -1,10 +1,75 @@
 #include "mail_system/back/db/mysql_service.h"
 #include "mail_system/back/common/logger.h"
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <stdexcept>
 
 namespace mail_system {
+
+namespace {
+// Count selected native calls, not packets, driver-internal retries, or pool leases.
+// Process-wide so early eviction and reconnects don't lose any counts.
+enum class MySqlOp : std::size_t {
+    connect_attempts, connected, text_query, text_execute, begin, commit, rollback,
+    prepare, prepared_query, prepared_execute, select_db, count
+};
+constexpr std::array<const char*, static_cast<std::size_t>(MySqlOp::count)> kMySqlOps{
+    "connect_attempts", "connected", "text_query", "text_execute", "begin", "commit", "rollback",
+    "prepare", "prepared_query", "prepared_execute", "select_db"
+};
+std::array<std::atomic<std::uint64_t>, kMySqlOps.size()> mysql_ops{};
+
+void report_mysql_ops() {
+    std::fputs("MYSQL_NATIVE_OPS_V1", stderr);
+    for (std::size_t i = 0; i < kMySqlOps.size(); ++i)
+        std::fprintf(stderr, " %s=%llu", kMySqlOps[i],
+                     static_cast<unsigned long long>(mysql_ops[i].load(std::memory_order_relaxed)));
+    std::fputc('\n', stderr);
+    std::fflush(stderr);
+}
+
+bool mysql_ops_enabled() {
+    static const bool enabled = [] {
+        const auto* value = std::getenv("PROTORELAY_MYSQL_NATIVE_OPS");
+        return value && std::strcmp(value, "1") == 0 && std::atexit(report_mysql_ops) == 0;
+    }();
+    return enabled;
+}
+
+void count_mysql_op(MySqlOp op) {
+    mysql_ops[static_cast<std::size_t>(op)].fetch_add(1, std::memory_order_relaxed);
+}
+
+template <class Call, class... Args>
+auto mysql_call(MySqlOp op, Call call, Args... args) {
+    if (mysql_ops_enabled()) count_mysql_op(op);
+    return call(args...);
+}
+
+template <class... Args>
+MYSQL* observed_connect(Args... args) {
+    auto* result = mysql_call(MySqlOp::connect_attempts, mysql_real_connect, args...);
+    if (result && mysql_ops_enabled()) count_mysql_op(MySqlOp::connected);
+    return result;
+}
+
+int observed_text(MYSQL* mysql, const std::string& sql, MySqlOp op) {
+    if (mysql_ops_enabled()) {
+        if (op == MySqlOp::text_execute) {
+            if (sql == "START TRANSACTION") op = MySqlOp::begin;
+            else if (sql == "COMMIT") op = MySqlOp::commit;
+            else if (sql == "ROLLBACK") op = MySqlOp::rollback;
+        }
+        count_mysql_op(op);
+    }
+    return mysql_query(mysql, sql.c_str());
+}
+} // namespace
 
 // 连接级致命错误码（errmsg.h 的 CR_*，两套客户端库同名同值，用字面值避免头文件纠缠）：
 // 命中即把 m_connected 置 false，池 checkout 的本地标志检查就能直接换新连接——
@@ -160,6 +225,8 @@ void MySQLConnection::set_connection_params(
     const std::string& database,
     unsigned int port
 ) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_last_error_snapshot.reset();
     m_host = host;
     m_user = user;
     m_password = password;
@@ -167,9 +234,29 @@ void MySQLConnection::set_connection_params(
     m_port = port;
 }
 
-bool MySQLConnection::connect() {
-    std::unique_lock<std::mutex> lock(m_mutex);
+void MySQLConnection::capture_error(unsigned int native_code, const char* sqlstate) {
+    if (native_code != 0) {
+        m_last_error_snapshot = pr::DBErrorSnapshot{
+            pr::DBErrorBackend::mysql, native_code, sqlstate ? sqlstate : ""};
+    }
+}
 
+void MySQLConnection::capture_connection_error() {
+    capture_error(mysql_errno(m_mysql), mysql_sqlstate(m_mysql));
+}
+
+void MySQLConnection::capture_statement_error(MYSQL_STMT* stmt) {
+    // Statement diagnostics belong to the stmt and must be copied before its guard closes it.
+    capture_error(mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt));
+}
+
+bool MySQLConnection::connect() {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_last_error_snapshot.reset();
+    return connect_locked();
+}
+
+bool MySQLConnection::connect_locked() {
     if (m_connected) {
         LOG_DATABASE_DEBUG("Already connected to {}:{}", m_host, m_port);
         return true;
@@ -184,7 +271,7 @@ bool MySQLConnection::connect() {
                       m_host, m_port, m_user, m_database);
 
     // 首先尝试连接到指定数据库
-    if (mysql_real_connect(
+    if (observed_connect(
             m_mysql,
             m_host.c_str(),
             m_user.c_str(),
@@ -200,7 +287,8 @@ bool MySQLConnection::connect() {
         return true;
     }
 
-    // 如果连接失败，记录错误
+    // 如果连接失败，先复制诊断信息（重试会关闭这个句柄）
+    capture_connection_error();
     unsigned int mysql_err = mysql_errno(m_mysql);
     const char* mysql_error_str = mysql_error(m_mysql);
     LOG_DATABASE_ERROR("MySQL connection error (with database): {} (errno: {})", mysql_error_str, mysql_err);
@@ -217,7 +305,7 @@ bool MySQLConnection::connect() {
         init_mysql();
 
         // 不指定数据库连接
-        if (mysql_real_connect(
+        if (observed_connect(
                 m_mysql,
                 m_host.c_str(),
                 m_user.c_str(),
@@ -229,9 +317,11 @@ bool MySQLConnection::connect() {
             ) != nullptr) {
             m_connected = true;
             mysql_set_character_set(m_mysql, "utf8mb4");
+            m_last_error_snapshot.reset();
             LOG_DATABASE_DEBUG("Successfully connected to MySQL server (without database)");
             return true;
         }
+        capture_connection_error();
     }
 
     LOG_DATABASE_ERROR("MySQL connection error (final attempt): {} (errno: {})",
@@ -241,7 +331,8 @@ bool MySQLConnection::connect() {
 
 void MySQLConnection::disconnect() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    
+    m_last_error_snapshot.reset();
+
     if (m_mysql) {
         mysql_close(m_mysql);
         m_mysql = nullptr;
@@ -258,45 +349,40 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql) {
     LOG_DB_QUERY_DEBUG("MySQLConnection::query() called");
     LOG_DB_QUERY_DEBUG("SQL: {}", sql);
 
-    std::unique_lock<std::mutex> lock(m_mutex);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_last_error_snapshot.reset();
 
-    // 直接检查成员变量，避免在持有锁的情况下调用 is_connected() 导致死锁
     if (!m_connected || !m_mysql) {
         LOG_DB_QUERY_DEBUG("Not connected, calling connect()...");
-
-        // 释放锁以避免在 connect() 中死锁
-        lock.unlock();
-
-        if (!connect()) {
+        if (!connect_locked()) {
             LOG_DB_QUERY_ERROR("Failed to connect");
             return nullptr;
         }
-
-        // 重新获取锁
-        lock.lock();
     } else {
         LOG_DB_QUERY_DEBUG("Already connected");
     }
 
     LOG_DB_QUERY_DEBUG("Executing mysql_query()...");
-    if (mysql_query(m_mysql, sql.c_str()) != 0) {
+    if (observed_text(m_mysql, sql, MySqlOp::text_query) != 0) {
         const auto err = mysql_errno(m_mysql);
         if (err == 1046 && !m_database.empty()) {
             LOG_DB_QUERY_WARN("No database selected, trying USE {} and retry query", m_database);
-            if (mysql_select_db(m_mysql, m_database.c_str()) == 0 &&
-                mysql_query(m_mysql, sql.c_str()) == 0) {
+            if (mysql_call(MySqlOp::select_db, mysql_select_db, m_mysql, m_database.c_str()) == 0 &&
+                observed_text(m_mysql, sql, MySqlOp::text_query) == 0) {
                 LOG_DB_QUERY_DEBUG("Retry query succeeded after selecting database {}", m_database);
             } else {
+                capture_connection_error();
                 LOG_DB_QUERY_ERROR("MySQL query error: {} (errno: {})",
                                    mysql_error(m_mysql), mysql_errno(m_mysql));
                 if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
                 return nullptr;
             }
         } else {
-        LOG_DB_QUERY_ERROR("MySQL query error: {} (errno: {})",
-                         mysql_error(m_mysql), mysql_errno(m_mysql));
-        if (is_connection_fatal(err)) m_connected = false;
-        return nullptr;
+            capture_connection_error();
+            LOG_DB_QUERY_ERROR("MySQL query error: {} (errno: {})",
+                               mysql_error(m_mysql), mysql_errno(m_mysql));
+            if (is_connection_fatal(err)) m_connected = false;
+            return nullptr;
         }
     }
 
@@ -309,6 +395,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql) {
             return nullptr;
         } else {
             // 查询出错
+            capture_connection_error();
             LOG_DB_QUERY_ERROR("MySQL store result error: {}", mysql_error(m_mysql));
             return nullptr;
         }
@@ -319,24 +406,17 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql) {
 }
 
 std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const std::vector<std::string>& params) {
-    std::unique_lock<std::mutex> lock(m_mutex);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_last_error_snapshot.reset();
 
-    // 直接检查成员变量，避免在持有锁的情况下调用 is_connected() 导致死锁
-    if (!m_connected || !m_mysql) {
-        // 释放锁以避免在 connect() 中死锁
-        lock.unlock();
-
-        if (!connect()) {
-            return nullptr;
-        }
-
-        // 重新获取锁
-        lock.lock();
+    if ((!m_connected || !m_mysql) && !connect_locked()) {
+        return nullptr;
     }
 
     // 准备语句
     MYSQL_STMT* stmt = mysql_stmt_init(m_mysql);
     if (!stmt) {
+        capture_connection_error();
         LOG_DB_QUERY_ERROR("MySQL stmt init error: {}", mysql_error(m_mysql));
         return nullptr;
     }
@@ -347,14 +427,20 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
         ~StmtGuard() { if (s) mysql_stmt_close(s); }
     } guard{stmt};
 
-    if (mysql_stmt_prepare(stmt, sql.c_str(), sql.length()) != 0) {
+    if (mysql_call(MySqlOp::prepare, mysql_stmt_prepare, stmt, sql.c_str(), sql.length()) != 0) {
+        capture_statement_error(stmt);
         LOG_DB_QUERY_ERROR("MySQL stmt prepare error: {}", mysql_stmt_error(stmt));
         if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
         return nullptr;
     }
 
-    // 绑定参数 — 变量必须存活到 mysql_stmt_execute 之后
-    size_t param_count = params.size();
+    // libmysql reads one binding per placeholder, not per supplied value.
+    const auto param_count = params.size();
+    const auto expected_count = mysql_stmt_param_count(stmt);
+    if (param_count != expected_count) {
+        LOG_DB_QUERY_ERROR("MySQL stmt parameter count mismatch: expected {}, received {}", expected_count, param_count);
+        return nullptr;
+    }
     std::vector<MYSQL_BIND> binds;
     std::vector<unsigned long> lengths;
     std::vector<char> nulls;
@@ -376,6 +462,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
         }
 
         if (mysql_stmt_bind_param(stmt, binds.data()) != 0) {
+            capture_statement_error(stmt);
             LOG_DB_QUERY_ERROR("MySQL stmt bind param error: {}", mysql_stmt_error(stmt));
             return nullptr;
         }
@@ -388,7 +475,8 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
         char update_max_length = 1;
         mysql_stmt_attr_set(stmt, STMT_ATTR_UPDATE_MAX_LENGTH, &update_max_length);
     }
-    if (mysql_stmt_execute(stmt) != 0) {
+    if (mysql_call(MySqlOp::prepared_query, mysql_stmt_execute, stmt) != 0) {
+        capture_statement_error(stmt);
         LOG_DB_QUERY_ERROR("MySQL stmt execute error: {}", mysql_stmt_error(stmt));
         if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
         return nullptr;
@@ -401,6 +489,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
             if (mysql_stmt_field_count(stmt) == 0) {
                 return nullptr;  // 没有结果集
             }
+            capture_statement_error(stmt);
             LOG_DB_QUERY_ERROR("MySQL stmt result metadata error: {}", mysql_stmt_error(stmt));
             return nullptr;
         }
@@ -415,6 +504,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
 
         // 存储结果并获取行数
         if (mysql_stmt_store_result(stmt) != 0) {
+            capture_statement_error(stmt);
             LOG_DB_QUERY_ERROR("MySQL stmt store result error: {}", mysql_stmt_error(stmt));
             if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
             mysql_free_result(meta);
@@ -441,6 +531,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
         }
 
         if (mysql_stmt_bind_result(stmt, result_binds.data()) != 0) {
+            capture_statement_error(stmt);
             LOG_DB_QUERY_ERROR("MySQL stmt bind result error: {}", mysql_stmt_error(stmt));
             mysql_free_result(meta);
             return nullptr;
@@ -472,6 +563,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
                         // 当前列，救不了后续行）。
                         mysql_stmt_bind_result(stmt, result_binds.data());
                         if (mysql_stmt_fetch_column(stmt, &result_binds[i], i, 0) != 0) {
+                            capture_statement_error(stmt);
                             // fetch_column 失败若被吞掉，row_data 会拿到
                             // "截断旧数据 + NUL 填充"的假值，必须报错
                             LOG_DB_QUERY_ERROR(
@@ -488,6 +580,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
         }
 
         if (fetch_rc != MYSQL_NO_DATA) {
+            capture_statement_error(stmt);
             // mysql_stmt_error 对部分状态（如 DATA_TRUNCATED）返回空串，
             // 必须带上 rc 数值才有诊断价值（101=DATA_TRUNCATED）
             LOG_DB_QUERY_ERROR("MySQL stmt fetch error: rc={} msg='{}'",
@@ -507,39 +600,33 @@ bool MySQLConnection::execute(const std::string& sql) {
     LOG_DB_QUERY_DEBUG("SQL length: {}", sql.length());
     LOG_DB_QUERY_DEBUG("Acquiring mutex lock...");
 
-    std::unique_lock<std::mutex> lock(m_mutex);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_last_error_snapshot.reset();
 
     LOG_DB_QUERY_DEBUG("Mutex lock acquired");
 
-    // 直接检查成员变量，避免在持有锁的情况下调用 is_connected() 导致死锁
     if (!m_connected || !m_mysql) {
         LOG_DB_QUERY_DEBUG("Not connected, calling connect()...");
-
-        // 释放锁以避免在 connect() 中死锁
-        lock.unlock();
-
-        if (!connect()) {
+        if (!connect_locked()) {
             LOG_DB_QUERY_ERROR("Failed to connect");
             return false;
         }
-
-        // 重新获取锁
-        lock.lock();
     } else {
         LOG_DB_QUERY_DEBUG("Already connected");
     }
 
     LOG_DB_QUERY_DEBUG("Executing mysql_query()...");
-    if (mysql_query(m_mysql, sql.c_str()) != 0) {
+    if (observed_text(m_mysql, sql, MySqlOp::text_execute) != 0) {
         const auto err = mysql_errno(m_mysql);
         if (err == 1046 && !m_database.empty()) {
             LOG_DB_QUERY_WARN("No database selected, trying USE {} and retry execute", m_database);
-            if (mysql_select_db(m_mysql, m_database.c_str()) == 0 &&
-                mysql_query(m_mysql, sql.c_str()) == 0) {
+            if (mysql_call(MySqlOp::select_db, mysql_select_db, m_mysql, m_database.c_str()) == 0 &&
+                observed_text(m_mysql, sql, MySqlOp::text_execute) == 0) {
                 LOG_DB_QUERY_DEBUG("Retry execute succeeded after selecting database {}", m_database);
                 return true;
             }
         }
+        capture_connection_error();
         LOG_DB_QUERY_ERROR("MySQL execute error: {} (errno: {})",
                          mysql_error(m_mysql), mysql_errno(m_mysql));
         if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
@@ -556,24 +643,17 @@ bool MySQLConnection::execute(const std::string& sql, const std::vector<std::str
 }
 
 bool MySQLConnection::execute(const std::string& sql, const std::vector<std::string>& params, const std::vector<ParamType>& types) {
-    std::unique_lock<std::mutex> lock(m_mutex);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_last_error_snapshot.reset();
 
-    // 直接检查成员变量，避免在持有锁的情况下调用 is_connected() 导致死锁
-    if (!m_connected || !m_mysql) {
-        // 释放锁以避免在 connect() 中死锁
-        lock.unlock();
-
-        if (!connect()) {
-            return false;
-        }
-
-        // 重新获取锁
-        lock.lock();
+    if ((!m_connected || !m_mysql) && !connect_locked()) {
+        return false;
     }
 
     // 准备语句
     MYSQL_STMT* stmt = mysql_stmt_init(m_mysql);
     if (!stmt) {
+        capture_connection_error();
         LOG_DB_QUERY_ERROR("MySQL stmt init error: {}", mysql_error(m_mysql));
         return false;
     }
@@ -585,15 +665,20 @@ bool MySQLConnection::execute(const std::string& sql, const std::vector<std::str
     } guard{stmt};
 
     LOG_DB_QUERY_DEBUG("Preparing statement: {}", sql);
-    if (mysql_stmt_prepare(stmt, sql.c_str(), sql.length()) != 0) {
+    if (mysql_call(MySqlOp::prepare, mysql_stmt_prepare, stmt, sql.c_str(), sql.length()) != 0) {
+        capture_statement_error(stmt);
         LOG_DB_QUERY_ERROR("MySQL stmt prepare error: {}", mysql_stmt_error(stmt));
         if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
         return false;
     }
     LOG_DB_QUERY_DEBUG("Statement prepared successfully");
 
-    // 绑定参数 — 变量必须存活到 mysql_stmt_execute 之后
-    size_t param_count = params.size();
+    const auto param_count = params.size();
+    const auto expected_count = mysql_stmt_param_count(stmt);
+    if (param_count != expected_count) {
+        LOG_DB_QUERY_ERROR("MySQL stmt parameter count mismatch: expected {}, received {}", expected_count, param_count);
+        return false;
+    }
     std::vector<MYSQL_BIND> binds;
     std::vector<unsigned long> lengths;
     std::vector<char> nulls;
@@ -633,6 +718,7 @@ bool MySQLConnection::execute(const std::string& sql, const std::vector<std::str
         }
 
         if (mysql_stmt_bind_param(stmt, binds.data()) != 0) {
+            capture_statement_error(stmt);
             LOG_DB_QUERY_ERROR("MySQL stmt bind param error: {}", mysql_stmt_error(stmt));
             return false;
         }
@@ -645,7 +731,8 @@ bool MySQLConnection::execute(const std::string& sql, const std::vector<std::str
         char update_max_length = 1;
         mysql_stmt_attr_set(stmt, STMT_ATTR_UPDATE_MAX_LENGTH, &update_max_length);
     }
-    if (mysql_stmt_execute(stmt) != 0) {
+    if (mysql_call(MySqlOp::prepared_execute, mysql_stmt_execute, stmt) != 0) {
+        capture_statement_error(stmt);
         LOG_DB_QUERY_ERROR("MySQL stmt execute error: {}", mysql_stmt_error(stmt));
         if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
         return false;
@@ -677,6 +764,11 @@ std::string MySQLConnection::get_last_error() const {
         return mysql_error(m_mysql);
     }
     return "MySQL connection not initialized";
+}
+
+std::optional<pr::DBErrorSnapshot> MySQLConnection::last_error_snapshot() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_last_error_snapshot;
 }
 
 std::string MySQLConnection::escape_string(const std::string& str) const {
@@ -714,6 +806,15 @@ std::shared_ptr<IDBConnection> MySQLService::create_connection(
 
 std::string MySQLService::get_service_name() const {
     return "MySQL";
+}
+
+bool MySQLService::prepare_worker_thread() noexcept {
+    struct ThreadContext {
+        const bool ready = mysql_thread_init() == 0;
+        ~ThreadContext() { if (ready) mysql_thread_end(); }
+    };
+    thread_local const ThreadContext context;
+    return context.ready;
 }
 
 MySQLService& MySQLService::get_instance() {

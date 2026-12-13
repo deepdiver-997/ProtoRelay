@@ -68,16 +68,34 @@ std::string clip_filename_for_db(const std::string& filename) {
     return clip_by_escape_budget(filename, kMaxFilenameChars);
 }
 
+namespace {
+constexpr auto kInsertMail = "INSERT INTO mails (id, subject, body_path, send_time) VALUES ";
+constexpr auto kInsertRecipients = "INSERT INTO mail_recipients (id, mail_id, sender, recipient, status, source_message_id) VALUES";
+constexpr auto kInsertInbox = "INSERT INTO mail_mailbox (mail_id, mailbox_id, user_id) ";
+constexpr auto kDuplicateInbox = " ON DUPLICATE KEY UPDATE id = mail_mailbox.id";
+
+std::string mail_tuple(std::uint64_t mail_id, const std::string& subject, const std::string& body_path,
+                       std::time_t send_time, IDBConnection* conn) {
+    return "(" + std::to_string(mail_id) + ", '" +
+           (conn ? conn->escape_string(clip_subject_for_db(subject)) : clip_subject_for_db(subject)) + "', '" +
+           (conn ? conn->escape_string(body_path) : body_path) + "', FROM_UNIXTIME(" +
+           std::to_string(static_cast<long long>(send_time)) + "))";
+}
+
+std::string inbox_lookup(const std::string& recipient_address, IDBConnection* conn) {
+    return " FROM users u "
+           "JOIN mailboxes mb ON mb.user_id = u.id AND mb.box_type = 1 "
+           "WHERE u.mail_address = '" +
+           (conn ? conn->escape_string(recipient_address) : recipient_address) + "'";
+}
+} // namespace
+
 std::string build_insert_mail(std::uint64_t mail_id,
                                const std::string& subject,
                                const std::string& body_path,
                                std::time_t send_time,
                                IDBConnection* conn) {
-    return "INSERT INTO mails (id, subject, body_path, send_time) VALUES (" +
-           std::to_string(mail_id) + ", '" +
-           (conn ? conn->escape_string(clip_subject_for_db(subject)) : clip_subject_for_db(subject)) + "', '" +
-           (conn ? conn->escape_string(body_path) : body_path) + "', FROM_UNIXTIME(" +
-           std::to_string(static_cast<long long>(send_time)) + "))";
+    return kInsertMail + mail_tuple(mail_id, subject, body_path, send_time, conn);
 }
 
 // 简化版：只插 id/subject/body_path/status（FSM DATA_END 路径使用）
@@ -93,9 +111,9 @@ std::string build_insert_mail_with_status(std::uint64_t mail_id,
            std::to_string(status) + ")";
 }
 
-std::string build_insert_recipients(const mail& mail_data,
-                                     const std::string& local_domain,
-                                     IDBConnection* conn) {
+namespace {
+void append_recipient_tuples(std::string& sql, const mail& mail_data,
+                             const std::string& local_domain, IDBConnection* conn) {
     const std::string source_message_id = conn ? conn->escape_string(mail_data.source_message_id) : mail_data.source_message_id;
     const std::string escaped_sender = conn ? conn->escape_string(mail_data.from) : mail_data.from;
 
@@ -103,7 +121,6 @@ std::string build_insert_recipients(const mail& mail_data,
     std::transform(local_lower.begin(), local_lower.end(), local_lower.begin(),
                    [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
 
-    std::string sql = "INSERT INTO mail_recipients (id, mail_id, sender, recipient, status, source_message_id) VALUES";
     for (size_t i = 0; i < mail_data.to.size(); ++i) {
         const auto domain = extract_domain_lower(mail_data.to[i]);
         const int status = (!domain.empty() && domain == local_lower) ? 1 : 2;
@@ -116,6 +133,14 @@ std::string build_insert_recipients(const mail& mail_data,
                std::to_string(status) + ", '" +
                source_message_id + "'),";
     }
+}
+} // namespace
+
+std::string build_insert_recipients(const mail& mail_data,
+                                     const std::string& local_domain,
+                                     IDBConnection* conn) {
+    std::string sql = kInsertRecipients;
+    append_recipient_tuples(sql, mail_data, local_domain, conn);
     sql.back() = ';';
     return sql;
 }
@@ -139,13 +164,38 @@ std::string build_insert_recipient_single(std::uint64_t mail_id,
 std::string build_insert_mailbox_for_recipient(std::uint64_t mail_id,
                                                 const std::string& recipient_address,
                                                 IDBConnection* conn) {
-    return "INSERT INTO mail_mailbox (mail_id, mailbox_id, user_id) "
-           "SELECT " + std::to_string(mail_id) + ", mb.id, u.id "
-           "FROM users u "
-           "JOIN mailboxes mb ON mb.user_id = u.id AND mb.box_type = 1 "
-           "WHERE u.mail_address = '" +
-           (conn ? conn->escape_string(recipient_address) : recipient_address) +
-           "' ON DUPLICATE KEY UPDATE id = mail_mailbox.id";
+    return std::string(kInsertInbox) + "SELECT " + std::to_string(mail_id) + ", mb.id, u.id" +
+           inbox_lookup(recipient_address, conn) + kDuplicateInbox;
+}
+
+std::string build_insert_batch_mails(const std::vector<SmtpBatchMail>& batch, IDBConnection* conn) {
+    std::string sql = kInsertMail;
+    for (const auto& row : batch) {
+        if (&row != &batch.front()) sql += ", ";
+        const auto& m = row.message;
+        sql += mail_tuple(m.id, m.subject, m.body_path, m.send_time, conn);
+    }
+    return sql;
+}
+
+std::string build_insert_batch_recipients(const std::vector<SmtpBatchMail>& batch, IDBConnection* conn) {
+    std::string sql = kInsertRecipients;
+    for (const auto& row : batch) append_recipient_tuples(sql, row.message, row.local_domain, conn);
+    sql.back() = ';';
+    return sql;
+}
+
+std::string build_insert_batch_inboxes(const std::vector<SmtpBatchMail>& batch, IDBConnection* conn) {
+    std::string sql = std::string(kInsertInbox) + "SELECT q.mail_id, q.mailbox_id, q.user_id FROM (";
+    for (std::size_t i = 0; i < batch.size(); ++i) {
+        if (i != 0) sql += " UNION ALL ";
+        const auto& m = batch[i].message;
+        sql += "SELECT " + std::to_string(i) + " AS ord, " + std::to_string(m.id) +
+               " AS mail_id, mb.id AS mailbox_id, u.id AS user_id" + inbox_lookup(m.to.front(), conn);
+    }
+    // Preserve enqueue order for per-row UID allocation, even when mail IDs
+    // were generated out of order. Each branch keeps the original lookup.
+    return sql + ") AS q ORDER BY q.ord, q.mailbox_id" + kDuplicateInbox;
 }
 
 std::string build_insert_attachments(std::uint64_t mail_id,

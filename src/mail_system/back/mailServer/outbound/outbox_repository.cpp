@@ -4,7 +4,6 @@
 #include "mail_system/back/db/db_pool.h"
 #include "mail_system/back/db/mysql_pool.h"
 #include "mail_system/back/db/sql_queries.h"
-#include "mail_system/back/mailServer/outbound/outbound_utils.h"
 #include <algorithm>
 #include <chrono>
 #include <sstream>
@@ -147,7 +146,6 @@ std::unique_ptr<mail> OutboxRepository::load_mail(DBPool& db, std::uint64_t mail
     if (mail_row.count("send_time_epoch") && !mail_row.at("send_time_epoch").empty())
         loaded_mail->send_time = static_cast<time_t>(std::stoll(mail_row.at("send_time_epoch")));
     loaded_mail->mail_over = true;
-    (void)ensure_mail_raw_payload_loaded(*loaded_mail);
 
     auto rcpt_result = conn->query(db::sql::build_load_mail_recipients(mail_id));
     if (rcpt_result) {

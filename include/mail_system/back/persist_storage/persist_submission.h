@@ -7,6 +7,8 @@
 #include <optional>
 
 namespace mail_system::persist_storage {
+enum class PublishConfirmation { none, confirmed, unknown };
+
 struct PersistResult {
     uint64_t mail_id = 0;
     PersistStatus status = PersistStatus::FAILED;
@@ -14,6 +16,8 @@ struct PersistResult {
     bool deduplicated = false;
     // 等待超时不是持久化终态；正在提交的事务仍可能完成。
     bool timed_out = false;
+    // SUCCESS can also mean file-only acceptance, with no mailbox transaction.
+    PublishConfirmation publication = PublishConfirmation::none;
 };
 
 // 终态只发布一次；支持完成前/后订阅。通知总是 post 到调用方 executor。
@@ -39,7 +43,8 @@ struct PersistSubmissionTicket {
     // 只保证尚未开始的任务可以取消，不能撤回已经提交的数据库事务。
     void request_cancel() const { if (cancel_requested) cancel_requested->store(true, std::memory_order_release); }
     bool is_cancel_requested() const { return cancel_requested && cancel_requested->load(std::memory_order_acquire); }
-    bool complete(PersistStatus terminal, std::string error = {}, bool deduplicated = false) const;
+    bool complete(PersistStatus terminal, std::string error = {}, bool deduplicated = false,
+                  PublishConfirmation publication = PublishConfirmation::none) const;
     void async_wait(std::shared_ptr<pr::net::IExecutor> executor, std::chrono::milliseconds timeout,
                     PersistCompletion::Complete callback) const;
 };

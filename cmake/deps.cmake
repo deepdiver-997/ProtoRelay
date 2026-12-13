@@ -313,7 +313,10 @@ set(COMMON_SRCS
     src/mail_system/back/repository/pop3_lock_repository.cpp
     src/mail_system/back/repository/account_repository.cpp
     src/mail_system/back/repository/persistence_repository.cpp
+    src/mail_system/back/repository/smtp_metadata_batch_repository.cpp
     src/mail_system/back/storage/mail_object_key_layout.cpp
+    src/mail_system/back/storage/routed_local_file_provider.cpp
+    src/mail_system/back/storage/routed_mail_body_provider.cpp
     src/mail_system/back/submission/mail_submission_service.cpp
     src/mail_system/back/algorithm/smtp_utils.cpp
     src/mail_system/back/inbound/inbound_verifier.cpp
@@ -342,7 +345,21 @@ if(ENABLE_HDFS_WEB_STORAGE)
 endif()
 if(ENABLE_S3_STORAGE)
     add_compile_definitions(ENABLE_S3_STORAGE=1)
-    list(APPEND COMMON_SRCS src/framework/storage/s3_storage_provider.cpp)
+    list(APPEND COMMON_SRCS
+        src/framework/storage/s3_storage_provider.cpp
+        src/mail_system/back/storage/s3_split_mail_provider.cpp
+        src/mail_system/back/storage/s3_upload_batcher.cpp
+        src/mail_system/back/storage/split_mail_format.cpp)
+endif()
+if(ENABLE_LOCAL_SEGMENT_STORAGE)
+    if(BUILD_OBJECT_ONLY)
+        message(FATAL_ERROR "Experimental local segment storage is not supported in deployment object builds")
+    endif()
+    add_compile_definitions(ENABLE_LOCAL_SEGMENT_STORAGE=1)
+    list(APPEND COMMON_SRCS
+        src/mail_system/back/persist_storage/durable_publish_queue.cpp
+        src/mail_system/back/persist_storage/smtp_durable_spool.cpp
+        src/mail_system/back/repository/smtp_spool_publication.cpp)
 endif()
 if(HAVE_MARIADB)
     list(APPEND COMMON_SRCS

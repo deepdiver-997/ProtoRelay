@@ -12,6 +12,8 @@
 #include "mail_system/back/db/distributed_mysql_pool.h"
 #include "mail_system/back/db/mysql_service.h"
 #include "mail_system/back/db/null_db_pool.h"
+#include "mail_system/back/common/smtp_db_experiment.h"
+#include "mail_system/back/common/smtp_durable_experiment.h"
 #ifdef HAVE_SQLITE3
 #include "mail_system/back/db/sqlite_pool.h"
 #include "mail_system/back/db/sqlite_service.h"
@@ -23,16 +25,32 @@
 #endif
 #include "mail_system/back/storage/local_file_storage_provider.h"
 #include "mail_system/back/storage/null_storage_provider.h"
+#include "mail_system/back/storage/routed_local_file_provider.h"
+#include "mail_system/back/storage/routed_mail_body_provider.h"
 #ifdef ENABLE_S3_STORAGE
 #include "mail_system/back/storage/s3_storage_provider.h"
+#include "mail_system/back/storage/s3_split_mail_provider.h"
+#include "mail_system/back/storage/s3_upload_batcher.h"
+#endif
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+#include "mail_system/back/storage/local_segment_provider.h"
 #endif
 #ifdef HAVE_MARIADB
 #include "mail_system/back/db/mariadb_pool.h"
 #include "framework/net/asio_readiness_waiter.h"
 #endif
+#include <algorithm>
+#include <cerrno>
+#include <filesystem>
 #include <functional>
 #include <stdexcept>
+#include <string_view>
+#include <unordered_map>
 #include <unordered_set>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace mail_system {
 namespace bootstrap {
@@ -72,6 +90,14 @@ void ShutdownScope::shutdown() {
     // shared runtimes needed by an already accepted commit's completion.
     for (auto& server : servers_) server.request_stop();
     for (auto& server : servers_) server.quiesce();
+#ifdef ENABLE_S3_STORAGE
+    for (const auto& resources : resources_)
+        if (resources.s3_uploads) resources.s3_uploads->close();
+#endif
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    for (const auto& resources : resources_)
+        if (resources.local_segments) resources.local_segments->close();
+#endif
     std::unordered_set<pr::LocalStorageRuntime*> storage_seen;
     for (const auto& resources : resources_)
         if (resources.local_storage_runtime)
@@ -98,8 +124,206 @@ void ShutdownScope::shutdown() {
     stopped_ = true;
 }
 
+bool routed_smtp_write_config_is_safe(const ServerConfig& config) {
+    const auto& router = config.router_config;
+    return config.use_database && config.db_pool_config.achieve == "mysql" && router.shard_count == 1 &&
+           (router.shards.empty() || (router.shards.front().storage_root.empty() &&
+                                      router.shards.front().db_config_file.empty())) &&
+           config.inbound_ack_mode == InboundAckMode::AFTER_PERSIST &&
+           !config.external_delivery_enabled && config.trusted_relay_networks.empty() &&
+           !config.storage.local_segment.write_smtp && !config.storage.s3.split_smtp_attachments;
+}
+
+namespace {
+constexpr auto kStoreMarker = ".protorelay-store-id";
+
+bool marker_matches(std::string_view bytes, std::string_view id) {
+    if (!bytes.empty() && bytes.back() == '\n') bytes.remove_suffix(1);
+    return bytes == id;
+}
+
+std::string canonical_local_store_root(std::string root) {
+    while (root.size() > 1 && root.back() == '/') root.pop_back();
+    const auto leaf = std::filesystem::path(root).filename();
+    if (leaf.empty() || leaf == "." || leaf == "..") return {};
+    std::error_code error;
+    if (!std::filesystem::is_directory(std::filesystem::symlink_status(root, error)) || error) return {};
+    const auto canonical = std::filesystem::canonical(root, error);
+    return error ? std::string{} : canonical.string();
+}
+
+bool local_store_marker_matches(const std::string& root, std::string_view id) {
+    // Reject symlink markers and non-regular files without following them or
+    // risking a blocking FIFO read. Bound the read by the expected ID length.
+    std::string bytes(id.size() + 2, '\0'); // Room to detect a trailing extra byte.
+    const int directory = ::open(root.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (directory < 0) return false;
+    const int marker = ::openat(directory, kStoreMarker, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    ::close(directory);
+    if (marker < 0) return false;
+    struct stat info{};
+    std::size_t count = 0;
+    bool ok = ::fstat(marker, &info) == 0 && S_ISREG(info.st_mode);
+    while (ok && count < bytes.size()) {
+        const auto n = ::read(marker, bytes.data() + count, bytes.size() - count);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) ok = false;
+        if (n <= 0) break;
+        count += static_cast<std::size_t>(n);
+    }
+    ::close(marker);
+    return ok && marker_matches(std::string_view(bytes.data(), count), id);
+}
+
+void validate_body_routing(const ServerConfig& config, const std::string& write_source) {
+    if (!config.storage.body_routing) return;
+    const auto& routing = *config.storage.body_routing;
+    routing.validate();
+    if (!write_source.empty() && !routed_smtp_write_config_is_safe(config))
+        throw std::invalid_argument("Routed SMTP writes require after_persist, one main MySQL shard without overrides, "
+                                    "and no external delivery, trusted relay, or legacy experimental writes");
+    for (const auto& source : routing.sources) {
+        if (source.kind == storage::MailBodySourceKind::local_segment) {
+#ifndef ENABLE_LOCAL_SEGMENT_STORAGE
+            throw std::invalid_argument("storage.body_routing local_segment requires ENABLE_LOCAL_SEGMENT_STORAGE=ON");
+#else
+            if (source.id == write_source && source.local_segment.max_segment_bytes < (16ULL << 20))
+                throw std::invalid_argument("Routed local segment SMTP writes require segments of at least 16 MiB");
+#endif
+        }
+#ifndef ENABLE_S3_STORAGE
+        if (source.kind == storage::MailBodySourceKind::s3_split)
+            throw std::invalid_argument("storage.body_routing s3_split requires ENABLE_S3_STORAGE=ON");
+#endif
+    }
+}
+
+std::shared_ptr<const storage::MailBodySources> build_body_sources(
+        const storage::BodyRoutingConfig& routing, const std::string& write_source, Assembled& out) {
+    auto sources = std::make_shared<storage::MailBodySources>();
+    std::unordered_map<std::string, std::string> local_roots;
+#ifdef ENABLE_S3_STORAGE
+    std::unordered_map<std::string, std::shared_ptr<storage::S3StorageProvider>> remote_sources;
+#endif
+    // Verify every physical identity before opening any writer or creating any
+    // source-owned subdirectories. Never create a missing marker.
+    for (const auto& source : routing.sources) {
+        bool matches = false;
+        if (source.kind != storage::MailBodySourceKind::s3_split) {
+            auto root = canonical_local_store_root(source.root);
+            matches = !root.empty() && local_store_marker_matches(root, source.id);
+            if (matches) local_roots.emplace(source.id, std::move(root));
+        }
+#ifdef ENABLE_S3_STORAGE
+        else {
+            const auto& s3 = source.s3;
+            auto remote = std::make_shared<storage::S3StorageProvider>(
+                s3.endpoint, s3.bucket, s3.access_key, s3.secret_key, s3.region,
+                static_cast<long>(s3.timeout_ms), s3.use_path_style, s3.max_write_buffer_bytes);
+            pr::IoError error;
+            std::uint64_t marker_size = 0;
+            std::string bytes;
+            matches = remote->object_size(kStoreMarker, marker_size, error) &&
+                      (marker_size == source.id.size() || marker_size == source.id.size() + 1) &&
+                      remote->read_all(kStoreMarker, bytes, error) && marker_matches(bytes, source.id);
+            remote_sources.emplace(source.id, std::move(remote));
+        }
+#endif
+        if (!matches)
+            throw std::runtime_error("Missing, unreadable, or mismatched storage.body_routing marker for source " + source.id);
+    }
+
+    for (const auto& source : routing.sources) {
+        const bool writable = source.id == write_source;
+        std::shared_ptr<pr::storage::IStorageProvider> provider;
+        try {
+            switch (source.kind) {
+            case storage::MailBodySourceKind::local_file:
+                provider = storage::make_routed_local_file_provider(local_roots.at(source.id), writable, out.local_storage_runtime);
+                break;
+            case storage::MailBodySourceKind::local_segment:
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+                {
+                    storage::LocalSegmentStorageConfig options;
+                    options.root = local_roots.at(source.id);
+                    options.write_smtp = writable;
+                    options.max_batch_records = source.local_segment.max_batch_records;
+                    options.max_segment_bytes = source.local_segment.max_segment_bytes;
+                    options.batch_wait_ms = source.local_segment.batch_wait_ms;
+                    auto segment = storage::make_local_segment_provider(
+                        std::make_shared<storage::NullStorageProvider>(), options);
+                    if (writable) out.local_segments = segment;
+                    provider = std::move(segment);
+                }
+#endif
+                break;
+            case storage::MailBodySourceKind::s3_split:
+#ifdef ENABLE_S3_STORAGE
+                {
+                    auto remote = remote_sources.at(source.id);
+                    auto async = std::make_shared<storage::AsyncStorageProvider>(remote,
+                        [worker = out.worker_pool](std::function<void()> task) {
+                            worker->post(std::move(task));
+                        });
+                    if (writable) {
+                        storage::S3UploadBatcher::Limits limits;
+                        limits.max_active_uploads = source.s3.split_upload_concurrency;
+                        out.s3_uploads = std::make_shared<storage::S3UploadBatcher>(limits);
+                    }
+                    provider = std::make_shared<storage::S3SplitMailProvider>(std::move(async),
+                        [remote](const std::string& key, std::string_view bytes, pr::IoError& error) {
+                            return remote->put_object(key, bytes.data(), bytes.size(), error);
+                        }, writable ? out.s3_uploads : nullptr, source.s3.max_write_buffer_bytes);
+                }
+#endif
+                break;
+            }
+            pr::IoError error;
+            if (provider && !provider->ensure_ready(error)) provider.reset();
+        } catch (const std::exception&) {
+            // Providers may include a path, endpoint, or remote response in an error.
+            throw std::runtime_error("Failed to initialize storage.body_routing source " + source.id);
+        }
+        if (!provider)
+            throw std::runtime_error("Failed to initialize storage.body_routing source " + source.id);
+        sources->emplace(source.id, storage::MailBodySource{source.kind, std::move(provider)});
+    }
+    return sources;
+}
+} // namespace
+
 Assembled assemble(const ServerConfig& config, const Options& opts) {
+    const auto db_experiment = read_smtp_db_experiment(config);
+    (void)read_smtp_durable_experiment(config);
+    const auto& routing = config.storage.body_routing;
+    const auto write_source = opts.enable_routed_smtp_writes && routing ? routing->smtp_write_source : std::string{};
+    validate_body_routing(config, write_source);
+    if (!write_source.empty() && !db_experiment.mode.empty())
+        throw std::invalid_argument("Routed SMTP writes are incompatible with SMTP DB experiments");
     Assembled out;
+    const auto& segment = config.storage.local_segment;
+    if (!segment.root.empty()) {
+#ifndef ENABLE_LOCAL_SEGMENT_STORAGE
+        throw std::invalid_argument("storage.local_segment requires an experimental build with ENABLE_LOCAL_SEGMENT_STORAGE=ON");
+#else
+        const auto& router = config.router_config;
+        if (config.storage.provider != "local" || !config.use_database ||
+            config.db_pool_config.achieve != "mysql" || router.shard_count != 1 ||
+            (!router.shards.empty() && (!router.shards.front().storage_root.empty() ||
+                                        !router.shards.front().db_config_file.empty()))) {
+            throw std::invalid_argument("Local segments require local storage and a single main MySQL shard without overrides");
+        }
+        if (segment.write_smtp && (config.inbound_ack_mode != InboundAckMode::AFTER_PERSIST ||
+                                   config.external_delivery_enabled || segment.max_segment_bytes < (16ULL << 20))) {
+            throw std::invalid_argument("Local segment SMTP writes require after_persist, external delivery disabled, and segments of at least 16 MiB");
+        }
+        // The regular provider can create its own paths. Check before doing so:
+        // segment startup only synchronizes the new root's immediate parent.
+        const auto root = std::filesystem::path(segment.root).lexically_normal();
+        if (!root.has_filename() || !std::filesystem::is_directory(root.parent_path()))
+            throw std::invalid_argument("Local segments require a root leaf in a pre-provisioned parent directory");
+#endif
+    }
     config.storage.local.runtime_config.validate();
     if (opts.local_storage_runtime &&
         opts.local_storage_runtime->config() != config.storage.local.runtime_config)
@@ -160,6 +384,22 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
 
     // ---- 2. 主 DB 池 ----
     auto main_db_pool = build_main_db_pool(config, out.io_pool);
+    if (!db_experiment.mode.empty() && !main_db_pool)
+        throw std::runtime_error("SMTP DB experiment requires the real configured database pool");
+    if (!segment.root.empty() && !main_db_pool)
+        throw std::runtime_error("Local segments require an available MySQL pool");
+    if (!write_source.empty() && !main_db_pool)
+        throw std::runtime_error("Routed SMTP writes require an available MySQL pool");
+    if (config.storage.s3.split_smtp_attachments) {
+        const auto& router = config.router_config;
+        if (config.storage.provider != "s3" || !main_db_pool ||
+            config.db_pool_config.achieve != "mysql" ||
+            config.inbound_ack_mode != InboundAckMode::AFTER_PERSIST || router.shard_count != 1 ||
+            (!router.shards.empty() && (!router.shards.front().storage_root.empty() ||
+                                        !router.shards.front().db_config_file.empty()))) {
+            throw std::invalid_argument("S3 SMTP split writes require S3, a main MySQL DB, after_persist, and a single shard without overrides");
+        }
+    }
     if (!main_db_pool) {
         main_db_pool = std::make_shared<NullDBPool>();
         LOG_SERVER_INFO("Null database pool created");
@@ -169,6 +409,18 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
 
     // ---- 3. 主存储 ----
     auto main_storage = build_main_storage(config, out.local_storage_runtime);
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    if (!segment.root.empty()) {
+        storage::LocalSegmentStorageConfig options;
+        options.root = segment.root;
+        options.write_smtp = segment.write_smtp;
+        options.max_batch_records = segment.max_batch_records;
+        options.max_segment_bytes = segment.max_segment_bytes;
+        options.batch_wait_ms = segment.batch_wait_ms;
+        out.local_segments = storage::make_local_segment_provider(std::move(main_storage), options);
+        main_storage = out.local_segments;
+    }
+#endif
     {
         pr::storage::IoError err;
         if (!main_storage->ensure_ready(err))
@@ -183,6 +435,9 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
     // 纯 DI 红利：装配此刻 worker 池已就绪，直接捕获 shared_ptr，
     // 不再需要原 pr::ServerBase 版本的"惰性取池"间接层。
     const auto& sc = config.storage;
+#ifdef ENABLE_S3_STORAGE
+    const auto s3 = std::dynamic_pointer_cast<storage::S3StorageProvider>(main_storage);
+#endif
     if (sc.provider == "s3" || sc.provider == "hdfs_web") {
         auto worker = out.worker_pool;
         main_storage = std::make_shared<storage::AsyncStorageProvider>(
@@ -192,6 +447,31 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
                 else task();
             });
     }
+
+#ifdef ENABLE_S3_STORAGE
+    if (s3) {
+        if (sc.s3.split_smtp_attachments) {
+            storage::S3UploadBatcher::Limits limits;
+            limits.max_active_uploads = sc.s3.split_upload_concurrency;
+            out.s3_uploads = std::make_shared<storage::S3UploadBatcher>(limits);
+        }
+        main_storage = std::make_shared<storage::S3SplitMailProvider>(
+            std::move(main_storage),
+            [s3](const std::string& key, std::string_view bytes, pr::IoError& error) {
+                return s3->put_object(key, bytes.data(), bytes.size(), error);
+            }, out.s3_uploads, sc.s3.max_write_buffer_bytes);
+    }
+#endif
+
+    // Share one source registry across all shard wrappers. Their untagged keys
+    // still resolve against their original providers, including local overrides.
+    const auto sources = routing ? build_body_sources(*routing, write_source, out) : nullptr;
+    const auto attach_routing = [&](std::shared_ptr<pr::storage::IStorageProvider> legacy)
+        -> std::shared_ptr<pr::storage::IStorageProvider> {
+        if (!sources) return legacy;
+        return std::make_shared<storage::RoutedMailBodyProvider>(std::move(legacy), sources, write_source);
+    };
+    main_storage = attach_routing(std::move(main_storage));
 
     // ---- 4. Shard Router ----
     auto& rc = config.router_config;
@@ -232,7 +512,7 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
                 sst = std::make_shared<storage::LocalFileStorageProvider>(
                     mail_dir, att_dir, out.local_storage_runtime);
             }
-            shard_storages.push_back(sst ? sst : main_storage);
+            shard_storages.push_back(sst ? attach_routing(std::move(sst)) : main_storage);
         }
     } else {
         shard_db_pools = {main_db_pool};

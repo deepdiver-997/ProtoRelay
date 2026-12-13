@@ -57,10 +57,11 @@ test/
 │   ├── mock_db_pool.h           # Mock DB 连接池（延迟 async_query）
 │   └── mock_outbound_stream.h   # 出站流 Mock
 ├── bench/                       # 性能基准测试
-│   ├── fsm_bench.cpp            # FSM 吞吐基准
-│   ├── smtp_client.cpp          # 高性能 SMTP 客户端
-│   ├── bench.sh / run_bench_all.sh
-│   └── bench-report.md
+│   ├── fsm/fsm_bench.cpp        # FSM 吞吐基准
+│   ├── smtp/smtp_client.cpp     # 高性能 SMTP 客户端
+│   ├── smtp/round.sh            # SMTP 四象限基准
+│   ├── smtp/REPORT.md           # SMTP 基准索引与运行方法
+│   └── run_bench_all.sh
 ├── fuzz/                        # libFuzzer harness（默认关闭，见 CMakeLists ENABLE_FUZZING）
 │   ├── mime_fuzz.cpp            # MIME 解析 fuzz（纯函数、零 I/O，首推目标）
 │   ├── smtp_data_fuzz.cpp       # SMTP DATA 解析核心 fuzz（分块/流式双模式）
@@ -96,6 +97,8 @@ test/
 │   └── hash_tool.cpp            # bcrypt 密码哈希工具
 └── README.md
 ```
+
+SMTP 压测的运行方法及分专题结果见 [SMTP 基准索引](bench/smtp/REPORT.md)。
 
 > 多 agent 并行开发（每个 agent 独立 worktree / 构建目录 / 端口段 / 测试库）见 [`tools/agents/README.md`](../tools/agents/README.md)。
 

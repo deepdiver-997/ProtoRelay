@@ -123,6 +123,8 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
+        algorithm::initialize_snowflake_generator(config.snowflake_worker_id, config.snowflake_datacenter_id);
+
         // 初始化日志系统
         Logger::get_instance().init(
             config.log_file,

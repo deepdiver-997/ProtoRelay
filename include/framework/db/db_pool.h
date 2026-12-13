@@ -1,6 +1,8 @@
 #ifndef PR_FRAMEWORK_DB_DB_POOL_H
 #define PR_FRAMEWORK_DB_DB_POOL_H
 
+#include "framework/db/db_error.h"
+#include <optional>
 #include <string>
 #include <vector>
 #include <map>
@@ -47,6 +49,9 @@ public:
     virtual bool commit() = 0;
     virtual bool rollback() = 0;
     virtual std::string get_last_error() const = 0;
+    // Read after a failed operation while holding this connection's lease, before
+    // rollback or any other operation. An unsupported driver returns nullopt.
+    virtual std::optional<DBErrorSnapshot> last_error_snapshot() const { return std::nullopt; }
     virtual std::string escape_string(const std::string& str) const = 0;
 
     // 连接保活/有效性校验（池 checkout 时调用，替代裸 SELECT 1）。

@@ -54,6 +54,78 @@ private:
     std::shared_ptr<std::atomic<unsigned>> waits_;
 };
 
+// Keep one lease across BEGIN -> bound SELECT -> COMMIT -> BEGIN -> ROLLBACK.
+// On fast loopback a command can occasionally complete inline; require every
+// command type to demonstrate a deferred readiness callback within a few cycles.
+class TransactionProbe final : public std::enable_shared_from_this<TransactionProbe> {
+public:
+    TransactionProbe(std::shared_ptr<pr::ScopedConnection> lease,
+                     std::shared_ptr<std::promise<bool>> promise,
+                     std::shared_ptr<std::atomic<unsigned>> waits)
+        : lease_(std::move(lease)), promise_(std::move(promise)), waits_(std::move(waits)),
+          owner_(std::this_thread::get_id()) {}
+
+    void next() {
+        using Control = void (pr::IDBConnection::*)(pr::ExecuteCallback);
+        static constexpr Control controls[] = {&pr::IDBConnection::async_begin_transaction,
+                                               &pr::IDBConnection::async_commit,
+                                               &pr::IDBConnection::async_begin_transaction,
+                                               &pr::IDBConnection::async_rollback};
+        static constexpr const char* names[] = {"BEGIN", "COMMIT", "BEGIN", "ROLLBACK"};
+        static constexpr unsigned evidence[] = {1, 2, 1, 4};
+        constexpr unsigned all_controls = 7;
+        constexpr unsigned cycle_size = 4;
+        if (phase_ && phase_ % cycle_size == 0 && (deferred_ == all_controls || phase_ == 4 * cycle_size)) {
+            if (deferred_ != all_controls)
+                std::cerr << "FAIL: transaction controls missing deferred readiness (BEGIN=1 COMMIT=2 ROLLBACK=4, observed="
+                          << deferred_ << ")\n";
+            promise_->set_value(deferred_ == all_controls);
+            return;
+        }
+        const auto index = phase_++ % cycle_size;
+        const auto baseline = waits_->load();
+        auto pending_after_dispatch = std::make_shared<std::atomic<bool>>(false);
+        auto self = shared_from_this();
+        auto* conn = lease_->operator->();
+        (conn->*controls[index])([self, index, baseline, pending_after_dispatch](bool ok) {
+            if (!ok || !self->owns_idle_connection()) {
+                std::cerr << "FAIL: " << names[index] << " failed or did not release async ownership on its executor\n";
+                self->promise_->set_value(false);
+                return;
+            }
+            if (pending_after_dispatch->load() && self->waits_->load() > baseline)
+                self->deferred_ |= evidence[index];
+            if (index == 0) self->check_bound_query();
+            else self->next();
+        });
+        pending_after_dispatch->store(conn->async_in_flight());
+    }
+
+private:
+    bool owns_idle_connection() const {
+        return std::this_thread::get_id() == owner_ && !(*lease_)->async_in_flight();
+    }
+
+    void check_bound_query() {
+        (*lease_)->async_query("SELECT ? AS tx_probe", {"7"}, [self = shared_from_this()](std::shared_ptr<IDBResult> result) {
+            if (!self->owns_idle_connection() || !result || result->get_row_count() != 1 ||
+                result->get_value(0, "tx_probe") != "7") {
+                std::cerr << "FAIL: bound query between BEGIN and COMMIT\n";
+                self->promise_->set_value(false);
+                return;
+            }
+            self->next();
+        });
+    }
+
+    std::shared_ptr<pr::ScopedConnection> lease_;
+    std::shared_ptr<std::promise<bool>> promise_;
+    std::shared_ptr<std::atomic<unsigned>> waits_;
+    const std::thread::id owner_;
+    unsigned phase_ = 0;
+    unsigned deferred_ = 0;
+};
+
 bool injected_runtime_query(DBPoolConfig config) {
     auto io = std::make_shared<pr::IOThreadPool>(1);
     io->start();
@@ -83,12 +155,16 @@ bool injected_runtime_query(DBPoolConfig config) {
                     result->get_value(0, "waited_value") == "0" &&
                     !initiating->load() && waits->load() > 0 &&
                     std::this_thread::get_id() == owner_thread;
-                promise->set_value(ok);
+                if (!ok) {
+                    promise->set_value(false);
+                    return;
+                }
+                std::make_shared<TransactionProbe>(lease, promise, waits)->next();
             });
         initiating->store(false);
     });
     if (completed.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
-        std::cerr << "FAIL: injected runtime query exceeded five seconds\n";
+        std::cerr << "FAIL: injected runtime query and transaction controls exceeded five seconds\n";
         std::quick_exit(1); // bounded failure without destroying an in-flight driver
     }
     const bool result_ok = completed.get();
@@ -107,7 +183,7 @@ bool injected_runtime_query(DBPoolConfig config) {
         std::cerr << "FAIL: injected async wait/result/executor/lease-return contract\n";
         return false;
     }
-    std::cout << "PASS: injected runtime awaited SLEEP, completed on its executor, returned lease\n";
+    std::cout << "PASS: injected runtime awaited SLEEP and BEGIN/COMMIT/ROLLBACK, completed on its executor, returned lease\n";
     return true;
 }
 

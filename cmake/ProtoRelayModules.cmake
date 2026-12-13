@@ -153,8 +153,23 @@ if(ENABLE_S3_STORAGE)
 endif()
 
 # Mail object layouts are application adapters, independent of DB and runtime.
-protorelay_module(protorelay_mail_storage src/mail_system/back/storage/mail_object_key_layout.cpp)
-target_link_libraries(protorelay_mail_storage PUBLIC protorelay_storage)
+protorelay_module(protorelay_mail_storage
+    src/mail_system/back/storage/mail_object_key_layout.cpp
+    src/mail_system/back/storage/routed_mail_body_provider.cpp
+    src/mail_system/back/storage/routed_local_file_provider.cpp)
+target_link_libraries(protorelay_mail_storage PUBLIC protorelay_storage PRIVATE OpenSSL::Crypto)
+if(ENABLE_LOCAL_SEGMENT_STORAGE)
+    target_compile_definitions(protorelay_mail_storage PUBLIC ENABLE_LOCAL_SEGMENT_STORAGE=1)
+    target_sources(protorelay_mail_storage PRIVATE src/mail_system/back/storage/local_segment_provider.cpp)
+    target_link_libraries(protorelay_mail_storage PRIVATE OpenSSL::Crypto Threads::Threads protorelay_logging)
+endif()
+if(ENABLE_S3_STORAGE)
+    target_sources(protorelay_mail_storage PRIVATE
+        src/mail_system/back/storage/s3_split_mail_provider.cpp
+        src/mail_system/back/storage/s3_upload_batcher.cpp
+        src/mail_system/back/storage/split_mail_format.cpp)
+    target_link_libraries(protorelay_mail_storage PRIVATE OpenSSL::Crypto Threads::Threads)
+endif()
 
 protorelay_module(protorelay_db_mysql
     src/mail_system/back/db/mysql_pool.cpp src/mail_system/back/db/mysql_service.cpp
@@ -207,6 +222,7 @@ protorelay_module(protorelay_mail_core
     src/mail_system/back/repository/pop3_lock_repository.cpp
     src/mail_system/back/repository/account_repository.cpp
     src/mail_system/back/repository/persistence_repository.cpp
+    src/mail_system/back/repository/smtp_metadata_batch_repository.cpp
     src/mail_system/back/inbound/inbound_verifier.cpp
     src/mail_system/back/submission/mail_submission_service.cpp
     src/mail_system/back/persist_storage/persistent_queue.cpp
@@ -218,6 +234,13 @@ protorelay_module(protorelay_mail_core
     src/mail_system/back/mailServer/outbound/cares_dns_resolver.cpp
     src/mail_system/back/mailServer/outbound/outbound_server.cpp
     src/mail_system/back/mailServer/outbound/outbound_smtp_session.cpp)
+if(ENABLE_LOCAL_SEGMENT_STORAGE)
+    target_sources(protorelay_mail_core PRIVATE
+        src/mail_system/back/persist_storage/durable_publish_queue.cpp
+        src/mail_system/back/persist_storage/smtp_durable_spool.cpp
+        src/mail_system/back/repository/smtp_spool_publication.cpp)
+    target_link_libraries(protorelay_mail_core PRIVATE OpenSSL::Crypto)
+endif()
 target_link_libraries(protorelay_mail_core PUBLIC
     protorelay_framework protorelay_runtime protorelay_mail_storage protorelay_smtp_client
     protorelay_db_mysql protorelay_native_net)

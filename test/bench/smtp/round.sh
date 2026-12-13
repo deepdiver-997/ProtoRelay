@@ -21,7 +21,7 @@
 #   QUADRANTS       跑哪些象限（默认 "1 2 3 4"；只关心满吞吐给 "4"）
 #   SKIP_DRAIN=1    跳过 per-conn 象限后的 TIME_WAIT 排空（不推荐）
 #
-# 输出: 各组合一行 ok/fail/elapsed/rate，人肉誊进 REPORT.md（本脚本不改报告）。
+# 输出: 各组合一行 ok/fail/elapsed/rate 到标准输出；本脚本不改文档。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../../.." && pwd)"
@@ -99,7 +99,7 @@ PY
     IPS_ARGS=(--local-ips "$(IFS=,; echo "${ok_ips[*]}")")
 elif [[ " $QUADRANTS " == *" 1 "* || " $QUADRANTS " == *" 3 "* ]]; then
     echo "提示: per-conn 象限受单 IP 16K 端口池限制（≈546 连接/秒/IP，t≥8 会塌）。"
-    echo "      挂别名后可用 LOCAL_IPS=127.0.0.2,127.0.0.3,... 破除，详见 smtp/REPORT.md。"
+    echo "      挂别名后可用 LOCAL_IPS=127.0.0.2,127.0.0.3,... 扩容，详见 test/bench/smtp/REPORT.md 的运行方法。"
 fi
 
 # ── 服务端生命周期 ──────────────────────────────────────────────────────

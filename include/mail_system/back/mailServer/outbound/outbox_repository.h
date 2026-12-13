@@ -48,6 +48,7 @@ public:
                                           std::size_t limit,
                                           int lease_seconds);
 
+    // Metadata only; the outbound session reads the payload on its worker from the shard's storage.
     std::unique_ptr<mail> load_mail(DBPool& db, std::uint64_t mail_id);
 
     bool release_local_reservations(DBPool& db,

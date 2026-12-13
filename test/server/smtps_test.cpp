@@ -124,6 +124,8 @@ int main(int argc, char* argv[]) {
             return 1;
         }
 
+        algorithm::initialize_snowflake_generator(config.snowflake_worker_id, config.snowflake_datacenter_id);
+
         // Initialize logger from config so runtime log path/level are respected.
         Logger::get_instance().init(
             config.log_file,
@@ -139,7 +141,9 @@ int main(int argc, char* argv[]) {
         std::cout << std::endl;
 
         // 创建服务器
-        auto res = mail_system::bootstrap::assemble(config);
+        mail_system::bootstrap::Options bootstrap_options;
+        bootstrap_options.enable_routed_smtp_writes = true;
+        auto res = mail_system::bootstrap::assemble(config, bootstrap_options);
         shutdown.add_resources(res);
         g_server = std::make_unique<SmtpsServer>(config, res.io_pool, res.worker_pool, res.shard_router);
         g_server->m_configFilePath = config_path;

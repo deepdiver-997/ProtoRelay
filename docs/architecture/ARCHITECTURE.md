@@ -502,7 +502,7 @@ Failure policy:
 - Invalid critical config causes immediate startup failure.
 - Feature mismatch (for example, `hdfs_web` with build-time OFF) fails early and explicitly.
 
-Local benchmark note (see `test/bench/bench-report.md` for full matrix):
+Historical local benchmark figures (see the [SMTP benchmark index](../../test/bench/smtp/REPORT.md) for each round's conditions and full matrix):
 
 - C++ `smtp_client` null storage + null DB: **72303 msg/s** — **纯 FSM 上限**（零磁盘/DB 开销）
 - Real disk (local) + MySQL: **12502 msg/s** — FSM + 磁盘写 + DB 事务
@@ -597,7 +597,7 @@ Expected extension directions:
 
 - `README.md` / `README_zh.md`
 - [Backend decoupling](backend-decoupling.md) — current interfaces, retained Asio paths and validation (2026-10-20)
-- `test/bench/bench-report.md`
+- [SMTP benchmark index](../../test/bench/smtp/REPORT.md)
 - `docs/framework-refactor.md` — framework extraction history (2026-07)
 - `docs/sharding-refactor.md`
 - `docs/mail-system/architecture/smtp-outbound-client-design.md` — SMTP 发件引擎

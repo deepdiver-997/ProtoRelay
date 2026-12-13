@@ -2,6 +2,7 @@
 #define SMTPS_SESSION_H
 
 #include "mail_system/back/common/logger.h"
+#include "mail_system/back/diagnostics/smtp_pipeline_trace.h"
 #include "framework/connection/tcp_connection.h"
 #include "framework/connection/ssl_connection.h"
 #include "framework/session_base.h"
@@ -13,6 +14,9 @@
 #include "mail_system/back/algorithm/snow.h"
 #include "mail_system/back/algorithm/line_folder.h"
 #include "mail_system/back/persist_storage/persistent_queue.h"
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+#include "mail_system/back/persist_storage/smtp_durable_spool.h"
+#endif
 #include "mail_system/back/storage/i_storage_provider.h"
 #include "mail_system/back/storage/mail_body_writer.h"
 #include <algorithm>
@@ -29,6 +33,14 @@
 namespace mail_system {
 
 namespace outbound { class OutboundServer; }
+
+enum class SmtpSubmissionOutcome { queued, without_database, journaled, published, refused, failed, timed_out, unknown };
+
+struct SmtpSubmissionResult {
+    SmtpSubmissionOutcome outcome;
+    uint64_t mail_id = 0;
+    std::string error;
+};
 
 template <typename ConnectionType>
 class SmtpsSession : public pr::SessionBase<ConnectionType> {
@@ -70,39 +82,41 @@ public:
     std::unique_ptr<mail> get_mail_ptr() { return std::move(mail_); }
 
     void create_mail_on_data_command();
-    persist_storage::SubmitOwnedMailResult submit_mail_to_queue();
-    // 无 DB 中继直投：把当前 mail 的外部收件人直交出站引擎（绕过 outbox 持久化）。
-    // 仅当 SmtpsServer 装配了直投引擎（non-perf + external_delivery_enabled + 无 PQ）
-    // 且存在外部收件人时生效；否则不动 mail 所有权。
-    void transfer_mail_ownership_to_outbound();
-    bool check_mail_persist_status();
-    void async_wait_pending_mail(std::chrono::milliseconds timeout, persist_storage::PersistCompletion::Complete callback);
+    using SubmitComplete = std::function<void(SmtpSubmissionResult)>;
+    void async_submit_mail(InboundAckMode ack_mode, std::chrono::milliseconds timeout, SubmitComplete complete);
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    void set_durable_spool(std::shared_ptr<persist_storage::SmtpDurableSpool> spool) { durable_spool_ = std::move(spool); }
+    bool uses_batched_durable_spool() const { return durable_spool_ && durable_spool_->batched(); }
+    bool durable_spool_recipient_allowed(std::string_view address) const {
+        return durable_spool_ && durable_spool_->accepts_recipient(address);
+    }
+    bool durable_spool_allows_data() const {
+        const auto& addresses = context_.recipient_addresses;
+        return !durable_spool_ || (addresses.size() == 1 && durable_spool_->allows_data(addresses.front()));
+    }
+#endif
 
-    // 冲刷剩余缓冲并持久化正文（含 fsync）。返回 false 表示正文未能落盘，
-    // 调用方必须回 4xx 而不是 250 —— 否则就是骗发送方 MTA 把邮件从队列里删掉。
-    bool commit_body();
-
-    // 异步形状的 commit_body：回调携带 (是否落盘成功, 错误信息)。
+    // 冲刷剩余缓冲并异步持久化正文（含 fsync）；回调携带 (是否落盘成功, 错误信息)。
     // 本地 runtime 可卸载 fsync；完成回连接 executor 更新 writer/session，
     // 保持后续 MIME/协议续作不占 commit worker。回调同时保活本次 writer，
     // 关闭或 reset 后的旧提交不得作用于新邮件。
     void commit_body_async(std::function<void(bool ok, const storage::IoError& error)> cb);
+    const std::shared_ptr<diagnostics::SmtpPipelineTrace>& pipeline_trace() const noexcept { return pipeline_trace_; }
 
     void reset_mail_state();
     void discard_current_mail();
-    bool has_pending_mail_submission() const;
-    persist_storage::PersistStatus get_pending_mail_persist_status() const;
-    void cancel_pending_mail_submission();
-    void clear_pending_mail_submission();
 
     void process_message_data(const std::string& data);
     void finalize_attachment_from_context();
     void parse_smtp_command(const std::string& data);
 
 private:
-    // 处理写入失败的情况
-    // 根据邮件的持久化状态标记为 CANCELLED 或提交删除任务
     void handle_write_failure();
+    void finalize_submission_metadata();
+    void transfer_mail_ownership_to_outbound();
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    bool async_submit_durable_spool(std::chrono::milliseconds timeout, persist_storage::SmtpDurableSpool::Complete complete);
+#endif
 
     // 将 DATA 阶段收到的正文数据交给 body_writer_
     // 缓冲、刷盘与偏移推进全部由 MailBodyWriter 负责
@@ -124,14 +138,23 @@ private:
     // 正文写入器。DATA 命令时创建，reset_mail_state() 时销毁；
     // 未 commit 就销毁会自动 abort 并删掉半成品文件。
     std::shared_ptr<storage::MailBodyWriter> body_writer_;
+    std::shared_ptr<storage::IStorageProvider> body_provider_;
+    std::size_t body_storage_shard_ = 0;
+    bool body_requires_provider_ = false;
+    bool body_requires_confirmed_publication_ = false;
+    bool body_skip_unneeded_read_ = false;
+    std::shared_ptr<diagnostics::SmtpPipelineTrace> pipeline_trace_;
 
     // 正文落盘前的超长行折叠器（跨 TCP 块携带半行，DATA 结束时 flush）。
     // reset_mail_state() 时一并 reset，与 body_writer_ 生命周期对齐。
     algorithm::LineFolder body_line_folder_;
 
     std::shared_ptr<persist_storage::PersistentQueue> persistent_queue_;
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    std::shared_ptr<persist_storage::SmtpDurableSpool> durable_spool_;
+#endif
     std::shared_ptr<outbound::OutboundServer> outbound_server_;
-    persist_storage::PersistSubmissionTicket pending_submission_;
+    uint64_t submitting_mail_id_ = 0;
 
     std::unique_ptr<mail> mail_;
 };

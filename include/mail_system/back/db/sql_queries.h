@@ -74,6 +74,15 @@ std::string build_insert_mailbox_for_recipient(std::uint64_t mail_id,
                                                 const std::string& recipient_address,
                                                 IDBConnection* conn);
 
+// 按输入顺序生成 SMTP 实验批次的三条语句；调用方只传非空单收件人组，并在同一事务中执行。
+struct SmtpBatchMail {
+    const mail& message;
+    const std::string& local_domain;
+};
+std::string build_insert_batch_mails(const std::vector<SmtpBatchMail>& batch, IDBConnection* conn);
+std::string build_insert_batch_recipients(const std::vector<SmtpBatchMail>& batch, IDBConnection* conn);
+std::string build_insert_batch_inboxes(const std::vector<SmtpBatchMail>& batch, IDBConnection* conn);
+
 // 插入附件元数据（批量 VALUES）
 std::string build_insert_attachments(std::uint64_t mail_id,
                                       const std::vector<attachment>& attachments,

@@ -1,12 +1,15 @@
 #pragma once
+#include "framework/db/db_error.h"
 #include "mail_system/back/entities/mail.h"
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
+namespace mail_system::diagnostics { class SmtpPipelineTrace; }
 namespace mail_system::router { class IShardRouter; }
 namespace mail_system::repository {
 struct PersistenceOptions {
@@ -19,9 +22,14 @@ struct PersistenceOptions {
 struct PersistenceRequest {
     std::shared_ptr<const ::mail> message;
     PersistenceOptions options;
+    // Checked only between attempts; cannot cancel a transaction already in progress.
+    std::function<bool()> retry_cancelled = {};
+    std::shared_ptr<diagnostics::SmtpPipelineTrace> trace = {};
 };
 enum class PersistenceDisposition { failed, committed, file_only, deduplicated };
-enum class PersistenceTransaction { not_started, committed, rolled_back, rollback_failed };
+// commit_uncertain: COMMIT was attempted, but a durable row for this exact
+// split-mail key could not be confirmed. The caller must not erase anything.
+enum class PersistenceTransaction { not_started, committed, rolled_back, rollback_failed, commit_uncertain };
 // The persistence boundary returns records, not mutable output pointers or an
 // OutboundServer dependency. Records are publishable only after commit.
 struct PersistedOutboxRecord {
@@ -29,12 +37,20 @@ struct PersistedOutboxRecord {
     std::string sender, recipient, body_path;
     int attempt_count = 0, max_attempts = 8;
 };
+// Server-side diagnostic for the failed operation, independent of cleanup.
+struct PersistenceDbFailure {
+    std::string stage;
+    pr::DBErrorSnapshot error;
+};
 struct PersistenceResult {
     PersistenceDisposition disposition = PersistenceDisposition::failed;
     PersistenceTransaction transaction = PersistenceTransaction::not_started;
     int source_shard = 0;
     std::string error;
     std::vector<PersistedOutboxRecord> outbox_records;
+    std::optional<PersistenceDbFailure> db_failure = std::nullopt;
+    // Batch transaction results may not use legacy ID-only compensation.
+    bool batch_publication = false;
     bool success() const { return disposition != PersistenceDisposition::failed; }
 };
 struct RecipientPersistenceResult {
@@ -43,6 +59,7 @@ struct RecipientPersistenceResult {
     bool ok = false;
     PersistenceTransaction transaction = PersistenceTransaction::not_started;
     std::string error;
+    std::optional<PersistenceDbFailure> db_failure = std::nullopt;
 };
 struct PersistenceEraseRequest {
     int shard = 0;
@@ -63,5 +80,6 @@ public:
     // Best effort metadata-only cleanup; the queue owns body/attachment files.
     virtual PersistenceEraseResult erase_metadata(const PersistenceEraseRequest&) = 0;
 };
-std::shared_ptr<IPersistenceRepository> make_sql_persistence_repository(std::shared_ptr<router::IShardRouter>);
+std::shared_ptr<IPersistenceRepository> make_sql_persistence_repository(std::shared_ptr<router::IShardRouter>,
+                                                                       bool async_mailbox = false);
 } // namespace mail_system::repository

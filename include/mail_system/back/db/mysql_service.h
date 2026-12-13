@@ -4,6 +4,7 @@
 #include "mail_system/back/db/db_service.h"
 #include <mysql/mysql.h>
 #include <mutex>
+#include <optional>
 
 namespace mail_system {
 
@@ -65,6 +66,7 @@ public:
     bool commit() override;
     bool rollback() override;
     std::string get_last_error() const override;
+    std::optional<pr::DBErrorSnapshot> last_error_snapshot() const override;
     std::string escape_string(const std::string& str) const override;
 
 private:
@@ -76,8 +78,13 @@ private:
     unsigned int m_port;
     bool m_connected;
     mutable std::mutex m_mutex;
+    std::optional<pr::DBErrorSnapshot> m_last_error_snapshot;
 
     void init_mysql();
+    bool connect_locked();
+    void capture_error(unsigned int native_code, const char* sqlstate);
+    void capture_connection_error();
+    void capture_statement_error(MYSQL_STMT* stmt);
 };
 
 // MySQL服务实现
@@ -96,6 +103,11 @@ public:
     ) override;
 
     std::string get_service_name() const override;
+
+    // Dedicated DB workers must call this before touching a MySQL handle
+    // created on another thread. On failure, do not use the pool on that worker.
+    // A successful initialization is paired with cleanup on thread exit.
+    static bool prepare_worker_thread() noexcept;
 
     // 获取单例实例
     static MySQLService& get_instance();

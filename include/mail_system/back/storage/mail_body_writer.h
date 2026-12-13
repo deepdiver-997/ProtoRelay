@@ -2,16 +2,29 @@
 #define MAIL_SYSTEM_STORAGE_MAIL_BODY_WRITER_H
 
 #include "mail_system/back/storage/i_storage_provider.h"
+#include "mail_system/back/storage/local_segment_locator.h"
+#include "mail_system/back/storage/mail_object_key_layout.h"
+#include "mail_system/back/storage/routed_mail_body_provider.h"
 
 #include <atomic>
 #include <cstring>
+#include <exception>
 #include <functional>
 #include <memory>
+#include <optional>
+#include <string>
 #include <utility>
 #include <vector>
 
 namespace mail_system {
 namespace storage {
+
+struct CommittedMailBody {
+    std::string locator;
+    bool requires_provider = false;
+    bool requires_confirmed_publication = false;
+    bool skip_read_without_metadata_or_verification = false;
+};
 
 // 邮件正文的缓冲写入器：固定容量缓冲 + 单一偏移量 + RAII 兜底。
 //
@@ -33,10 +46,59 @@ public:
         : stream_(std::move(stream)),
           buffer_(buffer_capacity == 0 ? DEFAULT_BUFFER_SIZE : buffer_capacity) {}
 
+    // Retain an open failure until the protocol has consumed DATA and can reply.
+    explicit MailBodyWriter(IoError error) : failure_(std::move(error)), failed_(true) {}
+
     ~MailBodyWriter() { abort(); }
 
     MailBodyWriter(const MailBodyWriter&) = delete;
     MailBodyWriter& operator=(const MailBodyWriter&) = delete;
+
+    // A storage open failure is retained until DATA_END instead of exposing an
+    // unusable locator or permitting fallback for a configured provider.
+    static std::shared_ptr<MailBodyWriter> open_smtp(
+        const std::shared_ptr<pr::storage::IStorageProvider>& provider,
+        std::uint64_t mail_id, const std::string& legacy_root) {
+        try {
+            std::string locator;
+            auto target = provider;
+            auto route = std::dynamic_pointer_cast<const RoutedMailBodyProvider>(provider);
+            if (route && route->has_active_smtp_writer()) target = route->smtp_write_provider();
+            else route.reset();
+            if (target) {
+                auto* layout = dynamic_cast<IMailObjectKeyLayout*>(target.get());
+                if (!layout) {
+                    return std::make_shared<MailBodyWriter>(
+                        IoError::permanent("storage provider has no mail object key layout"));
+                }
+                locator = layout->build_smtp_mail_body_key(mail_id);
+            } else {
+                locator = normalize_mail_storage_root(legacy_root) + std::to_string(mail_id);
+            }
+            if (locator.empty() || (route && !is_pending_local_segment_key(locator) &&
+                !route->accepts_committed(make_routed_mail_body_locator(route->smtp_write_source(), locator), mail_id))) {
+                return std::make_shared<MailBodyWriter>(IoError::permanent("invalid SMTP body write locator"));
+            }
+            IoError error;
+            std::unique_ptr<IWriteStream> stream;
+            if (target) stream = target->open_write(locator, error);
+            else stream = LocalFileWriteStream::open(locator, error);
+            if (!stream) {
+                if (error.message.empty() && error.code == 0) error.message = "no mail body write stream";
+                return std::make_shared<MailBodyWriter>(std::move(error));
+            }
+            auto writer = std::make_shared<MailBodyWriter>(std::move(stream));
+            writer->smtp_provider_ = std::move(target);
+            writer->smtp_route_ = std::move(route);
+            writer->smtp_mail_id_ = mail_id;
+            writer->smtp_open_locator_ = std::move(locator);
+            return writer;
+        } catch (const std::exception& error) {
+            return std::make_shared<MailBodyWriter>(IoError::retryable(error.what(), EIO));
+        } catch (...) {
+            return std::make_shared<MailBodyWriter>(IoError::retryable("cannot open mail body write stream", EIO));
+        }
+    }
 
     bool valid() const { return static_cast<bool>(stream_); }
     bool committed() const { return committed_; }
@@ -53,7 +115,7 @@ public:
             return false;
         }
         if (failed_) {
-            error = IoError::permanent("mail body writer already failed");
+            error = failure_.value_or(IoError::permanent("mail body writer already failed"));
             return false;
         }
         if (!stream_) {
@@ -88,7 +150,7 @@ public:
             return true;
         }
         if (failed_) {
-            error = IoError::permanent("mail body writer already failed");
+            error = failure_.value_or(IoError::permanent("mail body writer already failed"));
             return false;
         }
         if (!stream_) {
@@ -99,6 +161,7 @@ public:
             return false;
         }
         if (!stream_->commit(error)) {
+            failure_ = error;
             failed_ = true;
             return false;
         }
@@ -120,7 +183,7 @@ public:
             return;
         }
         if (failed_) {
-            if (cb) cb(false, IoError::permanent("mail body writer already failed"));
+            if (cb) cb(false, failure_.value_or(IoError::permanent("mail body writer already failed")));
             return;
         }
         if (!stream_) {
@@ -154,6 +217,68 @@ public:
         }
     }
 
+    // SMTP only: durability alone is insufficient. The stream may assign
+    // the publishable locator at commit time. As with commit_async, the
+    // caller must keep this writer alive through completion.
+    void commit_body_async(std::function<void(std::optional<CommittedMailBody>, const IoError&)> cb,
+                           IWriteStream::CompletionDispatcher dispatcher = {}) {
+        if (commit_pending_) {
+            if (cb) cb(std::nullopt, IoError::retryable("mail body commit is in progress", EBUSY));
+            return;
+        }
+        if (smtp_committed_body_) {
+            if (cb) cb(smtp_committed_body_, IoError{});
+            return;
+        }
+        if (failed_) {
+            if (cb) cb(std::nullopt, failure_.value_or(IoError::permanent("mail body writer already failed")));
+            return;
+        }
+        if (aborted_) {
+            if (cb) cb(std::nullopt, IoError::retryable("mail body commit cancelled", ECANCELED));
+            return;
+        }
+        if (!stream_ || smtp_open_locator_.empty() || committed_) {
+            if (cb) cb(std::nullopt, IoError::permanent("no uncommitted SMTP body write stream"));
+            return;
+        }
+
+        const auto complete = [this, cb = std::move(cb)](bool ok, const IoError& stream_error) {
+            if (!commit_pending_) return;
+            std::optional<CommittedMailBody> body;
+            IoError error;
+            try {
+                if (aborted_) error = IoError::retryable("mail body commit cancelled", ECANCELED);
+                else if (ok) body = prepare_smtp_body(error);
+                else error = stream_error;
+
+                if (body) smtp_committed_body_ = *body;
+                else failure_ = error;
+            } catch (...) {
+                // A locator must never be published if preparing it fails.
+                body.reset();
+                error = {IoError::Kind::Retryable, EIO, {}};
+                failure_ = error;
+            }
+            committed_ = body.has_value();
+            failed_ = !body;
+            commit_pending_ = false;
+            if (cb) cb(std::move(body), error);
+        };
+        commit_pending_ = true;
+        try {
+            IoError error;
+            if (!flush(error)) {
+                complete(false, error);
+                return;
+            }
+            stream_->commit_async_on(std::move(dispatcher), complete);
+        } catch (...) {
+            if (!commit_pending_) throw; // The caller's completion already ran.
+            complete(false, IoError{IoError::Kind::Retryable, EIO, {}});
+        }
+    }
+
     // 幂等：重复调用、以及 commit 之后再调用都安全。
     void abort() noexcept {
         aborted_ = true;
@@ -168,6 +293,31 @@ public:
     }
 
 private:
+    std::optional<CommittedMailBody> prepare_smtp_body(IoError& error) const {
+        const auto* late = dynamic_cast<const ICommittedMailBodyLocator*>(stream_.get());
+        auto locator = late ? late->committed_locator() : smtp_open_locator_;
+        const bool segment = smtp_provider_ && is_local_segment_key(locator);
+        local_segment_locator::Locator parsed;
+        if (locator.empty() ||
+            (segment && (!local_segment_locator::parse_final(locator, parsed) || parsed.mail_id != smtp_mail_id_)) ||
+            (smtp_provider_ && is_pending_local_segment_key(smtp_open_locator_) && !segment)) {
+            error = IoError::retryable("missing or invalid committed mail body locator", EIO);
+            return std::nullopt;
+        }
+
+        const bool split = smtp_provider_ && is_split_mail_key(locator);
+        if (smtp_route_) {
+            auto routed = make_routed_mail_body_locator(smtp_route_->smtp_write_source(), locator);
+            if (!smtp_route_->accepts_committed(routed, smtp_mail_id_)) {
+                error = IoError::retryable("invalid committed SMTP body source", EIO);
+                return std::nullopt;
+            }
+            return CommittedMailBody{std::move(routed), true, true, true};
+        }
+        const bool versioned = split || segment;
+        return CommittedMailBody{std::move(locator), versioned, versioned, split};
+    }
+
     bool flush(IoError& error) {
         if (buffer_used_ == 0) {
             return true;
@@ -181,6 +331,7 @@ private:
 
     bool emit(const char* data, std::size_t size, IoError& error) {
         if (!stream_->write_at(offset_, data, size, error)) {
+            failure_ = error;
             failed_ = true;
             return false;
         }
@@ -188,10 +339,17 @@ private:
         return true;
     }
 
+    // Some providers' streams borrow their provider; destroy the stream first.
+    std::shared_ptr<pr::storage::IStorageProvider> smtp_provider_;
+    std::shared_ptr<const RoutedMailBodyProvider> smtp_route_;
     std::unique_ptr<IWriteStream> stream_;
+    std::string smtp_open_locator_;
+    std::uint64_t smtp_mail_id_ = 0;
+    std::optional<CommittedMailBody> smtp_committed_body_;
     std::vector<char> buffer_;
     std::size_t buffer_used_ = 0;
     std::uint64_t offset_ = 0;   // 已写入流的字节数，不代表已持久化
+    std::optional<IoError> failure_; // Open and synchronous write errors belong to the DATA owner.
     std::atomic<bool> committed_{false};
     std::atomic<bool> failed_{false};
     std::atomic<bool> commit_pending_{false};

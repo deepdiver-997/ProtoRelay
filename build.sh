@@ -720,10 +720,11 @@ for target in "${SERIAL_TARGETS_LIB[@]}" "${SERIAL_TARGETS_EXE[@]}"; do
 done
 
 if [ "$BUILD_TESTS" = "ON" ]; then
-    # 抓 CMake 已注册的所有 test target（名字以 _test 结尾），排除聚合 unit_tests
+    # 构建单测与独立持久化基准；后者不进 CTest，段基准只在启用段存储时存在。
     SERIAL_TEST_TARGETS=$(cmake --build "$BUILD_DIR" --target help 2>/dev/null \
         | grep -E "^\.\.\. " | awk '{print $2}' \
-        | grep -E "(_test$|^test_inbound_verifier$|^outbound_smoke$)" | grep -vE "^unit_tests$" || true)
+        | grep -E "(_test$|^test_inbound_verifier$|^outbound_smoke$|^smtp_(body|metadata)_stage_bench$)" \
+        | grep -vE "^unit_tests$" || true)
     for target in $SERIAL_TEST_TARGETS; do
         print_info "  → $target (jobs=$SERIAL_PER_TARGET_JOBS)"
         cmake --build "$BUILD_DIR" --target "$target" -j"$SERIAL_PER_TARGET_JOBS"

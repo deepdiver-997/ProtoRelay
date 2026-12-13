@@ -2,6 +2,7 @@
 #include "mail_system/back/common/logger.h"
 #include <algorithm>
 #include <cctype>
+#include <exception>
 #include <iostream>
 #include <sstream>
 
@@ -41,8 +42,12 @@ MySQLPool::MySQLPool(const DBPoolConfig& config, std::shared_ptr<DBService> db_s
     : m_config(config), m_dbService(db_service), m_running(true) {
     LOG_DATABASE_DEBUG("MySQLPool constructor called");
     initialize_pool();
-    m_maintenanceThread = std::thread(&MySQLPool::maintenance_thread, this);
-    LOG_DATABASE_DEBUG("Maintenance thread assigned");
+    // Idle cleanup only trims above the initial size, so a fixed-size pool
+    // needs no maintenance thread (or its sleep on shutdown).
+    if (m_running && m_config.max_pool_size > m_config.initial_pool_size) {
+        m_maintenanceThread = std::thread(&MySQLPool::maintenance_thread, this);
+        LOG_DATABASE_DEBUG("Maintenance thread assigned");
+    }
 }
 
 MySQLPool::~MySQLPool() {
@@ -328,67 +333,56 @@ std::shared_ptr<IDBConnection> MySQLPool::get_connection() {
         }
     }
 
+    // The wrapper is reserved; validation and all connection I/O stay outside the pool lock.
+    const auto conn = wrapper->connection;
     if (expanding) {
         LOG_DATABASE_DEBUG("  Creating new connection (current: {}, max: {})",
                            pool_total, m_config.max_pool_size);
-        auto fresh = create_connection();
-        bool ok = static_cast<bool>(fresh) && fresh->connect();
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (ok) {
-                wrapper->connection = fresh;
-            } else {
-                // 建连失败：释放名额（占位 wrapper 连接为空，不入可用队列）
-                wrapper->in_use = false;
-                auto it = std::find(m_connections.begin(), m_connections.end(), wrapper);
-                if (it != m_connections.end()) m_connections.erase(it);
-            }
+    } else {
+        // A fatal driver error marks the connection locally disconnected. Only
+        // idle healthy connections are worth the extra ping round trip.
+        try {
+            if (conn && conn->is_connected() && (!need_ping || validate_connection(conn))) return conn;
+        } catch (...) {
+            // Failed health checks must also flow through replacement/reclamation.
         }
-        if (!ok) {
-            LOG_DATABASE_ERROR("  Failed to create new connection");
-            if (fresh) LOG_DATABASE_ERROR("  Error: {}", fresh->get_last_error());
-            return nullptr;
-        }
-        LOG_DATABASE_DEBUG("  New connection created and connected successfully");
-        return fresh;
-    }
-
-    // —— 以下校验与失效重建都在锁外：wrapper 已标记 in_use，其他线程不会碰它 ——
-    auto conn = wrapper->connection;
-    // is_connected() 是本地标志（免费）：被致命错误自标记断开的连接直接换新
-    bool healthy = static_cast<bool>(conn) && conn->is_connected();
-    if (healthy && need_ping) {
-        LOG_DATABASE_DEBUG("  Validating connection (idle > {}s)...", m_config.validation_interval);
-        healthy = validate_connection(conn);
-    }
-    if (!healthy) {
         LOG_DATABASE_DEBUG("  Connection is invalid, creating new connection...");
-        auto fresh = create_connection();
-        bool ok = static_cast<bool>(fresh) && fresh->connect();
-        {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            if (ok) {
-                wrapper->connection = fresh;
-                wrapper->last_used = now;
-                conn = fresh;
-            } else {
-                // 名额保留（wrapper 留在 m_connections），死连接置空不入可用队列；
-                // 之后 get_connection 的 wait 谓词看到空队列会走扩容路径补位
-                wrapper->in_use = false;
-                wrapper->connection = nullptr;
-                wrapper->last_used = now;
-                conn = nullptr;
-            }
-        }
-        if (!conn) {
-            LOG_DATABASE_ERROR("  Failed to create new connection");
-            return nullptr;
-        }
-        LOG_DATABASE_DEBUG("  New connection created and connected successfully");
     }
 
-    LOG_DATABASE_DEBUG("MySQLPool::get_connection() - returning connection");
-    return conn;
+    std::shared_ptr<IDBConnection> fresh;
+    std::exception_ptr failure;
+    bool connected = false;
+    try {
+        fresh = create_connection();
+        connected = fresh && fresh->connect();
+    } catch (...) {
+        failure = std::current_exception();
+    }
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (connected && m_running) {
+            wrapper->connection = fresh;
+            wrapper->last_used = std::chrono::steady_clock::now();
+            return fresh;
+        }
+        // Both a failed replacement and failed expansion must give capacity
+        // back. A null, unqueued wrapper at the limit blocks all future retries.
+        const auto it = std::find(m_connections.begin(), m_connections.end(), wrapper);
+        if (it != m_connections.end()) m_connections.erase(it);
+    }
+    if (failure) {
+        try {
+            std::rethrow_exception(failure);
+        } catch (const std::exception& e) {
+            LOG_DATABASE_ERROR("  Failed to create new connection: {}", e.what());
+        } catch (...) {
+            LOG_DATABASE_ERROR("  Failed to create new connection: unknown exception");
+        }
+    } else if (!connected) {
+        LOG_DATABASE_ERROR("  Failed to create new connection");
+        if (fresh) LOG_DATABASE_ERROR("  Error: {}", fresh->get_last_error());
+    }
+    return nullptr;
 }
 
 void MySQLPool::release_connection(std::shared_ptr<IDBConnection> connection) {
@@ -493,7 +487,7 @@ void MySQLPool::cleanup_idle_connections() {
     // 检查并关闭空闲连接
     for (auto it = m_connections.begin(); it != m_connections.end();) {
         auto& wrapper = *it;
-        // connection 可能为空：失效重建失败的 wrapper 名额保留但连接置空（见 get_connection）
+        // A concurrent expansion may have reserved a slot before connecting.
         if (wrapper->connection &&
             !wrapper->in_use &&
             (now - wrapper->last_used) > idleTimeout &&

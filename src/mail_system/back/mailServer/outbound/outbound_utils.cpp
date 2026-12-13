@@ -1,5 +1,7 @@
 #include "mail_system/back/mailServer/outbound/outbound_utils.h"
 #include "mail_system/back/common/mail_crypto.h"
+#include "framework/storage/i_storage_provider.h"
+#include "mail_system/back/storage/routed_mail_body_provider.h"
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -43,21 +45,6 @@ std::string build_message_id(const OutboxRecord& record) {
     std::ostringstream oss;
     oss << "<" << record.mail_id << "." << record.id << "@" << sender_domain(record.sender) << ">";
     return oss.str();
-}
-
-std::string read_file_all(const std::string& path) {
-    if (path.empty()) {
-        return {};
-    }
-
-    std::ifstream in(path, std::ios::binary);
-    if (!in.is_open()) {
-        return {};
-    }
-
-    std::ostringstream ss;
-    ss << in.rdbuf();
-    return ss.str();
 }
 
 std::string normalize_for_smtp_data(const std::string& raw) {
@@ -309,16 +296,46 @@ std::string build_dkim_header(const std::unordered_map<std::string, std::string>
 
 } // namespace
 
-bool ensure_mail_raw_payload_loaded(mail& mail_data) {
+bool read_mail_raw_payload(const std::string& body_key,
+                           std::string& raw,
+                           pr::storage::IStorageProvider* provider,
+                           std::string* error_out) {
+    if (error_out) error_out->clear();
+    auto fail = [error_out](std::string reason) {
+        if (error_out) *error_out = std::move(reason);
+        return false;
+    };
+    if (body_key.empty()) return fail("mail body key missing");
+    if (!storage::can_use_mail_body_provider(provider, body_key)) return fail("mail body source unavailable");
+
+    std::string data;
+    if (provider) {
+        pr::IoError error;
+        if (!provider->read_all(body_key, data, error))
+            return fail(error.message.empty() ? "cannot read mail body from storage" : std::move(error.message));
+    } else {
+        if (storage::is_versioned_mail_body_key(body_key)) return fail("mail body storage provider missing");
+        std::ifstream file(body_key, std::ios::binary);
+        if (!file) return fail("cannot open mail body");
+        char buffer[16384];
+        do {
+            file.read(buffer, sizeof(buffer));
+            data.append(buffer, static_cast<std::size_t>(file.gcount()));
+        } while (file);
+        if (file.bad() || !file.eof()) return fail("cannot read mail body");
+    }
+    if (data.empty()) return fail("empty mail body");
+    raw = std::move(data);
+    return true;
+}
+
+bool ensure_mail_raw_payload_loaded(mail& mail_data, pr::storage::IStorageProvider* provider,
+                                    std::string* error_out) {
     if (!mail_data.body.empty()) {
+        if (error_out) error_out->clear();
         return true;
     }
-    if (mail_data.body_path.empty()) {
-        return false;
-    }
-
-    mail_data.body = read_file_all(mail_data.body_path);
-    return !mail_data.body.empty();
+    return read_mail_raw_payload(mail_data.body_path, mail_data.body, provider, error_out);
 }
 
 // ================================================================
@@ -359,7 +376,8 @@ std::string build_outbound_message(const OutboxRecord& record,                  
                                    const OutboundConfig& identity_config,
                                    bool* dkim_applied,
                                    std::string* dkim_error,
-                                   std::string* message_id_out) {
+                                   std::string* message_id_out,
+                                   pr::storage::IStorageProvider* provider) {
     if (dkim_applied) {
         *dkim_applied = false;
     }
@@ -371,7 +389,12 @@ std::string build_outbound_message(const OutboxRecord& record,                  
     if (hot_mail && !hot_mail->body.empty()) {
         raw_payload = hot_mail->body;
     } else {
-        raw_payload = read_file_all(record.body_path);
+        std::string read_error;
+        if (!read_mail_raw_payload(record.body_path, raw_payload, provider, &read_error) &&
+            (provider || storage::is_versioned_mail_body_key(record.body_path))) {
+            if (dkim_error) *dkim_error = std::move(read_error);
+            return {}; // Never synthesize a replacement for a failed storage object read.
+        }
     }
     if (!raw_payload.empty()) {
         std::string outbound_raw = raw_payload;

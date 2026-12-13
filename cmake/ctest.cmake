@@ -7,6 +7,13 @@
 if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
     enable_testing()
 
+    find_package(Python3 3.8 QUIET COMPONENTS Interpreter)
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME smtp_bench_mux_test COMMAND ${Python3_EXECUTABLE} -B
+            ${PROJECT_SOURCE_DIR}/test/bench/smtp/smtp_bench_mux_test.py $<TARGET_FILE:smtp_client>)
+        set_tests_properties(smtp_bench_mux_test PROPERTIES TIMEOUT 25)
+    endif()
+
     # 聚合 target：新增单测只需在上面 add_executable/add_test，
     # CI 与本地都构建这一个 target，避免测试清单漂移（此前 CI 的
     # 显式 target 列表缺了新增的 4 个测试，ctest 因二进制缺失而红）
@@ -29,11 +36,15 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
         sql_queries_test
         mime_parser_test
         mail_body_writer_test
+        routed_mail_body_provider_test
+        routed_local_file_provider_test
         buffered_upload_stream_test
         io_error_test
         async_storage_provider_test
         intrusion_detector_test
         server_config_test
+        snowflake_generator_test
+        mysql_error_snapshot_test
         mapped_file_test
         thread_pool_test
         session_base_test
@@ -52,32 +63,46 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
         persist_submission_test
         http_session_read_test
     )
+    if(TEST smtp_bench_mux_test)
+        add_dependencies(unit_tests smtp_client)
+    endif()
+    if(ENABLE_S3_STORAGE)
+        add_dependencies(unit_tests split_mail_format_test s3_upload_batcher_test s3_split_mail_provider_test)
+    endif()
+    if(ENABLE_LOCAL_SEGMENT_STORAGE)
+        add_dependencies(unit_tests local_segment_provider_test)
+    endif()
     if(HAVE_MARIADB)
         add_dependencies(unit_tests mariadb_async_test)
     endif()
     if(HAVE_SQLITE3)
         add_dependencies(unit_tests sqlite_driver_test)
     endif()
+    add_test(NAME snowflake_generator_default_test COMMAND snowflake_generator_test --default)
+    set_tests_properties(snowflake_generator_default_test PROPERTIES TIMEOUT 120)
+
     # ASan 对全部单测生效：string_view 越界索引不一定 segfault，
     # 没有地址消毒的模糊测试发现不了这类堆/栈越界
     if(ENABLE_ASAN)
         set(_asan_tests smtps_fsm_test smtps_fsm_concurrency_test imaps_fsm_test
-            readiness_waiter_test async_db_adapter_test account_authentication_test
-            mailbox_repository_test imap_mutation_repository_test webmail_read_repository_test
+            readiness_waiter_test async_db_adapter_test async_transaction_executor_test account_authentication_test
+            mysql_pool_test mysql_error_snapshot_test mailbox_repository_test imap_mutation_repository_test webmail_read_repository_test
+            durable_publish_queue_test
             imap_completion_repository_test webmail_persistence_repository_test
             pop3_repository_test account_repository_test
-            persistence_repository_test persistent_queue_contract_test mail_object_key_layout_test
+            persistence_repository_test persistent_queue_contract_test smtp_metadata_batch_repository_test mail_object_key_layout_test
             smtp_client_contract_test storage_boundary_test
             logger_test std_thread_pool_test connection_interface_test server_transport_test asio_executor_test asio_error_test asio_server_transport_test pop3_timer_boundary_test
             pop3_fsm_test
             watchdog_timeout_test watchdog_cross_thread_test h2_multistream_test
             quic_node_contract_test
             test_inbound_verifier outbound_smoke sql_queries_test mime_parser_test
-            mail_body_writer_test buffered_upload_stream_test io_error_test
+            mail_body_writer_test routed_mail_body_provider_test routed_local_file_provider_test
+            buffered_upload_stream_test io_error_test
             local_storage_runtime_test local_file_write_runtime_test local_storage_bootstrap_test
             smtp_local_commit_test
             async_storage_provider_test
-            intrusion_detector_test server_config_test mapped_file_test
+            intrusion_detector_test server_config_test snowflake_generator_test mapped_file_test
             thread_pool_test session_base_test server_base_test
             outbound_utils_test metrics_core_test bcrypt_test
             webmail_test smtp_submitter_test smtp_client_test smtp_persist_ack_test persist_submission_test http_session_read_test)

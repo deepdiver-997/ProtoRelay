@@ -338,9 +338,11 @@ void OutboundServer::on_claim_complete(std::vector<OutboxRecord> records) {
         return;
     }
 
+    auto body_storage = shard_router_->get_storage(0);
     for (auto& rec : records) {
         auto mail_ptr = repo_.load_mail(*db, rec.mail_id);
         auto task = std::make_unique<MailDeliveryTask>();
+        task->body_storage = body_storage;
         task->mail_id = rec.mail_id;
         task->record_id = rec.id;
         task->sender = rec.sender;
