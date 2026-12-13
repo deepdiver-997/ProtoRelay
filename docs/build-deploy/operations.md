@@ -85,27 +85,72 @@ docker cp relay-build:/build/imapsServer artifacts/linux-release/release/
   数据库凭据、证书、DKIM 私钥、mail 或 attachments。不要对这些目录使用 rsync --delete。
 - 主站备份 SMTP/IMAP 后成对替换；边缘只替换 SMTP。保留上一版本用于快速回滚。
 
+### 现有主站库首次迁移至 IMAP UID32
+
+主站已于 2026-12-06 随 `93e79c3f` 完成迁移。从该版本滚动升级且 UID32 状态健康时，
+**不重跑迁移、不执行 `create_tables.sql`、不重置 `AUTO_INCREMENT`**。仅中继且不提供 IMAP
+的边缘库不需要本次迁移。下面的步骤仅用于仍使用旧 UID 的现有主站库。
+
+1. 核对目标库及分片清单，确认 MySQL 8.0.29+。先用与生产同版本的 MySQL 和恢复副本演练，
+   记录 `mailboxes`、`mail_mailbox` 数量、邮箱自增状态和备份恢复耗时。
+2. 按下节暂停入口并排空 SMTP 持久化队列，停止所有会写目标库的服务和作业，以及所有 IMAP
+   读取节点。确认无写入后，备份各库的结构、数据、触发器和存储过程，并保留对应的正文、
+   附件和版本快照。确认备份可恢复后才执行 SQL。
+3. 对每个现有分片逐一开专用 MySQL 批处理会话，用具备所需 DDL、DML、触发器和存储过程权限
+   的运维账号运行。不要使用 `--force`，也不要从 `initialize_script` 执行：
+
+   ```bash
+   # SCHEMA 为已核对的目标库；SQL 来自待发布提交
+   mysql --database="$SCHEMA" < config/sql/migration_imap_uid32.sql
+   ```
+
+4. 每库须退出码为 0、输出 `IMAP UID32 ready`，且 `imap_uid_schema` 中 `id=1` 的 `ready=1`。
+   核实 `after_mailbox_insert_imap_uid32`、`after_mail_mailbox_insert_imap_uid32` 都存在，
+   每个 `mailboxes` 行都有相应的 `imap_mailbox_state`，每个 `mail_mailbox` 行都有同一邮箱下
+   的 `imap_mailbox_uid`。启动兼容版本后，用测试账号验证历史信件可读、新邮件分配 UID，
+   并核对重启前后 `UIDVALIDITY`、`UIDNEXT` 和历史 UID 不变。
+5. 失败或中断时保持停服。DDL 不随数据事务回滚，表或触发器存在不等于可开流量；修正失败原因后，
+   仍在停服状态下重跑脚本。脚本对已发布的 UID 做校验，不重新分配。迁移成功后不能只换回不支持
+   UID32 的旧 IMAP 二进制，否则会发布旧 epoch；需要恢复时，由运维按备份与数据恢复方案处理。
+
+迁移脚本已在 MySQL 8.0.46 上用生产同形 DDL 与合成数据演练，覆盖首次迁移、重跑、校验失败、
+并发拒绝及中途断开后重跑。
+
+### SMTP DATA 结束后，`250` 确认了什么
+
+下表仅指 DATA 终止符之后的最终回复，不是 `MAIL FROM` 或 `RCPT TO` 的 `250`。三条路径都先提交正文，再决定是否确认；**磁盘上有正文文件，不等于磁盘上有一条可重放的任务**。
+
+| 当前配置或路径 | 回 `250` 前必须完成 | 不保证 |
+| --- | --- | --- |
+| `inbound_ack_mode: after_enqueue` | 正文提交成功，待持久化任务被普通**内存队列**接收 | 数据库提交；进程崩溃或停机时重放待处理任务 |
+| `inbound_ack_mode: after_persist`（默认，有库） | 正文提交成功，并确认主分片数据库发布，或确认入站去重命中 | 外域已送达；所有其他分片的副本成功 |
+| `inbound_ack_mode: after_persist`（普通无库路径） | 正文提交成功 | 任何数据库发布或可重放任务 |
+| 实验性 durable spool（独立开关，不是 `inbound_ack_mode` 的取值） | 正文提交成功，待发布任务已持久化到本地日志并可在重启后重放 | 回 `250` 时数据库已发布；外域已送达 |
+
+`storage.local.commit_mode: inline / offload` 只决定在哪个执行线程完成本地正文提交，不改变上述确认条件。普通本地文件提交同步文件，但不额外同步父目录；整机断电时不能把 `250` 当成所有存储层都已耐久的保证。实验性 spool 目前不是生产模式；不要把 `after_enqueue` 当作它的别名。生产上优先使用有库的 `after_persist`，只有明确接受内存队列的丢失窗口时才选择 `after_enqueue`。切换 ACK 模式前，应单独演练数据库压力及超时重投；`451` 也不能证明一个已经开始的数据库事务最终没有提交。
+
 ## 原子替换、冒烟与回滚
 
-同一文件系统内先上传成 `smtpsServer.new` / `imapsServer.new`，备份现役，再 `mv`。
-运行中的进程继续持有旧 inode，重启后使用新文件。不要直接 cp 覆盖运行中的可执行文件。
+1. **暂存。** 两站分别核对成品 `sha256sum -c`、`ldd` 和 `--version`，备份当前可执行文件并
+   核对指纹。边缘只替换 SMTP，确认运行库及 MariaDB 连接兼容。保留原配置、私钥、正文和附件。
+2. **排空并停服。** 先从入口暂停接收新的 SMTP 事务（让上游暂缓或重试，不返回成功），保持进程
+   运行，等现有 SMTP 会话结束及持久化队列归零。启用指标时核对
+   `protorelay_queue_depth` 和 `protorelay_queue_inflight` 均为 0；未启用指标时，须用可核验的
+   入队与落库记录确认最后一批受理邮件已提交，无法确认就不切换。**仅看 TCP 连接数为零不够。**
+   `after_enqueue` 可能在落库前回复 `250`，此时 SIGTERM 会丢弃尚未持久化的受理邮件。
+   单独记录 outbox 的到期任务和在途租约，避免中断正在外投的 SMTP 事务。
+3. **按站点替换。** 切换前确认是否有 IMAP 看门狗或定时器会重启服务；暂停会干预窗口的定时器，
+   记下原状态，并在验证条件仍有效后恢复。主站 `systemctl stop smtpserver imapserver`，
+   边缘只停 `smtpserver`，确认目标进程均已退出。将已校验的文件准备在与目标相同的文件系统，
+   用 `mv` 替换正式路径，再启动对应单元。不要直接 `cp` 覆盖正在执行的 inode。
+4. **冒烟后恢复入口。** 核对 systemd 状态、进程版本、监听及日志。验证 SMTP EHLO、465/587
+   TLS+AUTH、IMAPS 登录/SELECT/FETCH、旧 UID 不变及新信落库；边缘检查队列领取、静态路由、
+   外域实际送达和 DKIM 验签。逐站验证，不把两站同时停下。
+5. **回滚。** 未改 schema 的升级若冒烟失败，继续暂停入口，排空再停服，从已核对的备份复制到
+   同文件系统的临时路径，原子 `mv` 回正式路径，启动上一个已验证版本并复查。若本次同时做了
+   UID32 首次迁移，上一个版本必须支持 UID32，不能把二进制回滚当作数据库回滚。
 
-```bash
-# 服务器上执行；STAMP 必须标识本次发布并与校验记录对应
-cd /opt/smtpServer
-cp -p smtpsServer "smtpsServer.bak-$STAMP"
-cp -p imapsServer "imapsServer.bak-$STAMP"
-mv smtpsServer.new smtpsServer
-mv imapsServer.new imapsServer
-systemctl restart smtpserver imapserver
-systemctl is-active smtpserver imapserver
-./smtpsServer --version
-./imapsServer --version
-```
-
-检查本机监听、SMTP EHLO、465/587 TLS+AUTH、IMAPS 登录/SELECT/FETCH、outbox 结果及
-新日志。测试失败立即回滚：先把备份复制到另一个临时路径，再原子 mv 回正式路径并重启；
-不要 cp 覆盖正在执行的 inode。首次部署没有备份时不能声称具备自动回滚。
+从 `93e79c3f` 到 `b130e81` 不涉及 schema 变更，主站继续使用现有 UID32 状态，不需运行迁移脚本。
 
 ## 附件与实际送达验收
 
