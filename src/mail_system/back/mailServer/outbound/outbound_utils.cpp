@@ -1,7 +1,7 @@
 #include "mail_system/back/mailServer/outbound/outbound_utils.h"
 #include "mail_system/back/common/mail_crypto.h"
 #include "framework/storage/i_storage_provider.h"
-#include "mail_system/back/storage/mail_body_key.h"
+#include "mail_system/back/storage/routed_mail_body_provider.h"
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -306,6 +306,7 @@ bool read_mail_raw_payload(const std::string& body_key,
         return false;
     };
     if (body_key.empty()) return fail("mail body key missing");
+    if (!storage::can_use_mail_body_provider(provider, body_key)) return fail("mail body source unavailable");
 
     std::string data;
     if (provider) {

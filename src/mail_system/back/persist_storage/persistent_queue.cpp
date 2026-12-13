@@ -6,7 +6,7 @@
 #include "mail_system/back/mailServer/outbound_server.h"
 #include "mail_system/back/repository/persistence_repository.h"
 #include "mail_system/back/router/i_shard_router.h"
-#include "mail_system/back/storage/mail_body_key.h"
+#include "mail_system/back/storage/routed_mail_body_provider.h"
 #include "framework/thread_pool/thread_pool_base.h"
 #include "mail_system/back/common/logger.h"
 #include <boost/lockfree/queue.hpp>
@@ -157,7 +157,15 @@ SubmitOwnedMailResult PersistentQueue::submit_owned_mail(std::unique_ptr<mail> m
             result.error = "experimental local segments only support local recipients";
         else if (!storage_shard && storage::is_versioned_mail_body_key(result.rejected_mail->body_path))
             result.error = "missing versioned mail body storage shard";
-        else should_reject_submission(*result.rejected_mail, result.error);
+        else if (storage::is_routed_mail_body_key(result.rejected_mail->body_path)) {
+            const auto provider = m_shardRouter ? m_shardRouter->get_storage(*storage_shard) : nullptr;
+            if (!storage::can_use_mail_body_provider(provider.get(), result.rejected_mail->body_path,
+                                                     result.rejected_mail->id))
+                result.error = "invalid routed mail body source";
+            else if (outbound::has_external_recipient(*result.rejected_mail, local_domain_))
+                result.error = "experimental routed mail bodies only support local recipients";
+        }
+        if (result.error.empty()) should_reject_submission(*result.rejected_mail, result.error);
         if (!result.error.empty()) {
             LOG_PERSISTENT_QUEUE_WARN("Rejected mail_id={} reason={}", result.rejected_mail->id, result.error);
             return result;
@@ -455,8 +463,8 @@ void PersistentQueue::worker_loop() {
 void PersistentQueue::cleanup_mail_files(const mail& mail_data, size_t storage_shard) {
     const auto provider = m_shardRouter ? m_shardRouter->get_storage(storage_shard) : nullptr;
     const bool versioned = storage::is_versioned_mail_body_key(mail_data.body_path);
-    if (versioned && !provider) {
-        LOG_PERSISTENT_QUEUE_WARN("Cannot clean up versioned mail_id={} without storage on shard {}", mail_data.id, storage_shard);
+    if ((versioned && !provider) || !storage::can_use_mail_body_provider(provider.get(), mail_data.body_path, mail_data.id)) {
+        LOG_PERSISTENT_QUEUE_WARN("Cannot clean up versioned mail_id={} without its storage on shard {}", mail_data.id, storage_shard);
         return;
     }
     auto remove = [&](const std::string& key) {

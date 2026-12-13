@@ -315,6 +315,8 @@ set(COMMON_SRCS
     src/mail_system/back/repository/persistence_repository.cpp
     src/mail_system/back/repository/smtp_metadata_batch_repository.cpp
     src/mail_system/back/storage/mail_object_key_layout.cpp
+    src/mail_system/back/storage/routed_local_file_provider.cpp
+    src/mail_system/back/storage/routed_mail_body_provider.cpp
     src/mail_system/back/submission/mail_submission_service.cpp
     src/mail_system/back/algorithm/smtp_utils.cpp
     src/mail_system/back/inbound/inbound_verifier.cpp

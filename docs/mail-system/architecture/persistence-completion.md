@@ -95,6 +95,15 @@ MySQL 实例 UUID、schema 和发布 profile（批量路径有独立后缀）。
 置位，结果不明丢弃连接并核验凭据后再确认。失败不确认局部新写入，冲突不跳过队头。
 该凭据表只由隔离测试创建；生产 rollout、凭据保留期和正文生命周期不在本实验中。
 
+另一个批量 fixture 入口 `PROTORELAY_SMTP_DURABLE_ROUTED_ROOT` 与原 `ROOT` 互斥。预建
+私有根及其 `routed-batch-v1/` 子目录；同一日志可引用多个已配置的 `store_id`。日志自身的
+namespace 固定到私有日志路径、DB 实例、schema 和发布 profile，而不是当前正文写入来源。
+重启可以切换新邮件的写入来源，之前未发布的记录仍按原 ID 校验和重放；缺原来源时拒绝启动，
+不跳过队头。SQL 原样保存 `mail-store-v1/<store_id>/<committed-key>`；凭据仍绑定同一事务中
+写入的定位和 UID。正文小文件必须同步文件及目录，段要完成原有耐久提交，S3 要确认根对象
+提交；然后才写同一格式的变长 journal 帧并等待其耐久 ACK。DB 发布、位图 checkpoint 和 DATA
+回执仍是不同边界。不要把两种 fixture 的日志目录互换，也不需要迁移旧日志。
+
 这里解耦的是 **DATA 最终回执与 SQL 发布**。启动固定 INBOX、RCPT 解析及后续
 IMAP 可读性仍依赖数据库；`250` 速率不代表最终发布容量。该 fixture 由独立 SMTP
 进程启动，IMAP 单独读取同一私有实例和正文段，不支持在 combined runner 中启用。
@@ -140,7 +149,7 @@ SMTP 在发 `354` 之前读取内存压力状态。不足时返回临时 `451`�
 ./build.sh Release && bash test/run_all_tests.sh --no-build
 # 以下入口要求已有段存储实验构建，并且只使用分配的私有回环夹具。
 python3 -B test/bench/smtp/smtp_durable_spool_test.py --bin-dir build/segment --case all
-python3 -B test/bench/smtp/smtp_durable_spool_batch_test.py --bin-dir build/segment --case all
+python3 -B test/bench/smtp/smtp_durable_spool_batch_test.py --bin-dir build/segment --case all --pop3
 ```
 
 新增负例验证临时定位、错误 mail ID、日志定位与 payload 不一致，以及重启时错误命名空间或

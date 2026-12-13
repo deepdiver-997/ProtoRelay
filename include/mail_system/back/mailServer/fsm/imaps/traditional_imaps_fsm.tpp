@@ -4,7 +4,7 @@
 #include <exception>
 #include "framework/server_base.h"   // config_snapshot() 的完整类型（idle_poll_interval_ms）
 #include "mail_system/back/storage/mail_object_key_layout.h"
-#include "mail_system/back/storage/mail_body_key.h"
+#include "mail_system/back/storage/routed_mail_body_provider.h"
 #include "mail_system/back/mailServer/imaps_server.h"
 #include "mail_system/back/mailServer/idle_push_registry.h"
 #include "mail_system/back/mailServer/fsm/imaps/imap_utils.h"
@@ -1225,8 +1225,9 @@ void TraditionalImapsFsm<ConnectionType>::fetch_drive(
         }
         const auto& mail_info = ctx->mails[ctx->cur_seq - 1];
         if ((ctx->want_body || ctx->want_body_header || ctx->want_body_struct || ctx->want_rfc822_size) &&
-            storage::is_local_segment_key(mail_info.body_path) &&
-            !dynamic_cast<const storage::ILocalSegmentReader*>(ctx->provider.get())) {
+            (!storage::can_use_mail_body_provider(ctx->provider.get(), mail_info.body_path, mail_info.mail_id) ||
+             (storage::is_local_segment_key(mail_info.body_path) &&
+              !dynamic_cast<const storage::ILocalSegmentReader*>(ctx->provider.get())))) {
             ctx->versioned_read_failed = true;
             continue;
         }
@@ -2134,14 +2135,18 @@ bool collect_header_field(const std::string& header_block,
 
 // 邮件体正文文件读取（SEARCH HEADER 用；无 storage 时仅历史路径可用 ifstream）
 std::string search_read_body(const std::shared_ptr<storage::IStorageProvider>& storage,
-                             const std::string& body_path) {
-    if (body_path.empty()) return {};
+                             const std::string& body_path, bool* read_ok = nullptr) {
+    if (read_ok) *read_ok = false;
+    if (body_path.empty() || !mail_system::storage::can_use_mail_body_provider(storage.get(), body_path)) return {};
     if (mail_system::storage::is_local_segment_key(body_path) &&
         !dynamic_cast<const mail_system::storage::ILocalSegmentReader*>(storage.get())) return {};
     if (storage) {
         storage::IoError err;
         std::string data;
-        if (storage->read_all(body_path, data, err)) return data;
+        if (storage->read_all(body_path, data, err)) {
+            if (read_ok) *read_ok = true;
+            return data;
+        }
         // A provider failure is not permission to interpret its opaque key as a local path.
         LOG_FILE_IO_ERROR("Failed to read SEARCH body {}: {}", body_path, err.message);
         return {};
@@ -2161,7 +2166,12 @@ bool mail_matches_header_keys(const std::shared_ptr<storage::IStorageProvider>& 
     // 用与 APPEND 相同的 provider key 寻址；不在 SEARCH 中修写生产数据。
     const std::string body_path = !m.body_path.empty() ? m.body_path
         : storage ? mail_system::storage::build_mail_body_key(storage, m.mail_id) : "mail/" + std::to_string(m.mail_id);
-    const std::string body = search_read_body(storage, body_path);
+    if (!mail_system::storage::can_use_mail_body_provider(storage.get(), body_path, m.mail_id))
+        throw std::runtime_error("SEARCH mail body source is unavailable");
+    bool read_ok = false;
+    const std::string body = search_read_body(storage, body_path, &read_ok);
+    if (mail_system::storage::is_routed_mail_body_key(body_path) && !read_ok)
+        throw std::runtime_error("SEARCH routed mail body read failed");
     size_t sep = body.find("\r\n\r\n");
     if (sep == std::string::npos) sep = body.find("\n\n");
     const std::string header_block =

@@ -36,6 +36,8 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
         sql_queries_test
         mime_parser_test
         mail_body_writer_test
+        routed_mail_body_provider_test
+        routed_local_file_provider_test
         buffered_upload_stream_test
         io_error_test
         async_storage_provider_test
@@ -95,7 +97,8 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
             watchdog_timeout_test watchdog_cross_thread_test h2_multistream_test
             quic_node_contract_test
             test_inbound_verifier outbound_smoke sql_queries_test mime_parser_test
-            mail_body_writer_test buffered_upload_stream_test io_error_test
+            mail_body_writer_test routed_mail_body_provider_test routed_local_file_provider_test
+            buffered_upload_stream_test io_error_test
             local_storage_runtime_test local_file_write_runtime_test local_storage_bootstrap_test
             smtp_local_commit_test
             async_storage_provider_test

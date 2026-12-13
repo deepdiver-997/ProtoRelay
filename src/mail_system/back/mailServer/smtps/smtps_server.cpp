@@ -10,6 +10,9 @@
 #include "mail_system/back/common/smtp_durable_experiment.h"
 #include "mail_system/back/db/null_db_pool.h"
 #include "mail_system/back/repository/smtp_metadata_batch_repository.h"
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+#include "mail_system/back/storage/routed_mail_body_provider.h"
+#endif
 #include <iostream>
 #include <stdexcept>
 #include <memory>
@@ -34,12 +37,29 @@ std::shared_ptr<repository::IPersistenceRepository> make_smtp_db_experiment(
 }
 
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
-std::shared_ptr<persist_storage::SmtpDurableSpool> make_durable_spool(const ServerConfig& cfg,
-                                                                     const SmtpDurableExperiment& experiment) {
-    const auto body_root = std::filesystem::canonical(experiment.body_root).string();
+std::shared_ptr<persist_storage::SmtpDurableSpool> make_durable_spool(
+    const ServerConfig& cfg, const SmtpDurableExperiment& experiment,
+    const std::shared_ptr<storage::IStorageProvider>& storage_provider) {
     const auto hold = experiment.hold == "before-publish" ? persist_storage::SmtpSpoolHold::before_publish
                     : experiment.hold == "after-commit"   ? persist_storage::SmtpSpoolHold::after_commit
                                                          : persist_storage::SmtpSpoolHold::none;
+    if (experiment.routed) {
+        const auto routed = std::dynamic_pointer_cast<const storage::RoutedMailBodyProvider>(storage_provider);
+        if (!routed || !routed->has_active_smtp_writer())
+            throw std::runtime_error("SMTP routed durable spool requires the configured shard-0 body router and writer");
+        auto options = experiment.spool;
+        options.routed = std::make_shared<const persist_storage::SmtpSpoolRoutedLocator>(
+            [routed](std::string_view locator, uint64_t mail_id) { return routed->accepts_committed(locator, mail_id); });
+        auto writer = persist_storage::open_smtp_spool_batch_writer(cfg.db_pool_config, experiment.db_datadir,
+            experiment.recipients, experiment.connections, options.profile, options.routed);
+        // The journal and DB are the publication destinations; the active body
+        // writer and historical member list may change across a safe restart.
+        auto name_space = experiment.journal.string() + "|" + writer.namespace_id + "|routed-batch-receipt-v1";
+        return std::make_shared<persist_storage::SmtpDurableSpool>(experiment.journal, std::move(name_space),
+            std::move(writer.targets), std::move(writer.submit), hold, experiment.batch, experiment.connections,
+            std::move(options));
+    }
+    const auto body_root = std::filesystem::canonical(experiment.body_root).string();
     if (experiment.batch) {
         auto writer = persist_storage::open_smtp_spool_batch_writer(cfg.db_pool_config, experiment.db_datadir,
                                                                     experiment.recipients, experiment.connections,
@@ -74,7 +94,7 @@ SmtpsServer::SmtpsServer(const ServerConfig& config,
         auto pool = m_shardRouter ? m_shardRouter->get_db_pool(0) : nullptr;
         if (!pool || dynamic_cast<NullDBPool*>(pool.get()) || m_shardRouter->shard_count() != 1)
             throw std::runtime_error("SMTP durable spool requires the real isolated database pool");
-        m_durableSpool = make_durable_spool(*cfg, *durable);
+        m_durableSpool = make_durable_spool(*cfg, *durable, m_shardRouter->get_storage(0));
     }
 #endif
 

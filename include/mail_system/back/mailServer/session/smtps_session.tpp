@@ -467,7 +467,9 @@ void SmtpsSession<ConnectionType>::cleanup_mail_files(mail* mail_ptr) {
     // Only an unadmitted, committed body has a locator here. Partial writes
     // are still owned by the stream; its abort handles them on reset.
     if (!mail_ptr->body_path.empty()) {
-        if (body_provider_) {
+        if (!storage::can_use_mail_body_provider(body_provider_.get(), mail_ptr->body_path, mail_ptr->id)) {
+            LOG_SESSION_WARN("Cannot clean up mail_id={} without its routed storage source", mail_ptr->id);
+        } else if (body_provider_) {
             storage::IoError error;
             if (body_provider_->remove_object(mail_ptr->body_path, error)) {
                 LOG_SESSION_INFO("Cleaned up mail body: {}", mail_ptr->body_path);

@@ -4,6 +4,7 @@
 #include "mail_system/back/storage/i_storage_provider.h"
 #include "mail_system/back/storage/local_segment_locator.h"
 #include "mail_system/back/storage/mail_object_key_layout.h"
+#include "mail_system/back/storage/routed_mail_body_provider.h"
 
 #include <atomic>
 #include <cstring>
@@ -60,8 +61,12 @@ public:
         std::uint64_t mail_id, const std::string& legacy_root) {
         try {
             std::string locator;
-            if (provider) {
-                auto* layout = dynamic_cast<IMailObjectKeyLayout*>(provider.get());
+            auto target = provider;
+            auto route = std::dynamic_pointer_cast<const RoutedMailBodyProvider>(provider);
+            if (route && route->has_active_smtp_writer()) target = route->smtp_write_provider();
+            else route.reset();
+            if (target) {
+                auto* layout = dynamic_cast<IMailObjectKeyLayout*>(target.get());
                 if (!layout) {
                     return std::make_shared<MailBodyWriter>(
                         IoError::permanent("storage provider has no mail object key layout"));
@@ -70,19 +75,21 @@ public:
             } else {
                 locator = normalize_mail_storage_root(legacy_root) + std::to_string(mail_id);
             }
-            if (locator.empty()) {
-                return std::make_shared<MailBodyWriter>(IoError::permanent("mail body locator is empty"));
+            if (locator.empty() || (route && !is_pending_local_segment_key(locator) &&
+                !route->accepts_committed(make_routed_mail_body_locator(route->smtp_write_source(), locator), mail_id))) {
+                return std::make_shared<MailBodyWriter>(IoError::permanent("invalid SMTP body write locator"));
             }
             IoError error;
             std::unique_ptr<IWriteStream> stream;
-            if (provider) stream = provider->open_write(locator, error);
+            if (target) stream = target->open_write(locator, error);
             else stream = LocalFileWriteStream::open(locator, error);
             if (!stream) {
                 if (error.message.empty() && error.code == 0) error.message = "no mail body write stream";
                 return std::make_shared<MailBodyWriter>(std::move(error));
             }
             auto writer = std::make_shared<MailBodyWriter>(std::move(stream));
-            writer->smtp_provider_ = provider;
+            writer->smtp_provider_ = std::move(target);
+            writer->smtp_route_ = std::move(route);
             writer->smtp_mail_id_ = mail_id;
             writer->smtp_open_locator_ = std::move(locator);
             return writer;
@@ -299,6 +306,14 @@ private:
         }
 
         const bool split = smtp_provider_ && is_split_mail_key(locator);
+        if (smtp_route_) {
+            auto routed = make_routed_mail_body_locator(smtp_route_->smtp_write_source(), locator);
+            if (!smtp_route_->accepts_committed(routed, smtp_mail_id_)) {
+                error = IoError::retryable("invalid committed SMTP body source", EIO);
+                return std::nullopt;
+            }
+            return CommittedMailBody{std::move(routed), true, true, true};
+        }
         const bool versioned = split || segment;
         return CommittedMailBody{std::move(locator), versioned, versioned, split};
     }
@@ -326,6 +341,7 @@ private:
 
     // Some providers' streams borrow their provider; destroy the stream first.
     std::shared_ptr<pr::storage::IStorageProvider> smtp_provider_;
+    std::shared_ptr<const RoutedMailBodyProvider> smtp_route_;
     std::unique_ptr<IWriteStream> stream_;
     std::string smtp_open_locator_;
     std::uint64_t smtp_mail_id_ = 0;

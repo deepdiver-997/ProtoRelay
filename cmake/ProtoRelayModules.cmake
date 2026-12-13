@@ -153,8 +153,11 @@ if(ENABLE_S3_STORAGE)
 endif()
 
 # Mail object layouts are application adapters, independent of DB and runtime.
-protorelay_module(protorelay_mail_storage src/mail_system/back/storage/mail_object_key_layout.cpp)
-target_link_libraries(protorelay_mail_storage PUBLIC protorelay_storage)
+protorelay_module(protorelay_mail_storage
+    src/mail_system/back/storage/mail_object_key_layout.cpp
+    src/mail_system/back/storage/routed_mail_body_provider.cpp
+    src/mail_system/back/storage/routed_local_file_provider.cpp)
+target_link_libraries(protorelay_mail_storage PUBLIC protorelay_storage PRIVATE OpenSSL::Crypto)
 if(ENABLE_LOCAL_SEGMENT_STORAGE)
     target_compile_definitions(protorelay_mail_storage PUBLIC ENABLE_LOCAL_SEGMENT_STORAGE=1)
     target_sources(protorelay_mail_storage PRIVATE src/mail_system/back/storage/local_segment_provider.cpp)

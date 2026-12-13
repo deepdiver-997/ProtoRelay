@@ -6,7 +6,9 @@
 #include <cstdint>
 #include <filesystem>
 #include <functional>
+#include <memory>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace pr { class IDBConnection; struct DBPoolConfig; }
@@ -45,6 +47,15 @@ struct SmtpSpoolBatchResult {
     SmtpSpoolBatchTiming timing{}; // Zero when profiling is disabled or a phase is not reached.
 };
 
+// Null selects the original segment-only codec. A routed fixture shares one
+// immutable storage policy between journal admission/recovery and the SQL worker.
+// The predicate checks configuration only, never performs body I/O.
+using SmtpSpoolRoutedLocator = std::function<bool(std::string_view, uint64_t)>;
+using SmtpSpoolRoutedLocatorPolicy = std::shared_ptr<const SmtpSpoolRoutedLocator>;
+
+bool accepts_smtp_spool_locator(std::string_view locator, uint64_t mail_id,
+                                const SmtpSpoolRoutedLocatorPolicy& routed);
+
 using SmtpSpoolPublishCompletion = std::function<void(SmtpSpoolBatchResult)>;
 // True accepts ownership and completes once on a DB worker, after lease release.
 // False rejects without completion. Completion never runs inline.
@@ -71,22 +82,27 @@ SmtpSpoolWriter open_smtp_spool_writer(const pr::DBPoolConfig& config, const std
 SmtpSpoolBatchWriter open_smtp_spool_batch_writer(const pr::DBPoolConfig& config,
                                                  const std::filesystem::path& datadir,
                                                  const std::vector<std::string>& addresses,
-                                                 std::size_t concurrency, bool profile = false);
+                                                 std::size_t concurrency, bool profile = false,
+                                                 SmtpSpoolRoutedLocatorPolicy routed = {});
 DurablePublishRecord encode_smtp_spool_record(const SmtpSpoolMail& mail, const SmtpSpoolTarget& target,
-                                             const std::string& storage_namespace);
+                                             const std::string& storage_namespace,
+                                             const SmtpSpoolRoutedLocatorPolicy& routed = {});
 SmtpSpoolMail decode_smtp_spool_record(const DurablePublishRecord& record, const SmtpSpoolTarget& target,
-                                       const std::string& storage_namespace);
+                                       const std::string& storage_namespace,
+                                       const SmtpSpoolRoutedLocatorPolicy& routed = {});
 
-// Route by the SMTPPUB1 envelope; throws invalid_argument on invalid framing or IDs.
-// The selected target and namespace must still be checked by full decoding.
-uint64_t smtp_spool_record_mailbox(const DurablePublishRecord& record);
+// Read the mailbox from the chosen codec's envelope. The selected target and
+// namespace must still be checked by full decoding.
+uint64_t smtp_spool_record_mailbox(const DurablePublishRecord& record,
+                                   const SmtpSpoolRoutedLocatorPolicy& routed = {});
 
 // Entries for one pinned INBOX, in strictly increasing sequence order (gaps
 // allowed). Inserted confirms every entry; already_committed confirms only the
 // positive exact prefix and performs no inserts. Otherwise the prefix is zero.
 SmtpSpoolBatchResult publish_smtp_spool_batch(pr::IDBConnection& conn, const SmtpSpoolTarget& target,
                                              const std::vector<DurablePublishEntry>& entries,
-                                             const std::string& storage_namespace);
+                                             const std::string& storage_namespace,
+                                             const SmtpSpoolRoutedLocatorPolicy& routed = {});
 
 // Only the isolated no-delete/no-remap fixture can use live rows as replay
 // evidence. Every attempt owns one transaction on the authoritative writer.

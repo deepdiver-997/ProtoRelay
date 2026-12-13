@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Batched SMTP spool process-crash tests and paced loopback benchmark.
 
-  python3 test/bench/smtp/smtp_durable_spool_batch_test.py [--case all|sparse|replay|rollback|blocked|prefix|backpressure]
+  python3 test/bench/smtp/smtp_durable_spool_batch_test.py [--case all|sparse|replay|rollback|blocked|prefix|backpressure|routed]
+  python3 test/bench/smtp/smtp_durable_spool_batch_test.py --case routed --pop3 [--bin-dir build/segment]
   python3 test/bench/smtp/smtp_durable_spool_batch_test.py --benchmark [--rate 1500]
   python3 test/bench/smtp/smtp_durable_spool_batch_test.py --pressure --arm spool --arm stock \
       --rate 3500 --rate 12000 --lanes 128 --messages 8192
@@ -13,9 +14,11 @@ SIGKILL targets only SMTP, not MySQL or the machine.
 
 import argparse
 from collections import Counter
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
+import imaplib
 from pathlib import Path
+import poplib
 import re
 import signal
 import smtplib
@@ -88,7 +91,7 @@ class Cohort:
 
     @contextmanager
     def server(self, phase, *, batch=4, connections=1, hold=None, spool=True, profile=False, span=None,
-               strict_guards=False):
+               strict_guards=False, legacy_smtp=False, body_routing=None, expect_startup_failure=False):
         overrides = {DURABLE_ENV + 'PROFILE': '1'} if profile else {}
         if strict_guards:
             overrides['PR_FSM_STRICT_GUARDS'] = '1'
@@ -106,10 +109,11 @@ class Cohort:
             original = probe.env
             probe.env = dict(original, **overrides)
             try:
-                server = children.enter_context(self.primary.server('smtp', phase, **profile_args))
+                server = children.enter_context(self.primary.server('smtp', phase, **profile_args,
+                    legacy_smtp=legacy_smtp, body_routing=body_routing, expect_startup_failure=expect_startup_failure))
             finally:
                 probe.env = original
-            if spool:
+            if spool and not expect_startup_failure:
                 def ready():
                     server.alive()
                     return READY.findall(server.log.read_text(errors='replace'))
@@ -119,13 +123,16 @@ class Cohort:
                         'SMTP did not enable the requested exact batch profile')
             yield server
 
-    def snapshot(self, expected_counts, *, spool=True):
-        """Verify one independent, non-locking SQL snapshot of the entire case."""
+    def snapshot(self, expected_counts, *, spool=True, stock_prefix=0, validate_body_key=None):
+        """Verify one independent SQL snapshot; mixed cases may have a fixed stock prefix in one INBOX."""
         total = sum(expected_counts.values())
         ids = ','.join(map(str, self.by_id))
         n = len(self.by_id)
+        require(not stock_prefix or (spool and n == 1 and 0 < stock_prefix <= total),
+                'a mixed stock prefix requires a single spool INBOX')
         receipt_columns = ',p.sequence,HEX(p.record_hash),p.mailbox_id,p.uidvalidity,p.uid' if spool else ''
-        receipt_join = f'JOIN {RECEIPT} p ON p.mail_id=m.id ' if spool else ''
+        join = 'LEFT JOIN' if stock_prefix else 'JOIN'
+        receipt_join = f'{join} {RECEIPT} p ON p.mail_id=m.id ' if spool else ''
         lines = sql(self.db,
             'SET TRANSACTION ISOLATION LEVEL REPEATABLE READ; START TRANSACTION READ ONLY; '
             f'SELECT mailbox_id,uidvalidity,uidnext FROM imap_mailbox_state WHERE mailbox_id IN ({ids}); '
@@ -146,7 +153,7 @@ class Cohort:
                   (map(int, line.split('\t')) for line in lines[:n])}
         require(states == {mailbox: (target.epoch, target.first_uid + expected_counts[mailbox])
                            for mailbox, target in self.by_id.items()}, 'UIDNEXT or UIDVALIDITY differs from the cohort')
-        require(tuple(map(int, lines[n].split('\t'))) == (total,) * 4 + (total if spool else 0, 0, 0),
+        require(tuple(map(int, lines[n].split('\t'))) == (total,) * 4 + (total - stock_prefix if spool else 0, 0, 0),
                 'unexpected mails, recipients, memberships, UIDs, receipts, outbox or attachments')
         rows = {mailbox: [] for mailbox in self.by_id}
         for line in lines[n + 1:]:
@@ -156,14 +163,20 @@ class Cohort:
             require(int(user) == target.user and mail_id > 0, 'mail does not identify the exact target INBOX user')
             seq, digest = 0, ''  # Stock does not have a journal sequence or a receipt.
             if spool:
-                seq_str, digest, p_box, p_epoch, p_uid = receipt
-                seq = int(seq_str)
-                require((int(p_box), int(p_epoch), int(p_uid)) == (target.mailbox, target.epoch, uid),
-                        'receipt does not identify the exact target INBOX UID')
-                require(re.fullmatch(r'[0-9A-F]{64}', digest) and digest != '0' * 64 and seq > 0,
-                        'bad receipt digest or identity')
-            require(key.startswith('local-segment-v1/') and not key.startswith('local-segment-v1/pending/')
-                    and key.rsplit('/', 1)[-1] == str(mail_id), 'mail body locator is not final or has a different ID')
+                if len(rows[target.mailbox]) < stock_prefix:
+                    require(receipt == ['NULL'] * 5, 'stock delivery unexpectedly has a spool receipt')
+                else:
+                    seq_str, digest, p_box, p_epoch, p_uid = receipt
+                    seq = int(seq_str)
+                    require((int(p_box), int(p_epoch), int(p_uid)) == (target.mailbox, target.epoch, uid),
+                            'receipt does not identify the exact target INBOX UID')
+                    require(re.fullmatch(r'[0-9A-F]{64}', digest) and digest != '0' * 64 and seq > 0,
+                            'bad receipt digest or identity')
+            if validate_body_key is None:
+                require(key.startswith('local-segment-v1/') and not key.startswith('local-segment-v1/pending/')
+                        and key.rsplit('/', 1)[-1] == str(mail_id), 'mail body locator is not final or has a different ID')
+            else:
+                validate_body_key(key, mail_id, subject)
             rows[target.mailbox].append(PublishedRow(Delivery(seq, mail_id, subject), uid,
                                                       int(recipient_id), int(link_id), key, digest))
         for mailbox, target in self.by_id.items():
@@ -172,13 +185,15 @@ class Cohort:
                                                             target.first_uid + expected_counts[mailbox])),
                     'INBOX has gaps or duplicate UIDs')
             if spool:
-                seqs = [row.delivery.sequence for row in inbox]
+                seqs = [row.delivery.sequence for row in inbox[stock_prefix:]]
                 require(seqs == sorted(set(seqs)), 'INBOX journal order is not FIFO')
         flat = [row for inbox in rows.values() for row in inbox]
         require(all(len({field(row) for row in flat}) == total for field in
                     (lambda r: r.delivery.mail_id, lambda r: r.recipient_id, lambda r: r.link_id, lambda r: r.body_key)),
                 'cohort has duplicate mail, recipient, membership or body identity')
-        require(not spool or len({row.delivery.sequence for row in flat}) == total, 'duplicate journal sequence')
+        if spool:
+            sequences = {row.delivery.sequence for row in flat if row.delivery.sequence > 0}
+            require(len(sequences) == total - stock_prefix, 'duplicate journal sequence')
         return rows
 
     def verify(self, known):
@@ -422,6 +437,164 @@ def check_prefix(probe):
     print('PASS prefix: one existing receipt confirmed before the remaining three are inserted', flush=True)
 
 
+def check_routed_pop3(target, rows, labels, routing):
+    with target.server('pop3', 'verify', body_routing=routing), closing(
+            poplib.POP3(LOOPBACK, target.probe.ports['pop3'], timeout=6)) as pop:
+        pop.user(target.recipient)
+        pop.pass_(target.probe.imap_password)
+        require(pop.stat()[0] == len(rows), 'POP3 INBOX has the wrong number of messages')
+        _, uidls, _ = pop.uidl()
+        entries = [tuple(map(int, line.split())) for line in uidls]
+        expected = {row.delivery.mail_id: target.accepted_mime(label) for row, label in zip(rows, labels)}
+        require(len(entries) == len(rows) and [n for n, _ in entries] == list(range(1, len(rows) + 1))
+                and {mail_id for _, mail_id in entries} == expected.keys(),
+                'POP3 UIDL did not enumerate exactly the published mail IDs')
+        for number, mail_id in entries:
+            _, lines, _ = pop.retr(number)
+            # poplib removes transport CRLF and reverses dot-stuffing. Compare
+            # every logical line, including the empty header/body separator.
+            require(lines == expected[mail_id].split(b'\r\n'), f'POP3 RETR differs for mail {mail_id}')
+        pop.quit()
+
+
+def check_routed(probe):
+    cohort = Cohort(probe, 'batch-routed')
+    target = cohort.primary
+    files, segments = 'routed-files', 'routed-segments'
+    marker_name = '.protorelay-store-id'
+    sources = []
+    for store, kind in ((files, 'local_file'), (segments, 'local_segment')):
+        path = target.root / store
+        path.mkdir()
+        (path / marker_name).write_bytes(f'{store}\n'.encode('ascii'))
+        sources.append(dict(id=store, kind=kind, root=str(path)))
+    file_active = dict(sources=sources, smtp_write_source=files)
+    segment_active = dict(sources=sources, smtp_write_source=segments)
+    segment_only = dict(sources=sources[1:], smtp_write_source=segments)
+
+    stock_labels = ['history', 'stock-file', 'stock-segment']
+    staged_labels = ['pending-a', 'pending-b']
+    labels = stock_labels + staged_labels + ['new-segment']
+    by_subject = {target.subject(label): label for label in labels}
+
+    def check_key(key, mail_id, subject):
+        require(subject in by_subject, 'unexpected subject in the routed INBOX')
+        label = by_subject[subject]
+        if label == 'history':
+            valid = key == str(target.root / 'mail' / str(mail_id))
+        elif label in staged_labels or label == 'stock-file':
+            valid = re.fullmatch(rf'mail-store-v1/{files}/file-v1/{mail_id}/[0-9a-f]{{32}}', key)
+        else:
+            length = len(target.accepted_mime(label))
+            valid = re.fullmatch(rf'mail-store-v1/{segments}/local-segment-v1/[0-9a-f]{{32}}/'
+                                 rf'(?:0|[1-9][0-9]*)/{length}/{mail_id}', key)
+        require(valid, f'{label}: body key is not final, names the wrong store or embeds the wrong mail ID')
+
+    def snapshot(expected_labels, deliveries=()):
+        rows = cohort.snapshot({target.mailbox: len(expected_labels)}, spool=bool(deliveries),
+                               stock_prefix=len(stock_labels) if deliveries else 0,
+                               validate_body_key=check_key)[target.mailbox]
+        require([row.delivery.subject for row in rows] == [target.subject(label) for label in expected_labels]
+                and (not deliveries or [row.delivery for row in rows[len(stock_labels):]] == list(deliveries)),
+                'routed SQL rows do not match the original SMTP subjects or durable ACK identities')
+        return rows
+
+    def check_files():
+        actual = Counter(path.read_bytes() for path in (target.root / files).rglob('*')
+                         if path.is_file() and path.name != marker_name)
+        require(actual == Counter(target.accepted_mime(label) for label in ['stock-file', *staged_labels]),
+                'routing lost, changed or duplicated an acknowledged small-file body')
+
+    stock = []
+    for index, (label, routing) in enumerate(zip(stock_labels, (None, file_active, segment_active)), 1):
+        with cohort.server(label, spool=False, legacy_smtp=routing is None, body_routing=routing) as server:
+            with target.send_data(label) as smtp:
+                smtp_expect(smtp.getreply(), 250, f'final stock DATA {label}')
+            verify_stock_log(server)
+        current = snapshot(stock_labels[:index])
+        require(current[:-1] == stock and not list(target.root.glob('journal*')),
+                'stock SMTP changed earlier SQL rows or created a spool journal')
+        stock = current
+
+    with cohort.server('ack-cut', hold='before-publish', body_routing=file_active) as initial:
+        staged = [send(initial, target, label, i) for i, label in enumerate(staged_labels, 1)]
+        first, second = (item.sequence for item in staged)
+        require((first, second) == (1, 2) and initial.wait_markers('BLOCKED') == [('before-publish', first)]
+                and not initial.markers('PUBLISHED') and not initial.markers('PUBLISH_START')
+                and snapshot(stock_labels) == stock, 'before-publish cut did not leave exactly two unpublished ACKs')
+        check_files()
+        initial.crash_smtp()
+
+    journal_dirs = (target.routed_journal.relative_to(target.root),)
+    body_dirs = ('mail', 'attachments', 'segments', files, segments)
+    journal = stored_bytes(target.root, journal_dirs)
+    bodies = stored_bytes(target.root, body_dirs)
+    require(journal and not (target.root / 'journal-batch').exists(), 'ACKs did not use the separate routed journal')
+
+    def reject_resume(phase, routing, reason):
+        with cohort.server(phase, body_routing=routing, expect_startup_failure=True) as rejected:
+            verify_stock_log(rejected)  # No durable readiness, ACK, SQL attempt or checkpoint.
+            require(reason in rejected.log.read_text(errors='replace'), f'{phase}: wrong startup rejection')
+        require(snapshot(stock_labels) == stock, f'{phase}: refused resume advanced SQL publication or UIDs')
+
+    reject_resume('missing-retained-source', segment_only, 'invalid SMTP spool record')
+    require(stored_bytes(target.root, journal_dirs) == journal and stored_bytes(target.root, body_dirs) == bodies,
+            'resume without the retained source changed journal or body files')
+    marker = target.root / files / marker_name
+    marker.write_bytes(b'wrong-store-id\n')
+    try:
+        reject_resume('wrong-marker', segment_active, f'mismatched storage.body_routing marker for source {files}')
+    finally:
+        marker.write_bytes(f'{files}\n'.encode('ascii'))
+    require(stored_bytes(target.root, journal_dirs) == journal and stored_bytes(target.root, body_dirs) == bodies,
+            'resume with a wrong marker changed journal or body files')
+
+    with cohort.server('mixed-cut', hold='before-publish', body_routing=segment_active) as mixed:
+        # Stage a new segment behind both old file records in the same journal.
+        fresh = send(mixed, target, labels[-1], 1)
+        require(fresh.sequence == second + 1 and mixed.wait_markers('BLOCKED') == [('before-publish', first)]
+                and not mixed.markers('PUBLISH_START') and not mixed.markers('PUBLISHED')
+                and snapshot(stock_labels) == stock, 'segment ACK did not extend the unpublished file journal')
+        mixed.crash_smtp()
+
+    with cohort.server('receipt-cut', batch=1, hold='after-commit', body_routing=segment_active) as cut:
+        require(cut.wait_markers('BLOCKED') == [('after-commit', first)] and not cut.markers('PUBLISHED')
+                and cut.markers('PUBLISH_START') == [(first, 'journal')] and not cut.markers('ACK'),
+                'the segment-active restart did not commit the first old file before the checkpoint')
+        before = snapshot(stock_labels + staged_labels[:1], staged[:1])
+        require(before[:-1] == stock, 'pending publication changed stock rows')
+        cut.crash_smtp()
+
+    with cohort.server('routed-replay', body_routing=segment_active) as replay:
+        third = fresh.sequence
+        verify_published(replay, [(first, 1), (second, 0), (third, 0)])
+        require(replay.markers('PUBLISH_START') == [(seq, 'journal') for seq in (first, second, third, second, third)]
+                and not replay.markers('ACK'), 'restart did not read the original receipt and mixed suffix from the journal')
+        starts, results, _ = batch_events(replay, cohort, 4, 1)
+        require(starts == [Batch(target.mailbox, first, 3, 1), Batch(target.mailbox, second, 2, 1)]
+                and [(r.status, r.confirmed) for r in results] == [('already_committed', 1), ('inserted', 2)],
+                'routed batch did not confirm the receipt then publish the file and segment together')
+        final = snapshot(labels, staged + [fresh])
+        require(final[:len(before)] == before, 'mixed replay changed stock or previously committed row identity')
+
+        # SMTP is idle but still owns the segment writer lock. The readers must
+        # open that source read-only even with smtp_write_source in their config.
+        target.check_imap(final, labels, exact=True, body_routing=segment_active)
+        if 'pop3' in probe.ports:
+            check_routed_pop3(target, final, labels, segment_active)
+        require(snapshot(labels, staged + [fresh]) == final, 'mixed INBOX readback changed the publication identities')
+
+    check_files()
+    legacy = Path(final[0].body_key)
+    require({path for path in legacy.parent.rglob('*') if path.is_file()} == {legacy}
+            and legacy.read_bytes() == target.accepted_mime(labels[0])
+            and not stored_bytes(target.root, ('segments', 'attachments')),
+            'routed SMTP changed the legacy body or wrote shadow legacy files')
+    reader = 'IMAP and POP3' if 'pop3' in probe.ports else 'IMAP'
+    print(f'PASS routed: legacy and routed stock, fail-closed resume, old file replay, new segment, exact {reader}',
+          flush=True)
+
+
 def signal_count(db):
     return int(sql(db, 'SELECT COALESCE(SUM(SUM_ERROR_RAISED),0) '
                        'FROM performance_schema.events_errors_summary_by_account_by_error '
@@ -636,11 +809,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=Path, default=WORKTREE / 'build/segment')
     checks = dict(sparse=check_sparse, replay=check_replay, rollback=check_rollback,
-                  blocked=check_blocked, prefix=check_prefix, backpressure=check_backpressure)
+                  blocked=check_blocked, prefix=check_prefix, backpressure=check_backpressure, routed=check_routed)
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--case', choices=('all', *checks))
     modes.add_argument('--benchmark', action='store_true', help='matched batch matrix, including the hot FIFO control')
     modes.add_argument('--pressure', action='store_true', help='single B8 C2 spool profile over four distinct INBOXes')
+    parser.add_argument('--pop3', action='store_true', help='also verify routed bodies with standalone pop3Server RETR')
     parser.add_argument('--arm', choices=('spool', 'stock'), action='append',
                         help='pressure arm, repeatable (default: spool; stock uses after_persist)')
     parser.add_argument('--profile', action='store_true', help='opt-in SMTP durable profile windows in pressure mode')
@@ -655,6 +829,8 @@ def main():
     parser.add_argument('--reverse', action='store_true', help='run the four-INBOX connection cells in reverse order')
     args = parser.parse_args()
     load_mode = args.benchmark or args.pressure
+    if args.pop3 and (load_mode or args.case not in (None, 'all', 'routed')):
+        parser.error('--pop3 requires the routed case')
     if args.arm and not args.pressure:
         parser.error('--arm requires --pressure')
     if args.profile and not args.pressure:
@@ -675,7 +851,7 @@ def main():
             parser.error('--rate must be between 64 and 12000')
         if args.messages > 60 * rate:
             parser.error(f'--messages {args.messages} at --rate {rate} exceeds the 60-second arrival window')
-    with isolated_probe(args.bin_dir, extra_binaries=('smtp_client',) if load_mode else ()) as probe:
+    with isolated_probe(args.bin_dir, extra_binaries=('smtp_client',) if load_mode else (), pop3=args.pop3) as probe:
         # isolated_probe already proved this MySQL's datadir, port, and bind address.
         sql(probe.db, RECEIPT_DDL, label='private SQL publication receipt setup')
         if load_mode:
@@ -706,7 +882,7 @@ if __name__ == '__main__':
         sys.exit(main())
     except KeyboardInterrupt:
         sys.exit(130)
-    except (smtplib.SMTPException, subprocess.SubprocessError):
+    except (imaplib.IMAP4.error, poplib.error_proto, smtplib.SMTPException, subprocess.SubprocessError):
         print('FAIL: private protocol command or child process failed or timed out', file=sys.stderr)
         sys.exit(1)
     except (KeyError, OSError, RuntimeError, ValueError) as exc:

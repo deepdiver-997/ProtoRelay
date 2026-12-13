@@ -156,12 +156,12 @@ struct SmtpDurableSpool::Impl {
           hold(phase), batch_size(batch), concurrency(connections), options(std::move(config)), journal_root(root),
           journal(root, options.journal), mailboxes(targets.size()) {
         if (!publish || targets.empty() || targets.size() > inbox->blocked.size() ||
-            (!batch && (targets.size() != 1 || connections != 1)) || batch > kBatchSize ||
+            (!batch && (targets.size() != 1 || connections != 1 || options.routed)) || batch > kBatchSize ||
             (connections != 1 && connections != 2 && connections != 4) ||
             (hold != SmtpSpoolHold::none && targets.size() != 1) ||
             options.staging_limit == 0 || options.staging_limit > kStagingLimit ||
             options.low_span >= options.high_span || options.high_span > options.journal.max_pending_records ||
-            (options.min_available_bytes && options.body_root.empty()))
+            (options.min_available_bytes && !options.routed && options.body_root.empty()))
             throw std::invalid_argument("invalid SMTP durable spool writer configuration");
         for (std::size_t i = 0; i < targets.size(); ++i) {
             if (!mailbox_indices.emplace(targets[i].mailbox_id, i).second)
@@ -180,10 +180,10 @@ struct SmtpDurableSpool::Impl {
             auto sequences = journal.pending_sequences_after(after, recovered.written_through, kScanPage, kReadBytes);
             if (sequences.empty()) break;
             for (const auto& entry : journal.read_pending_sequences(sequences)) {
-                const auto found = mailbox_indices.find(smtp_spool_record_mailbox(entry.record));
+                const auto found = mailbox_indices.find(smtp_spool_record_mailbox(entry.record, options.routed));
                 if (entry.record.storage_namespace != storage_namespace || found == mailbox_indices.end())
                     throw std::runtime_error("SMTP durable spool journal/profile or mailbox mismatch");
-                (void)decode_smtp_spool_record(entry.record, targets[found->second], storage_namespace);
+                (void)decode_smtp_spool_record(entry.record, targets[found->second], storage_namespace, options.routed);
                 index(found->second, entry.sequence, Clock::now() - kBatchWait);
             }
             after = sequences.back();
@@ -329,7 +329,9 @@ struct SmtpDurableSpool::Impl {
             const auto available = std::filesystem::space(path, ec).available;
             return ec || available < kCheckpointHeadroom || available - kCheckpointHeadroom < options.min_available_bytes;
         };
-        const bool low = short_on_space(journal_root) || short_on_space(options.body_root);
+        const bool low = short_on_space(journal_root) ||
+            (options.routed ? std::any_of(options.routed_body_roots.begin(), options.routed_body_roots.end(), short_on_space)
+                            : short_on_space(options.body_root));
         {
             std::lock_guard<std::mutex> lock(inbox->mutex);
             inbox->space_pressure = low;
@@ -372,7 +374,7 @@ struct SmtpDurableSpool::Impl {
             for (std::size_t i = 0; i < staged_count; ++i) {
                 auto& job = staged[i];
                 try {
-                    auto record = encode_smtp_spool_record(job.mail, targets[job.target], storage_namespace);
+                    auto record = encode_smtp_spool_record(job.mail, targets[job.target], storage_namespace, options.routed);
                     indices[records.size()] = i;
                     records.push_back(std::move(record));
                 } catch (...) {
@@ -541,6 +543,10 @@ struct SmtpDurableSpool::Impl {
                     throw std::logic_error("SMTP durable spool missing indexed sequence");
                 entries.push_back(std::move(*next++));
             }
+            // Do not hand an unknown source or a changed record to the SQL
+            // executor, including cold records re-read after recovery.
+            if (options.routed)
+                (void)decode_smtp_spool_record(entries.back().record, targets[target], storage_namespace, options.routed);
         }
         slot.target = target;
         slot.count = count;
@@ -745,10 +751,14 @@ bool SmtpDurableSpool::allows_data(std::string_view recipient) const {
 }
 
 bool SmtpDurableSpool::submit(SmtpSpoolMail mail, std::string_view recipient, Complete complete) {
-    // The fixture's durability proof only covers committed local segments.
-    // Record encoding also checks the full locator and its embedded mail ID.
-    if (!storage::is_local_segment_key(mail.body_locator) || storage::is_pending_local_segment_key(mail.body_locator))
+    if (impl_->options.routed) {
+        // Callers still own the body on synchronous rejection. Never stage an
+        // unknown source, a non-final key, or another mail's locator.
+        if (!accepts_smtp_spool_locator(mail.body_locator, mail.mail_id, impl_->options.routed)) return false;
+    } else if (!storage::is_local_segment_key(mail.body_locator) ||
+               storage::is_pending_local_segment_key(mail.body_locator)) {
         return false;
+    }
     return impl_->submit(std::move(mail), recipient, std::move(complete));
 }
 

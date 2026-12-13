@@ -49,6 +49,7 @@ local cache publication. Existing MIME parser tests exercise legacy JSON compati
 | Historical single file or whole object | The existing file path or object key | The configured shard provider opens the whole MIME |
 | Local rolling segment | `local-segment-v1/<segment>/<offset>/<length>/<mail_id>` | The local segment reader validates the referenced frame and returns its exact MIME |
 | S3 split write | `mail-split-v1/...` root key | The S3 mail reader follows the manifest or reads its raw variant and returns the exact MIME |
+| Explicit store identity | `mail-store-v1/<store_id>/<committed-key>` | The mail layer selects the registered source and passes the inner key to it |
 
 These are values in the same column, not different schemas. The layout prefix
 is not a shard, bucket or root selector: historical file paths and S3 object keys
@@ -56,7 +57,41 @@ are not interchangeable, and the configured shard still has to select a compatib
 provider and the original storage. A missing provider never turns a versioned key
 into a filesystem path for IMAP FETCH or SEARCH. To roll back a layout, stop new
 writes but keep compatible readers and the referenced storage until all live
-references have been retired. Cross-backend migration is not a config-only switch.
+references have been retired. An explicit `mail-store-v1` envelope selects a source,
+not a database shard; it does not change historical locators. Cross-backend
+migration is not a config-only switch.
+
+## Explicit body sources (opt-in)
+
+`storage.body_routing.sources` is a startup-only catalog. Each entry has a unique,
+1–32 character `id` (lowercase ASCII letters, digits, `-`, `_`), and a `kind` of
+`local_file`, `local_segment`, or `s3_split`. Local entries name an existing `root`;
+`local_segment` can also use `max_batch_records`, `max_segment_bytes`, and
+`batch_wait_ms`. S3 entries provide a separate `s3` config with explicit endpoint,
+bucket and credentials. Before startup, place `.protorelay-store-id` in each root
+or bucket with the exact ID (an optional final newline is allowed). The service
+checks this marker; it never creates it for a missing or replacement source.
+
+`storage.body_routing.smtp_write_source` selects one source for incoming SMTP.
+Omit it to register readers without producing routed locators. Enable writes only
+in the supported single-shard MySQL configuration with `after_persist`, without
+external delivery, trusted relay, or a conflicting legacy experiment. IMAP APPEND,
+Webmail direct submission, attachments, and historical unmarked values continue
+using their legacy provider. A routed locator is no more than 255 bytes, with a
+canonical inner key: `file-v1/<mail_id>/<nonce>`, `local-segment-v1/…`, or a
+`mail-split-v1/…` root. The tags are not physical path components on disk.
+
+Deploy compatible readers before enabling writes. Serve the same ID on every
+process that may read that body; the ID identifies the data, not the endpoint,
+mount path, or DB shard. Changing how that source is reached is safe only if it
+still serves the same namespace and bytes. Provision different data under a new
+ID; never reuse an old one. Invalid/missing routes fail closed. Routed reads do
+not use legacy `.mime` sidecars; MIME parsing uses the selected source's bytes.
+Routing does not add file sharing, replication, or automatic failover. Turning off writes
+keeps the catalog and the required readers in place; older binaries cannot safely
+read routed locators. Do not retire an ID while SQL, journals, or required backups
+refer to it. The marker is an accidental-remapping check, not evidence against a
+cloned marker, a lost body, or an inconsistent restore.
 
 ## S3 SMTP split objects
 
@@ -70,9 +105,9 @@ without the `mail-split-v1/` prefix uses the historical whole-MIME path/key. A k
 with that prefix points to a versioned root whose manifest distinguishes the raw
 and split variants. No separate DB format column is needed. Turning the option off
 stops new split writes but does not change existing keys. Keep a compatible reader
-and access to the original bucket while those keys are live. If mail ever spans
-independently configured buckets or storage nodes, finding the correct backend
-will require a stable storage locator; a format version alone cannot locate it.
+and access to the original bucket while those keys are live. For new mail spanning
+independent buckets or storage nodes, use explicit source IDs; a format version
+alone cannot locate the original bucket.
 
 The root object contains a versioned manifest and the raw MIME skeleton. Base64
 payloads of explicit attachments in unambiguous CRLF multipart messages become
@@ -140,10 +175,12 @@ The producer supplies a stable mail ID, a storage namespace, an opaque **committ
 body locator, and a versioned publication payload after body commit and metadata
 finalization. The generic journal rejects provisional local segment keys but does
 not open, parse, rewrite, or reclaim the body. Its metadata offsets are not MIME
-offsets. The SMTP fixture additionally requires a final local-segment locator
-whose embedded mail ID matches the publication record. It copies that locator
-unchanged into `mails.body_path`; the journal is not in the IMAP read path.
-The production SMTP path is unchanged.
+offsets. The original SMTP fixture requires a final local-segment locator.
+The separate routed profile requires a valid `mail-store-v1` locator and a
+configured matching source; its journal can contain both file and segment or
+object locators. Both profiles check the embedded mail ID and copy the locator
+unchanged into `mails.body_path`. IMAP resolves that column, not the journal.
+No SMTP default changes.
 
 Use a dedicated existing directory on a local filesystem with one locked owner.
 The versioned, checksummed journal uses bounded rolling metadata segments (16 MiB

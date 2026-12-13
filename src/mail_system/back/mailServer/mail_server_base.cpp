@@ -1,5 +1,7 @@
 #include "mail_system/back/mailServer/mail_server_base.h"
 #include "framework/storage/local_file_storage_provider.h"
+#include "mail_system/back/bootstrap.h"
+#include "mail_system/back/storage/routed_mail_body_provider.h"
 #include <algorithm>
 #include <stdexcept>
 #include <unordered_set>
@@ -58,6 +60,16 @@ bool MailServerBase::reload_config(const std::string& filename) {
              (replacement.inbound_ack_mode != InboundAckMode::AFTER_PERSIST ||
               replacement.external_delivery_enabled))) {
             LOG_SERVER_WARN("Config reload rejected: local segment settings are startup-only and require after_persist without external delivery");
+            return false;
+        }
+        if (replacement.storage.body_routing != current->storage.body_routing) {
+            LOG_SERVER_WARN("Config reload rejected: storage.body_routing is startup-only; requires restart");
+            return false;
+        }
+        const auto routed = current->storage.body_routing
+            ? std::dynamic_pointer_cast<storage::RoutedMailBodyProvider>(m_shardRouter->get_storage(0)) : nullptr;
+        if (routed && routed->has_active_smtp_writer() && !bootstrap::routed_smtp_write_config_is_safe(replacement)) {
+            LOG_SERVER_WARN("Config reload rejected: running with routed SMTP writes requires the startup safety settings");
             return false;
         }
     } catch (const std::exception& error) {

@@ -45,6 +45,10 @@ struct Options {
     std::shared_ptr<pr::ThreadPoolBase> worker_pool;
     // Explicit sharing only; config must equal storage.local.runtime_config.
     std::shared_ptr<pr::LocalStorageRuntime> local_storage_runtime;
+    // Only SMTP composition roots opt in. Other protocols attach read-only
+    // routed providers even if they share the same on-disk configuration.
+    // This does not change the legacy storage options.
+    bool enable_routed_smtp_writes = false;
 };
 
 // One guard per application composition root, including the combined SMTP/IMAP
@@ -78,6 +82,9 @@ private:
     std::vector<ServerActions> servers_;
     bool stopped_ = false;
 };
+
+// Config-only gate shared by startup and reload; startup also checks the real DB pool.
+bool routed_smtp_write_config_is_safe(const ServerConfig& config);
 
 // 按配置装配全部运行资源。任何资源构建失败（连接池创建异常、存储 ensure_ready
 // 失败、router 配置非法、线程数 <= 0）→ 抛 std::runtime_error，调用方别继续。

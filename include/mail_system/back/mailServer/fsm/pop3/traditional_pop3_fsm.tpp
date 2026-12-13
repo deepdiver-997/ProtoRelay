@@ -4,7 +4,7 @@
 #include "mail_system/back/mailServer/fsm/pop3/traditional_pop3_fsm.h"
 #include "mail_system/back/mailServer/mail_server_base.h"
 #include "mail_system/back/common/logger.h"
-#include "mail_system/back/storage/i_storage_provider.h"  // POP3 正文读取走 provider
+#include "mail_system/back/storage/routed_mail_body_provider.h"
 #include "mail_system/back/algorithm/snow.h"
 #include "framework/connection/tcp_connection.h"
 #include "framework/connection/ssl_connection.h"
@@ -457,9 +457,14 @@ struct TraditionalPop3Fsm<ConnectionType>::LoginOperation
             for (auto& row : rows) {
                 if (!row.mail_id) continue;
                 Pop3Message message{row.mail_id, std::move(row.body_path), 0};
-                if (provider) {
-                    storage::IoError error; uint64_t size = 0;
-                    if (provider->object_size(message.body_path, size, error)) message.size = size;
+                storage::IoError error;
+                if (!(provider && storage::can_use_mail_body_provider(provider.get(), message.body_path, message.mail_id) &&
+                      provider->object_size(message.body_path, message.size, error))) {
+                    if (storage::is_routed_mail_body_key(message.body_path)) {
+                        fail("-ERR Cannot load mailbox", "mailbox_storage_error");
+                        return;
+                    }
+                    message.size = 0;
                 }
                 messages.push_back(std::move(message));
             }
@@ -692,7 +697,8 @@ void TraditionalPop3Fsm<ConnectionType>::handle_retr(
         if (router) {
             if (auto provider = router->get_storage(static_cast<size_t>(shard))) {
                 storage::IoError err;
-                read_ok = provider->read_all(target.body_path, body, err);
+                read_ok = storage::can_use_mail_body_provider(provider.get(), target.body_path, target.mail_id) &&
+                          provider->read_all(target.body_path, body, err);
             }
         }
         if (!read_ok) {

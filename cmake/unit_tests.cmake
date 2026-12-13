@@ -57,6 +57,9 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
 
     pr_add_unit_test(mail_body_writer_test SRCS test/unit/mail_body_writer_test.cpp
         LIBS protorelay_mail_storage)
+    foreach(_routed_test routed_mail_body_provider_test routed_local_file_provider_test)
+        pr_add_unit_test(${_routed_test} SRCS test/unit/${_routed_test}.cpp LIBS protorelay_mail_storage)
+    endforeach()
 
     pr_add_unit_test(local_storage_runtime_test SRCS test/unit/local_storage_runtime_test.cpp
         LIBS protorelay_storage)

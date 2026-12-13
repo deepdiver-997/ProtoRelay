@@ -23,6 +23,8 @@ struct SmtpSpoolOptions {
     uint64_t min_available_bytes = 0;
     std::filesystem::path body_root;
     bool profile = false;
+    SmtpSpoolRoutedLocatorPolicy routed;
+    std::vector<std::filesystem::path> routed_body_roots;
 };
 
 class SmtpDurableSpool {

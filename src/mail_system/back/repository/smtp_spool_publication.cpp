@@ -7,6 +7,7 @@
 #include "mail_system/back/db/mysql_service.h"
 #include "mail_system/back/db/sql_queries.h"
 #include "mail_system/back/storage/local_segment_locator.h"
+#include "mail_system/back/storage/routed_mail_body_locator.h"
 
 #include <openssl/sha.h>
 
@@ -35,7 +36,10 @@ using Publication = SmtpSpoolPublication;
 using Row = std::map<std::string, std::string>;
 
 constexpr uint32_t kVersion = 1;
+constexpr uint32_t kRoutedVersion = 2;
 constexpr std::string_view kMagic = "SMTPPUB1";
+constexpr std::string_view kRoutedMagic = "SMTPPUB2";
+static_assert(kMagic.size() == kRoutedMagic.size());
 constexpr std::size_t kMaxAddress = 255;
 constexpr std::size_t kMaxNamespace = 1024;
 constexpr std::size_t kMaxSubject = 64 * 1024; // Preserve the original; apply DB clipping on publication.
@@ -43,8 +47,12 @@ constexpr uint64_t kMaxDbId = std::numeric_limits<int64_t>::max();
 constexpr uint64_t kMaxUidNext = std::numeric_limits<uint32_t>::max();
 constexpr uint64_t kMaxSendTime = std::numeric_limits<std::time_t>::max();
 constexpr std::size_t kMaxLocator = storage::local_segment_locator::kMaxFinalKeyBytes;
+constexpr std::size_t kMaxRoutedLocator = storage::kMaxRoutedMailBodyBytes;
 constexpr std::size_t kMinPayload = kMagic.size() + 6 * 8 + 5 * 4;
-constexpr std::size_t kMaxPayload = kMinPayload + kMaxNamespace + kMaxLocator + 2 * kMaxAddress + kMaxSubject;
+
+std::size_t max_payload(std::size_t max_locator) {
+    return kMinPayload + kMaxNamespace + max_locator + 2 * kMaxAddress + kMaxSubject;
+}
 
 bool db_id(uint64_t value) { return value > 0 && value <= kMaxDbId; }
 bool uid32(uint64_t value) { return value > 0 && value <= kMaxUidNext; }
@@ -78,11 +86,11 @@ bool valid_final_key(std::string_view key, uint64_t mail_id) {
     return storage::local_segment_locator::parse_final(key, loc) && loc.mail_id == mail_id;
 }
 
-bool valid_mail(const SmtpSpoolMail& mail) {
+bool valid_mail(const SmtpSpoolMail& mail, const SmtpSpoolRoutedLocatorPolicy& routed = {}) {
     return db_id(mail.mail_id) && db_id(mail.recipient_id) && mail.send_time > 0 &&
         static_cast<uint64_t>(mail.send_time) <= kMaxSendTime &&
         bounded_address(mail.sender) && mail.subject.size() <= kMaxSubject &&
-        valid_final_key(mail.body_locator, mail.mail_id);
+        accepts_smtp_spool_locator(mail.body_locator, mail.mail_id, routed);
 }
 
 [[noreturn]] void invalid_record() {
@@ -379,19 +387,22 @@ SmtpSpoolTarget pin_smtp_spool_target(pr::IDBConnection& conn, const std::string
 
 class SpoolWriterService final : public MySQLService {
 public:
-    SpoolWriterService(std::filesystem::path datadir, bool use_receipts)
-        : datadir_(std::move(datadir)), use_receipts_(use_receipts) {}
+    SpoolWriterService(std::filesystem::path datadir, bool use_receipts, bool routed = false)
+        : datadir_(std::move(datadir)), use_receipts_(use_receipts), routed_(routed) {}
 
     std::shared_ptr<pr::IDBConnection> create_connection(const std::string& host, const std::string& user,
                                                         const std::string& password, const std::string& database,
                                                         unsigned int port) override {
         auto conn = MySQLService::create_connection(host, user, password, database, port);
         if (!conn || !conn->connect() || !conn->is_connected()) return {};
-        const auto identity = conn->query("SELECT DATABASE() AS schema_name, @@port AS port, "
-                                          "@@datadir AS data_dir, @@server_uuid AS instance_id");
+        const auto identity = conn->query(routed_
+            ? "SELECT DATABASE() AS schema_name, @@port AS port, @@datadir AS data_dir, "
+              "@@server_uuid AS instance_id, @@bind_address AS bind_address"
+            : "SELECT DATABASE() AS schema_name, @@port AS port, @@datadir AS data_dir, @@server_uuid AS instance_id");
         if (!identity || !conn->is_connected() || identity->get_row_count() != 1 ||
             identity->get_value(0, "schema_name") != database ||
             identity->get_value(0, "port") != std::to_string(port) ||
+            (routed_ && identity->get_value(0, "bind_address") != "127.0.0.1") ||
             std::filesystem::canonical(identity->get_value(0, "data_dir")) != datadir_) {
             throw std::runtime_error("SMTP durable spool MySQL instance mismatch");
         }
@@ -433,7 +444,7 @@ private:
     }
 
     const std::filesystem::path datadir_;
-    const bool use_receipts_;
+    const bool use_receipts_, routed_;
     mutable std::mutex identity_mutex_;
     std::string instance_id_;
 };
@@ -455,7 +466,8 @@ Publication publish_smtp_spool_impl(pr::IDBConnection& conn, const SmtpSpoolTarg
                                     const SmtpSpoolMail& mail, uint64_t* commit_us);
 SmtpSpoolBatchResult publish_smtp_spool_batch_impl(pr::IDBConnection& conn, const SmtpSpoolTarget& target,
                                                   const std::vector<DurablePublishEntry>& entries,
-                                                  const std::string& storage_namespace, uint64_t* commit_us);
+                                                  const std::string& storage_namespace, uint64_t* commit_us,
+                                                  const SmtpSpoolRoutedLocatorPolicy& routed);
 
 SmtpSpoolBatchResult publish_legacy_job(pr::IDBConnection& conn, const SmtpSpoolTarget& target,
                                        const std::vector<DurablePublishEntry>& entries,
@@ -471,7 +483,7 @@ SmtpSpoolBatchResult publish_legacy_job(pr::IDBConnection& conn, const SmtpSpool
 }
 
 SmtpSpoolSubmitBatch make_spool_submit(std::shared_ptr<MySQLPool> pool, bool use_receipts, std::size_t concurrency,
-                                      bool profile) {
+                                      bool profile, SmtpSpoolRoutedLocatorPolicy routed = {}) {
     struct Runtime {
         Runtime(std::shared_ptr<MySQLPool> pool, std::size_t workers)
             : pool(std::move(pool)), executor(workers) {}
@@ -480,7 +492,7 @@ SmtpSpoolSubmitBatch make_spool_submit(std::shared_ptr<MySQLPool> pool, bool use
         pr::AsyncTransactionExecutor executor;
     };
     auto runtime = std::make_shared<Runtime>(std::move(pool), concurrency);
-    return [runtime = std::move(runtime), use_receipts, profile]
+    return [runtime = std::move(runtime), use_receipts, profile, routed = std::move(routed)]
            (const SmtpSpoolTarget& target, const std::string& storage_namespace,
             std::vector<DurablePublishEntry> entries, SmtpSpoolPublishCompletion completion) {
         if (!completion) return false;
@@ -489,7 +501,7 @@ SmtpSpoolSubmitBatch make_spool_submit(std::shared_ptr<MySQLPool> pool, bool use
             // but do not retain the executor owner.
             return runtime->executor.try_submit([
                 pool = runtime->pool, storage_namespace, use_receipts, target,
-                entries = std::move(entries), completion = std::move(completion), profile,
+                entries = std::move(entries), completion = std::move(completion), profile, routed,
                 queued = profile ? ProfileClock::now() : ProfileClock::time_point{}] {
                 SmtpSpoolBatchTiming timing;
                 if (profile) timing.executor_us = elapsed_us(queued);
@@ -508,7 +520,7 @@ SmtpSpoolSubmitBatch make_spool_submit(std::shared_ptr<MySQLPool> pool, bool use
                             auto& conn = *lease->operator->();
                             auto* commit_us = profile ? &timing.commit_us : nullptr;
                             result = use_receipts
-                                ? publish_smtp_spool_batch_impl(conn, target, entries, storage_namespace, commit_us)
+                                ? publish_smtp_spool_batch_impl(conn, target, entries, storage_namespace, commit_us, routed)
                                 : publish_legacy_job(conn, target, entries, storage_namespace, commit_us);
                         }
                     }
@@ -588,7 +600,7 @@ void append_tuple(std::string& sql, std::size_t index, const std::string& column
 }
 
 BatchData prepare_batch(const SmtpSpoolTarget& target, const std::vector<DurablePublishEntry>& entries,
-                        const std::string& storage_namespace) {
+                        const std::string& storage_namespace, const SmtpSpoolRoutedLocatorPolicy& routed) {
     if (entries.empty()) invalid_record();
     BatchData batch;
     batch.rows.reserve(entries.size());
@@ -597,7 +609,7 @@ BatchData prepare_batch(const SmtpSpoolTarget& target, const std::vector<Durable
     const auto recipient = hex_literal(target.address);
     const auto membership = ", " + std::to_string(target.mailbox_id) + ", " + std::to_string(target.user_id);
     for (const auto& entry : entries) {
-        auto mail = decode_smtp_spool_record(entry.record, target, storage_namespace);
+        auto mail = decode_smtp_spool_record(entry.record, target, storage_namespace, routed);
         const auto index = batch.rows.size();
         if (entry.sequence <= previous_sequence || !batch.mail_index.emplace(mail.mail_id, index).second ||
             !recipient_ids.insert(mail.recipient_id).second) invalid_record();
@@ -744,7 +756,7 @@ SmtpSpoolWriter open_smtp_spool_writer(const pr::DBPoolConfig& db, const std::fi
 
 SmtpSpoolBatchWriter open_smtp_spool_batch_writer(const pr::DBPoolConfig& db, const std::filesystem::path& datadir,
                                                  const std::vector<std::string>& addresses, std::size_t concurrency,
-                                                 bool profile) {
+                                                 bool profile, SmtpSpoolRoutedLocatorPolicy routed) {
     if (concurrency != 1 && concurrency != 2 && concurrency != 4)
         throw std::invalid_argument("SMTP spool batching requires one, two, or four writers");
     if (addresses.empty()) throw std::invalid_argument("SMTP spool batching needs at least one pinned address");
@@ -753,7 +765,7 @@ SmtpSpoolBatchWriter open_smtp_spool_batch_writer(const pr::DBPoolConfig& db, co
         if (!valid_address(address) || !distinct_addresses.insert(address).second)
             throw std::invalid_argument("SMTP spool batching requires valid distinct addresses");
     }
-    auto service = std::make_shared<SpoolWriterService>(datadir, true);
+    auto service = std::make_shared<SpoolWriterService>(datadir, true, static_cast<bool>(routed));
     auto pool = open_spool_pool(db, service, concurrency);
     auto lease = pool->acquire_connection();
     if (!lease->is_valid()) throw std::runtime_error("SMTP durable spool cannot lease its MySQL batch writer");
@@ -770,16 +782,26 @@ SmtpSpoolBatchWriter open_smtp_spool_batch_writer(const pr::DBPoolConfig& db, co
     }
     lease.reset();
     auto namespace_id = service->namespace_id(db.database);
-    auto submit = make_spool_submit(std::move(pool), true, concurrency, profile);
+    auto submit = make_spool_submit(std::move(pool), true, concurrency, profile, std::move(routed));
     return {std::move(targets), std::move(namespace_id), std::move(submit)};
 }
 
-uint64_t smtp_spool_record_mailbox(const DurablePublishRecord& record) {
-    if (record.metadata_version != kVersion || record.metadata.size() < kMinPayload ||
-        record.metadata.size() > kMaxPayload || !valid_namespace(record.storage_namespace) || !db_id(record.mail_id) ||
-        !valid_final_key(record.body_locator, record.mail_id)) invalid_record();
+bool accepts_smtp_spool_locator(std::string_view locator, uint64_t mail_id,
+                                const SmtpSpoolRoutedLocatorPolicy& routed) {
+    if (!routed) return valid_final_key(locator, mail_id);
+    return locator.size() <= kMaxRoutedLocator && storage::valid_routed_mail_body_locator(locator, mail_id) &&
+           (*routed)(locator, mail_id);
+}
+
+uint64_t smtp_spool_record_mailbox(const DurablePublishRecord& record,
+                                   const SmtpSpoolRoutedLocatorPolicy& routed) {
+    const auto max_locator = routed ? kMaxRoutedLocator : kMaxLocator;
+    if (record.metadata_version != (routed ? kRoutedVersion : kVersion) || record.metadata.size() < kMinPayload ||
+        record.metadata.size() > max_payload(max_locator) || !valid_namespace(record.storage_namespace) ||
+        !db_id(record.mail_id) || !accepts_smtp_spool_locator(record.body_locator, record.mail_id, routed)) invalid_record();
     PayloadReader payload(record.metadata);
-    if (payload.take(kMagic.size()) != kMagic || payload.number() != record.mail_id) invalid_record();
+    if (payload.take(kMagic.size()) != (routed ? kRoutedMagic : kMagic) || payload.number() != record.mail_id)
+        invalid_record();
     const auto recipient_id = payload.number();
     const auto send_time = payload.number();
     const auto user_id = payload.number();
@@ -791,11 +813,12 @@ uint64_t smtp_spool_record_mailbox(const DurablePublishRecord& record) {
 }
 
 DurablePublishRecord encode_smtp_spool_record(const SmtpSpoolMail& mail, const SmtpSpoolTarget& target,
-                                             const std::string& storage_namespace) {
-    if (!valid_target(target) || !valid_namespace(storage_namespace) || !valid_mail(mail)) invalid_record();
-    // v1: magic, six unsigned big-endian 64-bit scalars, then five length-prefixed
-    // byte strings (u32be length). Bind the journal envelope to this payload too.
-    std::string payload(kMagic);
+                                             const std::string& storage_namespace,
+                                             const SmtpSpoolRoutedLocatorPolicy& routed) {
+    if (!valid_target(target) || !valid_namespace(storage_namespace) || !valid_mail(mail, routed)) invalid_record();
+    // Both profiles encode six unsigned big-endian 64-bit scalars and five
+    // length-prefixed byte strings (u32be). The distinct magic is receipt-bound.
+    std::string payload(routed ? kRoutedMagic : kMagic);
     put_uint(payload, mail.mail_id);
     put_uint(payload, mail.recipient_id);
     put_uint(payload, static_cast<uint64_t>(mail.send_time));
@@ -807,22 +830,26 @@ DurablePublishRecord encode_smtp_spool_record(const SmtpSpoolMail& mail, const S
     put_text(payload, target.address);
     put_text(payload, mail.sender);
     put_text(payload, mail.subject);
-    return {mail.mail_id, storage_namespace, mail.body_locator, kVersion, std::move(payload)};
+    return {mail.mail_id, storage_namespace, mail.body_locator, routed ? kRoutedVersion : kVersion, std::move(payload)};
 }
 
 SmtpSpoolMail decode_smtp_spool_record(const DurablePublishRecord& record, const SmtpSpoolTarget& target,
-                                       const std::string& storage_namespace) {
-    if (record.metadata_version != kVersion || record.metadata.size() > kMaxPayload ||
+                                       const std::string& storage_namespace,
+                                       const SmtpSpoolRoutedLocatorPolicy& routed) {
+    const auto max_locator = routed ? kMaxRoutedLocator : kMaxLocator;
+    if (record.metadata_version != (routed ? kRoutedVersion : kVersion) ||
+        record.metadata.size() > max_payload(max_locator) ||
         !valid_target(target) || !valid_namespace(storage_namespace) || record.storage_namespace != storage_namespace ||
-        !db_id(record.mail_id) || !valid_final_key(record.body_locator, record.mail_id)) invalid_record();
+        !db_id(record.mail_id) || !accepts_smtp_spool_locator(record.body_locator, record.mail_id, routed)) invalid_record();
 
     PayloadReader payload(record.metadata);
-    if (payload.take(kMagic.size()) != kMagic || payload.number() != record.mail_id) invalid_record();
+    if (payload.take(kMagic.size()) != (routed ? kRoutedMagic : kMagic) || payload.number() != record.mail_id)
+        invalid_record();
     const auto recipient_id = payload.number();
     const auto send_time = payload.number();
     if (!db_id(recipient_id) || send_time == 0 || send_time > kMaxDbId || send_time > kMaxSendTime ||
         payload.number() != target.user_id || payload.number() != target.mailbox_id || payload.number() != target.uidvalidity ||
-        payload.text(kMaxNamespace) != storage_namespace || payload.text(kMaxLocator) != record.body_locator ||
+        payload.text(kMaxNamespace) != storage_namespace || payload.text(max_locator) != record.body_locator ||
         payload.text(kMaxAddress) != target.address) invalid_record();
     const auto sender = payload.text(kMaxAddress);
     const auto subject = payload.text(kMaxSubject);
@@ -879,13 +906,14 @@ Publication publish_smtp_spool_impl(pr::IDBConnection& conn, const SmtpSpoolTarg
 
 SmtpSpoolBatchResult publish_smtp_spool_batch_impl(pr::IDBConnection& conn, const SmtpSpoolTarget& target,
                                                   const std::vector<DurablePublishEntry>& entries,
-                                                  const std::string& storage_namespace, uint64_t* commit_us) {
+                                                  const std::string& storage_namespace, uint64_t* commit_us,
+                                                  const SmtpSpoolRoutedLocatorPolicy& routed) {
     WriterTransaction tx(conn, commit_us);
     const auto conflict = [&] { return SmtpSpoolBatchResult{tx.finish(Publication::conflict), 0}; };
     try {
         if (conn.dialect() != pr::IDBConnection::Dialect::MySQL) return {Publication::conflict, 0};
         const auto batch = [&]() -> std::optional<BatchData> {
-            try { return prepare_batch(target, entries, storage_namespace); }
+            try { return prepare_batch(target, entries, storage_namespace, routed); }
             catch (const std::invalid_argument&) { return std::nullopt; }
         }();
         if (!batch) return {Publication::conflict, 0};
@@ -928,8 +956,9 @@ SmtpSpoolPublication publish_smtp_spool(pr::IDBConnection& conn, const SmtpSpool
 
 SmtpSpoolBatchResult publish_smtp_spool_batch(pr::IDBConnection& conn, const SmtpSpoolTarget& target,
                                              const std::vector<DurablePublishEntry>& entries,
-                                             const std::string& storage_namespace) {
-    return publish_smtp_spool_batch_impl(conn, target, entries, storage_namespace, nullptr);
+                                             const std::string& storage_namespace,
+                                             const SmtpSpoolRoutedLocatorPolicy& routed) {
+    return publish_smtp_spool_batch_impl(conn, target, entries, storage_namespace, nullptr, routed);
 }
 
 } // namespace mail_system::persist_storage

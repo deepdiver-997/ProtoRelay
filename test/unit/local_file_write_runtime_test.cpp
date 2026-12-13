@@ -22,6 +22,7 @@
 #include <string>
 #include <thread>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 using namespace std::chrono_literals;
@@ -301,6 +302,90 @@ void fsync_error_and_eintr() {
     assert(runtime->snapshot().uncommitted_bytes == 0);
 }
 
+void exclusive_commit_syncs_directory_before_completion() {
+    Directory dir;
+    const int directory = ::open(dir.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(directory >= 0);
+    auto runtime = std::make_shared<LocalStorageRuntime>();
+    Gate directory_sync;
+    auto entered = directory_sync.entered.get_future();
+    std::atomic<int> stage{0};
+    const auto owner = std::this_thread::get_id();
+    LocalFileWriteStream::Operations ops;
+    ops.fsync = [&](int fd) {
+        assert(std::this_thread::get_id() != owner);
+        struct stat st {};
+        assert(::fstat(fd, &st) == 0);
+        if (S_ISDIR(st.st_mode)) {
+            assert(stage++ == 1);
+            directory_sync.wait();
+        } else {
+            assert(S_ISREG(st.st_mode) && stage++ == 0);
+        }
+        return ::fsync(fd);
+    };
+    IoError error;
+    auto stream = LocalFileWriteStream::open_exclusive_at(directory, "durable", error, runtime, ops);
+    assert(::close(directory) == 0);
+    assert(stream && stream->write_at(0, "abc", 3, error));
+    Dispatcher dispatcher;
+    bool called = false;
+    stream->commit_async_on([&](auto cb) { dispatcher.post(std::move(cb)); },
+        [&](bool ok, const IoError&) {
+            assert(ok && stage == 2 && std::this_thread::get_id() == owner);
+            called = true;
+        });
+    get(entered);
+    assert(runtime->snapshot().commits_running == 1 && !called);
+    directory_sync.release.set_value();
+    dispatcher.run_one();
+    runtime->drain();
+    assert(called && runtime->snapshot().uncommitted_bytes == 0);
+    stream.reset();
+    assert(std::filesystem::file_size(dir.file("durable")) == 3);
+}
+
+void exclusive_ambiguous_directory_sync_retains_entry() {
+    Directory dir;
+    const int directory = ::open(dir.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(directory >= 0);
+    auto runtime = std::make_shared<LocalStorageRuntime>();
+    int calls = 0;
+    LocalFileWriteStream::Operations ops;
+    ops.fsync = [&](int fd) {
+        if (++calls == 1) return ::fsync(fd);
+        errno = calls == 2 ? EINTR : EIO;
+        return -1;
+    };
+    IoError error;
+    auto stream = LocalFileWriteStream::open_exclusive_at(directory, "ambiguous", error, runtime, ops);
+    assert(stream && stream->write_at(0, "abc", 3, error));
+    assert(!stream->commit(error) && error.code == EIO && calls == 3);
+    stream->abort();
+    stream.reset();
+    assert(runtime->snapshot().uncommitted_bytes == 0);
+    assert(!LocalFileWriteStream::open_exclusive_at(directory, "ambiguous", error) && error.code == EEXIST);
+    assert(::close(directory) == 0);
+    assert(std::filesystem::file_size(dir.file("ambiguous")) == 3);
+}
+
+void exclusive_abort_does_not_unlink_replacement() {
+    Directory dir;
+    const int directory = ::open(dir.path.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    assert(directory >= 0);
+    IoError error;
+    auto original = LocalFileWriteStream::open_exclusive_at(directory, "replaced", error);
+    assert(original && original->write_at(0, "abc", 3, error));
+    assert(::unlinkat(directory, "replaced", 0) == 0);
+    auto replacement = LocalFileWriteStream::open_exclusive_at(directory, "replaced", error);
+    assert(replacement && replacement->write_at(0, "new!", 4, error));
+    assert(::close(directory) == 0);
+    assert(!original->commit(error) && error.code == ESTALE);
+    original->abort();
+    assert(replacement->commit(error));
+    assert(std::filesystem::file_size(dir.file("replaced")) == 4);
+}
+
 void dispatcher_failure_and_late_closure() {
     Directory dir;
     auto stream = written(dir.file("dispatch"), {});
@@ -352,8 +437,11 @@ int main() {
     short_write_and_eintr();
     partial_write_failure_accounted();
     fsync_error_and_eintr();
+    exclusive_commit_syncs_directory_before_completion();
+    exclusive_ambiguous_directory_sync_retains_entry();
+    exclusive_abort_does_not_unlink_replacement();
     dispatcher_failure_and_late_closure();
     writer_pinned_through_dispatch(false);
     writer_pinned_through_dispatch(true);
-    std::cout << "local_file_write_runtime_test: 11 cases passed\n";
+    std::cout << "local_file_write_runtime_test: 14 cases passed\n";
 }

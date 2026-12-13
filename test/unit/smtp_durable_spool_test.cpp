@@ -2,6 +2,8 @@
 #undef NDEBUG
 #endif
 #include "mail_system/back/persist_storage/smtp_durable_spool.h"
+#include "mail_system/back/storage/routed_mail_body_locator.h"
+#include "mock_db_pool.h"
 #include "test_temp_dir.h"
 
 #include <array>
@@ -11,6 +13,9 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
+#include <future>
+#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -47,6 +52,9 @@ void expect_entry(const DurablePublishEntry& entry, std::uint64_t sequence) {
 // inline on the writer. No database service is opened.
 class FakePublisher {
 public:
+    using Expect = std::function<void(const DurablePublishEntry&, uint64_t)>;
+    explicit FakePublisher(Expect expect = expect_entry) : expect_(std::move(expect)) {}
+
     SmtpDurableSpool::Submit submitter() {
         return [this](const SmtpSpoolTarget& target, const std::string& storage_namespace,
                       std::vector<DurablePublishEntry> entries, SmtpSpoolPublishCompletion complete) {
@@ -66,7 +74,7 @@ public:
         assert(cv_.wait_for(lock, kWait, [&] { return !attempts_.empty(); }) && "missing publication attempt");
         auto attempt = std::move(attempts_.front());
         attempts_.pop_front();
-        expect_entry(attempt.entry, sequence);
+        expect_(attempt.entry, sequence);
         return std::move(attempt.complete);
     }
 
@@ -108,6 +116,7 @@ private:
         SmtpSpoolPublishCompletion complete;
     };
 
+    const Expect expect_;
     std::mutex mutex_;
     std::condition_variable cv_;
     std::deque<Attempt> attempts_;
@@ -280,6 +289,130 @@ void rejects_incompatible_locators_and_replay_identities() {
     assert(journal.read_pending(2, 1024 * 1024).empty());
 }
 
+namespace storage = mail_system::storage;
+using SourceKind = storage::MailBodySourceKind;
+constexpr auto kNonce = "0123456789abcdef0123456789abcdef";
+
+SmtpSpoolMail routed_mail(uint64_t sequence, SourceKind kind) {
+    auto mail = mail_for(sequence);
+    switch (kind) {
+    case SourceKind::local_file:
+        mail.body_locator = storage::make_routed_mail_body_locator(
+            "file", "file-v1/" + std::to_string(mail.mail_id) + "/" + kNonce);
+        break;
+    case SourceKind::local_segment:
+        mail.body_locator = storage::make_routed_mail_body_locator("segment", mail.body_locator);
+        break;
+    case SourceKind::s3_split:
+        mail.body_locator = storage::make_routed_mail_body_locator(
+            "object", "mail-split-v1/" + std::to_string(mail.mail_id) + "-" + kNonce);
+        break;
+    }
+    assert(!mail.body_locator.empty());
+    return mail;
+}
+
+SmtpSpoolRoutedLocatorPolicy routed_policy(bool include_s3) {
+    return std::make_shared<const SmtpSpoolRoutedLocator>([include_s3](std::string_view key, uint64_t mail_id) {
+        storage::RoutedMailBodyLocator locator;
+        return storage::parse_routed_mail_body_locator(key, locator) && locator.mail_id == mail_id &&
+            ((locator.store_id == "file" && locator.kind == SourceKind::local_file) ||
+             (locator.store_id == "segment" && locator.kind == SourceKind::local_segment) ||
+             (include_s3 && locator.store_id == "object" && locator.kind == SourceKind::s3_split));
+    });
+}
+
+void routed_codec_and_sql_require_configured_exact_locator() {
+    const auto policy = routed_policy(true);
+    const auto prefix = routed_mail(1, SourceKind::local_file);
+    const auto split = routed_mail(2, SourceKind::s3_split);
+    const auto record = encode_smtp_spool_record(prefix, kTarget, kNamespace, policy);
+    const auto legacy = encode_smtp_spool_record(mail_for(1), kTarget, kNamespace);
+    assert(legacy.metadata_version == 1 && legacy.metadata.compare(0, 8, "SMTPPUB1") == 0);
+    assert(record.metadata_version == 2 && record.metadata.compare(0, 8, "SMTPPUB2") == 0);
+    expect_failure<std::invalid_argument>([&] { decode_smtp_spool_record(record, kTarget, kNamespace); });
+    expect_failure<std::invalid_argument>([&] { decode_smtp_spool_record(legacy, kTarget, kNamespace, policy); });
+    assert(decode_smtp_spool_record(record, kTarget, kNamespace, policy).body_locator == prefix.body_locator);
+    auto changed = record;
+    changed.body_locator.back() = '0'; // A different valid nonce for the same mail and source.
+    expect_failure<std::invalid_argument>([&] { decode_smtp_spool_record(changed, kTarget, kNamespace, policy); });
+    changed = record;
+    ++changed.mail_id;
+    expect_failure<std::invalid_argument>([&] { decode_smtp_spool_record(changed, kTarget, kNamespace, policy); });
+    auto wrong_kind = mail_for(2);
+    wrong_kind.body_locator = storage::make_routed_mail_body_locator("file", wrong_kind.body_locator);
+    expect_failure<std::invalid_argument>([&] { encode_smtp_spool_record(wrong_kind, kTarget, kNamespace, policy); });
+
+    struct NoSql final : mail_system::test::MockDbConnection {
+        Dialect dialect() const override { return Dialect::MySQL; }
+        bool begin_transaction() override {
+            assert(false && "an unknown locator in a batch reached SQL");
+            return false;
+        }
+    } conn;
+    const auto result = publish_smtp_spool_batch(conn, kTarget,
+        {{1, record}, {2, encode_smtp_spool_record(split, kTarget, kNamespace, policy)}},
+        kNamespace, routed_policy(false));
+    assert(result.status == SmtpSpoolPublication::conflict && result.confirmed_prefix == 0);
+}
+
+void routed_spool_rejects_unknown_admission_and_recovery() {
+    const test_support::TestTempRoot tmp;
+    const auto file = routed_mail(1, SourceKind::local_file);
+    const auto split = routed_mail(2, SourceKind::s3_split);
+    const auto segment = routed_mail(3, SourceKind::local_segment);
+    const auto should_not_publish = [](const auto&, const auto&, auto, auto) {
+        assert(false && "held or incompatible spool dispatched work");
+        return false;
+    };
+    SmtpSpoolOptions options;
+    options.routed = routed_policy(false);
+    {
+        SmtpDurableSpool spool(tmp.path(), kNamespace, {kTarget}, should_not_publish,
+                              SmtpSpoolHold::before_publish, 1, 1, options);
+        assert(!spool.submit(split, kTarget.address, {}));
+        auto wrong_id = file;
+        ++wrong_id.mail_id;
+        assert(!spool.submit(wrong_id, kTarget.address, {}));
+        assert(!spool.submit(mail_for(1), kTarget.address, {}));
+        std::promise<SmtpSpoolCompletion> acknowledged;
+        auto done = acknowledged.get_future();
+        assert(spool.submit(file, kTarget.address, [&](auto result) { acknowledged.set_value(result); }));
+        assert(done.wait_for(kWait) == std::future_status::ready && done.get() == SmtpSpoolCompletion::durable);
+        spool.shutdown();
+    }
+    const auto all = routed_policy(true);
+    {
+        DurablePublishQueue journal(tmp.path());
+        assert(journal.append_batch({encode_smtp_spool_record(split, kTarget, kNamespace, all),
+                                     encode_smtp_spool_record(segment, kTarget, kNamespace, all)}));
+    }
+    expect_failure<std::invalid_argument>([&] {
+        SmtpDurableSpool spool(tmp.path(), kNamespace, {kTarget}, should_not_publish,
+                              SmtpSpoolHold::none, 1, 1, options);
+    });
+    {
+        DurablePublishQueue journal(tmp.path());
+        assert(journal.status().written_through == 3 && journal.status().published_through == 0);
+    }
+    options.routed = all;
+    FakePublisher publisher([&](const DurablePublishEntry& entry, uint64_t seq) {
+        const auto& expected = seq == 1 ? file : seq == 2 ? split : segment;
+        assert(entry.sequence == seq && entry.record.mail_id == expected.mail_id);
+        assert(decode_smtp_spool_record(entry.record, kTarget, kNamespace, all).body_locator == expected.body_locator);
+    });
+    {
+        SmtpDurableSpool spool(tmp.path(), kNamespace, {kTarget}, publisher.submitter(),
+                              SmtpSpoolHold::none, 1, 1, options);
+        publisher.next_attempt(1)({SmtpSpoolPublication::already_committed, 1});
+        publisher.next_attempt(2)({SmtpSpoolPublication::inserted, 1});
+        publisher.next_attempt(3)({SmtpSpoolPublication::inserted, 1});
+        spool.shutdown();
+    }
+    DurablePublishQueue journal(tmp.path());
+    assert(journal.status().published_through == 3);
+}
+
 } // namespace
 
 int main() {
@@ -287,4 +420,6 @@ int main() {
     span_pressure_reopens_only_at_low_watermark();
     disk_reserve_refuses_new_data_but_drains_recovery();
     rejects_incompatible_locators_and_replay_identities();
+    routed_codec_and_sql_require_configured_exact_locator();
+    routed_spool_rejects_unknown_admission_and_recovery();
 }

@@ -746,10 +746,13 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_commit(
     const bool has_body = smtp_session->get_mail() && !smtp_session->get_mail()->body_path.empty();
     const std::string body_key = has_body ? smtp_session->get_mail()->body_path : std::string{};
     const auto provider = smtp_session->body_provider_;
-    const bool requires_provider = smtp_session->body_requires_provider_;
+    const bool routed = storage::is_routed_mail_body_key(body_key);
+    const bool requires_provider = smtp_session->body_requires_provider_ || routed;
     const bool skip_unneeded_read = smtp_session->body_skip_unneeded_read_;
     const bool verify_dkim = !cfg->perf_mode && !ctx->verification_run && cfg->inbound_dkim_mode != "off";
-    const bool preparse = !skip_unneeded_read || std::dynamic_pointer_cast<pr::storage::IObjectMetadataCache>(provider);
+    const auto* route = dynamic_cast<const storage::RoutedMailBodyProvider*>(provider.get());
+    const bool preparse = !skip_unneeded_read || (!routed && (route ? route->has_legacy_metadata_cache()
+        : dynamic_cast<pr::storage::IObjectMetadataCache*>(provider.get()) != nullptr));
     auto fail_read = [session, transition, smtp_session, cleanup = !requires_provider || provider](const std::string& error) {
         LOG_SMTP_DETAIL_ERROR("DATA_END cannot read stored message: {}", error);
         if (cleanup) smtp_session->discard_current_mail();

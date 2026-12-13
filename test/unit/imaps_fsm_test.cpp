@@ -2189,9 +2189,15 @@ static void test_search_body_without_provider() {
         assert(out.good());
     };
     for (const std::string key : {"mail-split-v1/42-0123456789abcdef0123456789abcdef",
-                                 "local-segment-v1/0123456789abcdef0123456789abcdef/0/31/42"}) {
+                                 "local-segment-v1/0123456789abcdef0123456789abcdef/0/31/42",
+                                 "mail-store-v1/archive/file-v1/42/0123456789abcdef0123456789abcdef",
+                                 "mail-store-v2/archive/file-v1/42/0123456789abcdef0123456789abcdef"}) {
         write_body(key);
         assert(search_read_body(nullptr, key).empty());
+        if (storage::is_routed_mail_body_key(key)) {
+            const auto legacy = std::make_shared<storage::LocalFileStorageProvider>("mail", "attachments");
+            assert(search_read_body(legacy, key).empty());
+        }
     }
     const std::string legacy_path = "mail/42";
     write_body(legacy_path);

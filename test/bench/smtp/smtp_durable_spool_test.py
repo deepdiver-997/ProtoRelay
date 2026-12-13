@@ -192,6 +192,7 @@ class Case:
         self.root = probe.root / name
         self.root.mkdir()
         self.journal = self.root / 'journal'
+        self.routed_journal = self.root / 'journal-routed' / 'routed-batch-v1'
         self.recipient = f'durable-{recipient_label}@{DOMAIN}'
         sql(self.db, f"INSERT INTO users (mail_address,password,name) "
                      f"VALUES ('{self.recipient}','{probe.imap_hash}','Durable spool fixture');",
@@ -205,7 +206,7 @@ class Case:
 
     @contextmanager
     def server(self, protocol, phase, *, spool=False, legacy_smtp=False, hold=None, recipients=None,
-               batch=None, connections=None):
+               batch=None, connections=None, body_routing=None, expect_startup_failure=False):
         if batch is None:
             require(recipients is None and connections is None, 'batch settings provided for a legacy profile')
         else:
@@ -218,7 +219,10 @@ class Case:
                                  and hold in ('before-publish', 'after-commit')), 'invalid crash guard')
         is_smtp = protocol == 'smtp'
         require(is_smtp or not spool, 'durable spool is SMTP-only')
-        require(not legacy_smtp or (is_smtp and not spool), 'legacy storage is a stock SMTP-only profile')
+        require(not legacy_smtp or (is_smtp and not spool and body_routing is None),
+                'legacy storage is a stock SMTP-only profile')
+        require(not (spool and body_routing is not None) or batch is not None,
+                'routed durable spool requires the batch profile')
         port = self.probe.ports[protocol]
         check_port(port)
         name = f'{protocol}-{phase}'
@@ -238,7 +242,10 @@ class Case:
                         'local': {'mail_path': str(self.root / 'mail'),
                                   'attachment_path': str(self.root / 'attachments'), 'commit_mode': 'offload'}},
         }
-        if not legacy_smtp:
+        if body_routing is not None:
+            # Keep the legacy single-file reader, but never enable a legacy segment writer.
+            conf['storage']['body_routing'] = body_routing
+        elif not legacy_smtp:
             conf['storage']['local_segment'] = {
                 'root': str(self.root / 'segments'), 'write_smtp': is_smtp,
                 'max_batch_records': 1, 'max_segment_bytes': 64 << 20, 'batch_wait_ms': 2,
@@ -253,14 +260,20 @@ class Case:
                 journal = self.root / 'journal-batch'
                 env.update({DURABLE_ENV + 'RECIPIENTS': ','.join(recipients), DURABLE_ENV + 'BATCH': str(batch),
                             DURABLE_ENV + 'CONNECTIONS': str(connections)})
-            journal.mkdir(exist_ok=True)
-            env[DURABLE_ENV + 'ROOT'] = str(journal)
+            if body_routing is None:
+                journal.mkdir(exist_ok=True)
+                env[DURABLE_ENV + 'ROOT'] = str(journal)
+            else:
+                self.routed_journal.mkdir(parents=True, exist_ok=True)
+                env[DURABLE_ENV + 'ROUTED_ROOT'] = str(self.routed_journal.parent)
             if hold is not None:
                 env[DURABLE_ENV + 'HOLD'] = hold
         config = self.root / f'{name}.json'
         config.write_text(json.dumps(conf))
         log = self.root / f'{name}.log'
-        binary = self.probe.bin_dir / ('smtpsServer' if is_smtp else 'imapsServer')
+        binary_name, greeting_prefix = {'smtp': ('smtpsServer', b'220 '), 'imap': ('imapsServer', b'* OK'),
+                                        'pop3': ('pop3Server', b'+OK ')}[protocol]
+        binary = self.probe.bin_dir / binary_name
         with log.open('wb') as output:
             proc = subprocess.Popen([str(binary), '-c', str(config)], cwd=self.root, env=env,
                                     stdout=output, stderr=subprocess.STDOUT)
@@ -270,18 +283,30 @@ class Case:
                 server.alive()
                 try:
                     with socket.create_connection((LOOPBACK, port), timeout=.3) as conn:
-                        return conn.recv(512).startswith(b'220 ' if is_smtp else b'* OK')
+                        return conn.recv(512).startswith(greeting_prefix)
                 except OSError:
                     return False
 
             try:
-                # The after-commit cut is observed in logs/SQL; no client is
-                # needed and the guard may hold during startup replay.
-                if hold != 'after-commit':
-                    wait_for(greeting, f'{name} loopback greeting')
-                yield server
-                if not server.crashed:
-                    server.alive()
+                if expect_startup_failure:
+                    try:
+                        # The main RCPT pool can spend up to a 10s maintenance
+                        # interval joining its idle-cleanup thread on exit.
+                        status = proc.wait(timeout=20)
+                    except subprocess.TimeoutExpired as exc:
+                        diagnostics = [line for line in log.read_text(errors='replace').splitlines()
+                                       if 'SMTP_DURABLE' in line or line.startswith('Exception caught in main:')]
+                        raise RuntimeError(f'{name} did not exit on startup: {diagnostics[-6:]}') from exc
+                    require(status > 0, f'{name} did not exit with a startup error (status {status})')
+                    yield server
+                else:
+                    # The after-commit cut is observed in logs/SQL; no client is
+                    # needed and the guard may hold during startup replay.
+                    if hold != 'after-commit':
+                        wait_for(greeting, f'{name} loopback greeting')
+                    yield server
+                    if not server.crashed:
+                        server.alive()
             finally:
                 stop(proc)
 
@@ -380,7 +405,7 @@ class Case:
         finally:
             smtp.close()
 
-    def check_imap(self, rows, labels, *, exact=False):
+    def check_imap(self, rows, labels, *, exact=False, body_routing=None):
         require(len(rows) == len(labels), 'IMAP verification needs one expected message per UID')
 
         def ok(reply, command):
@@ -388,7 +413,8 @@ class Case:
             require(status == 'OK', f'IMAP {command} failed')
             return data
 
-        with self.server('imap', 'verify'), imaplib.IMAP4(LOOPBACK, self.probe.ports['imap'], timeout=6) as imap:
+        with self.server('imap', 'verify', body_routing=body_routing), \
+                imaplib.IMAP4(LOOPBACK, self.probe.ports['imap'], timeout=6) as imap:
             ok(imap.login(self.recipient, self.probe.imap_password), 'LOGIN')
             require(ok(imap.select('INBOX', readonly=True), 'EXAMINE') == [str(len(rows)).encode()],
                     'IMAP INBOX has the wrong number of messages')
@@ -586,7 +612,7 @@ def check_mixed(probe):
 
 
 @contextmanager
-def isolated_probe(bin_dir, *, extra_binaries=()):
+def isolated_probe(bin_dir, *, extra_binaries=(), pop3=False):
     agent = agent_settings()
     for key in ('AGENT_DB', 'AGENT_TMP_ROOT', 'AGENT_PORT_BASE'):
         require(os.environ.get(key, agent[key]) == agent[key], f'{key} does not match this worktree assignment')
@@ -596,13 +622,16 @@ def isolated_probe(bin_dir, *, extra_binaries=()):
             and tmp in scratch.resolve().parents and scratch.stat().st_uid == os.getuid(),
             'expected the assigned, owned, non-symlink AGENT_TMP_ROOT beneath /tmp')
     bin_dir = bin_dir.resolve()
-    for binary in ('smtpsServer', 'imapsServer', *extra_binaries):
+    binaries = ('smtpsServer', 'imapsServer', *extra_binaries, *(('pop3Server',) if pop3 else ()))
+    for binary in binaries:
         path = bin_dir / binary
         require(path.is_file() and os.access(path, os.X_OK), f'--bin-dir is missing executable {binary}')
     for tool in ('mysqld', 'mysql', 'htpasswd'):
         require(shutil.which(tool), f'{tool} must be on PATH')
     base = int(agent['AGENT_PORT_BASE'])
     ports = {'smtp': base + 36, 'imap': base + 37, 'mysql': base + 95}
+    if pop3:
+        ports['pop3'] = base + 38
     lock_flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
     with os.fdopen(os.open(scratch / '.local-segment-bench.lock', lock_flags, 0o600), 'r+') as lock:
         try:

@@ -177,7 +177,9 @@ int main(int argc, char* argv[]) {
         // ================================================================
         if (smtp_config.io_backend != imap_config.io_backend)
             throw std::runtime_error("Combined server requires matching io_backend values");
-        auto smtp_res = mail_system::bootstrap::assemble(smtp_config);
+        mail_system::bootstrap::Options smtp_options;
+        smtp_options.enable_routed_smtp_writes = true;
+        auto smtp_res = mail_system::bootstrap::assemble(smtp_config, smtp_options);
         shutdown.add_resources(smtp_res);
         auto io_pool = smtp_res.io_pool;
         auto work_pool = smtp_res.worker_pool;

@@ -8,15 +8,28 @@
 #include <utility>
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace pr {
+namespace {
+
+bool is_owned_entry(int directory_fd, const std::string& name, int fd) noexcept {
+    struct stat entry {}, file {};
+    return ::fstat(fd, &file) == 0 &&
+           ::fstatat(directory_fd, name.c_str(), &entry, AT_SYMLINK_NOFOLLOW) == 0 &&
+           file.st_dev == entry.st_dev && file.st_ino == entry.st_ino;
+}
+
+} // namespace
 
 struct LocalFileWriteStream::State {
     enum class Phase { Open, Writing, Queued, Committing, Persisted, Committed, Failed, Aborted };
 
-    State(int handle, std::string name, std::shared_ptr<LocalStorageRuntime> owner, Operations ops)
-        : fd(handle), path(std::move(name)), runtime(std::move(owner)), operations(std::move(ops)) {}
+    State(int handle, std::string name, std::shared_ptr<LocalStorageRuntime> owner,
+          Operations ops, int directory = -1)
+        : fd(handle), directory_fd(directory), path(std::move(name)), runtime(std::move(owner)),
+          operations(std::move(ops)) {}
     ~State() { abort(); }
 
     void release_uncommitted_locked() noexcept {
@@ -28,10 +41,20 @@ struct LocalFileWriteStream::State {
             ::close(fd);
             fd = -1;
         }
+        if (directory_fd >= 0) {
+            ::close(directory_fd);
+            directory_fd = -1;
+        }
     }
     void abort_locked() noexcept {
-        close_locked();
-        if (phase != Phase::Committed) ::unlink(path.c_str());
+        if (directory_fd >= 0) {
+            if (!preserve_entry && is_owned_entry(directory_fd, path, fd))
+                ::unlinkat(directory_fd, path.c_str(), 0);
+            close_locked();
+        } else {
+            close_locked();
+            if (phase != Phase::Committed) ::unlink(path.c_str());
+        }
         release_uncommitted_locked();
         phase = Phase::Aborted;
     }
@@ -65,22 +88,39 @@ struct LocalFileWriteStream::State {
             handle = fd;
         }
 
-        bool ok = true;
-        try {
-            while ((operations.fsync ? operations.fsync(handle) : ::fsync(handle)) != 0) {
+        const auto sync = [&](int sync_fd, const char* message) {
+            while ((operations.fsync ? operations.fsync(sync_fd) : ::fsync(sync_fd)) != 0) {
                 if (errno == EINTR) continue;
-                error = IoError::from_errno("fsync failed", path);
-                ok = false;
-                break;
+                error = IoError::from_errno(message, path);
+                return false;
+            }
+            return true;
+        };
+        bool ok;
+        bool directory_outcome_unknown = false;
+        try {
+            ok = sync(handle, "fsync failed");
+            if (ok && directory_fd >= 0) {
+                // A failed directory sync may have persisted the entry anyway.
+                // Leave it unadmitted for reconciliation instead of unlinking it.
+                directory_outcome_unknown = true;
+                ok = sync(directory_fd, "directory fsync failed");
+                directory_outcome_unknown = !ok;
+                if (ok && !is_owned_entry(directory_fd, path, handle)) {
+                    error = IoError::retryable("local object entry changed before commit: " + path, ESTALE);
+                    ok = false;
+                }
             }
         } catch (...) {
             std::lock_guard<std::mutex> lock(mutex);
+            preserve_entry = directory_outcome_unknown;
             if (abort_requested) abort_locked();
             else phase = Phase::Failed;
             throw;
         }
 
         std::lock_guard<std::mutex> lock(mutex);
+        preserve_entry = directory_outcome_unknown;
         if (abort_requested) {
             abort_locked();
             error = IoError::retryable("local commit cancelled: " + path, ECANCELED);
@@ -88,7 +128,9 @@ struct LocalFileWriteStream::State {
         }
         if (ok) {
             phase = Phase::Persisted;
-            close_locked();
+            // Exclusive streams keep the inode pinned until completion, so a
+            // cancelled publication can remove only the entry this stream owns.
+            if (directory_fd < 0) close_locked();
             release_uncommitted_locked();
         } else {
             phase = Phase::Failed;
@@ -99,8 +141,10 @@ struct LocalFileWriteStream::State {
         std::lock_guard<std::mutex> lock(mutex);
         if (phase == Phase::Queued) phase = Phase::Open; // admission was rejected
         if (phase == Phase::Persisted) {
-            if (ok && !abort_requested) phase = Phase::Committed;
-            else abort_locked();
+            if (ok && !abort_requested) {
+                phase = Phase::Committed;
+                close_locked();
+            } else abort_locked();
         }
         if (phase == Phase::Aborted) {
             error = IoError::retryable("local commit cancelled: " + path, ECANCELED);
@@ -120,11 +164,13 @@ struct LocalFileWriteStream::State {
 
     std::mutex mutex;
     int fd;
+    int directory_fd;
     const std::string path;
     const std::shared_ptr<LocalStorageRuntime> runtime;
     const Operations operations;
     Phase phase = Phase::Open;
     bool abort_requested = false;
+    bool preserve_entry = false;
     std::uint64_t uncommitted_bytes = 0;
 };
 
@@ -153,6 +199,39 @@ std::unique_ptr<LocalFileWriteStream> LocalFileWriteStream::open(
     } catch (...) {
         ::close(fd);
         ::unlink(path.c_str());
+        throw;
+    }
+    return std::unique_ptr<LocalFileWriteStream>(new LocalFileWriteStream(std::move(state)));
+}
+
+std::unique_ptr<LocalFileWriteStream> LocalFileWriteStream::open_exclusive_at(
+    int directory_fd, const std::string& basename, IoError& error,
+    std::shared_ptr<LocalStorageRuntime> runtime, Operations operations) {
+    if (basename.empty() || basename == "." || basename == ".." ||
+        basename.find('/') != std::string::npos || basename.find('\0') != std::string::npos) {
+        error = IoError::permanent("storage key is not a basename", EINVAL);
+        return nullptr;
+    }
+    const int dir = ::fcntl(directory_fd, F_DUPFD_CLOEXEC, 0);
+    if (dir < 0) {
+        error = IoError::from_errno("cannot retain storage directory");
+        return nullptr;
+    }
+    const int fd = ::openat(dir, basename.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        const int saved_errno = errno;
+        ::close(dir);
+        errno = saved_errno;
+        error = IoError::from_errno("exclusive open failed", basename);
+        return nullptr;
+    }
+    std::shared_ptr<State> state;
+    try {
+        state = std::make_shared<State>(fd, basename, std::move(runtime), std::move(operations), dir);
+    } catch (...) {
+        if (is_owned_entry(dir, basename, fd)) ::unlinkat(dir, basename.c_str(), 0);
+        ::close(fd);
+        ::close(dir);
         throw;
     }
     return std::unique_ptr<LocalFileWriteStream>(new LocalFileWriteStream(std::move(state)));

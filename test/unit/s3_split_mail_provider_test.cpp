@@ -1,4 +1,5 @@
 #undef NDEBUG
+#include "mail_system/back/storage/routed_mail_body_provider.h"
 #include "mail_system/back/storage/s3_split_mail_provider.h"
 #include "mail_system/back/storage/s3_storage_provider.h"
 #include "mail_system/back/storage/s3_upload_batcher.h"
@@ -344,6 +345,18 @@ void exercise_real_s3_http() {
     assert(storage::decode_split_mail_root(raw_root, layout, skeleton) && layout.parts.empty());
     assert(reader.read_all(raw_key, restored, error) && restored == legacy);
     assert(reader.read_all(key, restored, error) && restored == kMail);
+
+    auto archived = std::make_shared<storage::S3SplitMailProvider>(s3_client(server),
+                                                                  storage::S3SplitMailProvider::Put{}, nullptr, 0);
+    auto sources = std::make_shared<const storage::MailBodySources>(storage::MailBodySources{
+        {"archive", {storage::MailBodySourceKind::s3_split, archived}},
+    });
+    storage::RoutedMailBodyProvider routed(client, sources, {});
+    const auto routed_key = storage::make_routed_mail_body_locator("archive", key);
+    assert(!routed_key.empty() && routed.read_all(routed_key, restored, error) && restored == kMail);
+    assert(routed.read_all(storage::make_routed_mail_body_locator("archive", raw_key), restored, error) && restored == legacy);
+    assert(!routed.open_download(routed_key, error)); // Not the physical manifest.
+    assert(!routed.read_all(storage::make_routed_mail_body_locator("elsewhere", key), restored, error));
 
     // Same-size corruption forces digest verification rather than only a length check.
     const std::string corrupt_part(kSecondPart.size(), 'X');
