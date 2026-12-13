@@ -11,12 +11,14 @@
 #include "framework/thread_pool/io_thread_pool.h"
 #include "framework/thread_pool/worker_thread_pool.h"
 #include "mail_system/back/persist_storage/persistent_queue.h"
+#include "mail_system/back/repository/persistence_repository.h"
 #include "mail_system/back/router/static_shard_router.h"
 #include "mail_system/back/storage/local_file_storage_provider.h"
 #include "mail_system/back/common/logger.h"
 #include "mail_system/back/common/mail_crypto.h"
 #include "mail_system/back/algorithm/line_folder.h"
 #include "mock_connection.h"
+#include "mock_dns_resolver.h"
 #include "manual_executor.h"
 
 #include <filesystem>
@@ -25,6 +27,8 @@
 #include <thread>
 #include <chrono>
 #include <memory>
+#include <mutex>
+#include <utility>
 #include <string>
 
 using namespace mail_system;
@@ -714,6 +718,39 @@ TEST(rcpt_auth_client_any_recipient) {
 
 // ========== AUTH Flow ==========
 
+static std::string auth_base64(const std::string& value) {
+    return outbound::base64_encode(
+        reinterpret_cast<const unsigned char*>(value.data()), value.size());
+}
+
+static std::string plain_auth_token(const std::string& username, const std::string& password) {
+    return auth_base64('\0' + username + '\0' + password);
+}
+
+static void send_client_input(FsmTestFixture::Handle& h, const std::string& input) {
+    assert(h.conn->has_pending_read());
+    h.conn->clear_written();
+    h.conn->executor()->post([connection = h.conn, input] {
+        connection->trigger_deferred_read(input);
+    });
+    h.conn->pump_executor();
+}
+
+static void assert_waiting_for_auth(FsmTestFixture::Handle& h) {
+    auto* ctx = static_cast<SmtpsContext*>(h.session->get_context());
+    assert(h.session->get_current_state() == static_cast<int>(SmtpsState::WAIT_AUTH));
+    assert(h.conn->is_open() && !h.session->is_paused());
+    assert(!ctx->is_authenticated && ctx->client_username.empty());
+}
+
+static void assert_auth_trace_redacted(const std::string& trace, size_t expected) {
+    size_t count = 0;
+    for (size_t pos = 0; (pos = trace.find("redacted", pos)) != std::string::npos; pos += 8) {
+        ++count;
+    }
+    assert(count == expected);
+}
+
 TEST(auth_required_rejected) {
     auto h = fx.make_session(
         "EHLO test\r\n"
@@ -748,10 +785,30 @@ TEST(auth_login_full_flow) {
     // 流水线输入下 334 提示攒在 pending_write_buf_，随 worker 回复的最终
     // 写入一起冲出 —— 先等最终响应再断言中间提示
     assert(wait_for_response(h, "235 Authentication successful"));
-    auto w = h.conn->written();
-    assert(HAS(w, "334 VXNlcm5hbWU6"));       // Username prompt
-    assert(HAS(w, "334 UGFzc3dvcmQ6"));       // Password prompt
+    const auto w = h.conn->written();
+    const auto username_prompt = w.find("334 VXNlcm5hbWU6");
+    const auto password_prompt = w.find("334 UGFzc3dvcmQ6");
+    assert(username_prompt < password_prompt && password_prompt < w.find("235 Authentication successful"));
+    auto* ctx = static_cast<SmtpsContext*>(h.session->get_context());
+    assert(ctx->is_authenticated && ctx->client_username == "user0@test.local");
     std::cout << "  [PASS] auth_login_full_flow" << std::endl;
+}
+
+TEST(auth_login_with_initial_username) {
+    auto h = fx.make_session(
+        "EHLO test\r\nAUTH LOGIN " + auth_base64("user0@test.local") + "\r\n",
+        InboundAuthPolicy::ON);
+    fx.start(h);
+    assert(wait_for_response(h, "334 UGFzc3dvcmQ6"));
+    assert(!HAS(h.conn->written(), "334 VXNlcm5hbWU6"));
+    assert(h.session->get_current_state() == static_cast<int>(SmtpsState::WAIT_AUTH_PASSWORD));
+    auto* ctx = static_cast<SmtpsContext*>(h.session->get_context());
+    assert(!ctx->is_authenticated && ctx->client_username.empty());
+
+    send_client_input(h, auth_base64("test123") + "\r\n");
+    assert(wait_for_response(h, "235 Authentication successful"));
+    assert(ctx->is_authenticated && ctx->client_username == "user0@test.local");
+    std::cout << "  [PASS] auth_login_with_initial_username" << std::endl;
 }
 
 TEST(auth_login_wrong_password) {
@@ -883,59 +940,111 @@ TEST(noop_response) {
 }
 
 TEST(rset_envelope_reset) {
-    // RSET 后可以重新开始 MAIL FROM
-    auto h = fx.make_session(
-        "EHLO test\r\n"
-        "MAIL FROM:<s1@client.example>\r\n"
-        "RCPT TO:<r1@test.local>\r\n"
-        "RSET\r\n"
-        "MAIL FROM:<s2@client.example>\r\n"
-        "RCPT TO:<r2@test.local>\r\n"
-        "QUIT\r\n");
+    auto h = fx.make_session("EHLO test\r\nAUTH PLAIN " + plain_auth_token("user0@test.local", "test123") +
+                             "\r\n", InboundAuthPolicy::ON);
     fx.start(h);
-    auto w = h.conn->written();
-    assert(HAS(w, "250"));  // RSET 响应或后续 MAIL FROM 的 250
+    assert(wait_for_response(h, "235 Authentication successful"));
+    send_client_input(h, "MAIL FROM:<user0@test.local>\r\nRCPT TO:<r1@test.local>\r\n");
+    auto* c = static_cast<SmtpsContext*>(h.session->get_context());
+    assert(c->recipient_addresses == std::vector<std::string>{"r1@test.local"});
+
+    send_client_input(h, "RSET unexpected\r\n");
+    assert(HAS(h.conn->written(), "501 5.5.2 RSET"));
+    assert(c->recipient_addresses == std::vector<std::string>{"r1@test.local"});
+    send_client_input(h, "RSET\r\n");
+    assert(HAS(h.conn->written(), "250 2.0.0 Reset state"));
+    assert(h.session->get_current_state() == static_cast<int>(SmtpsState::WAIT_MAIL_FROM));
+    assert(c->is_authenticated && c->client_username == "user0@test.local" && c->ehlo_domain == "test");
+    assert(c->sender_address.empty() && c->recipient_addresses.empty());
+    send_client_input(h, "MAIL FROM:<user0@test.local>\r\nRCPT TO:<r2@test.local>\r\n");
+    assert(c->recipient_addresses == std::vector<std::string>{"r2@test.local"});
     std::cout << "  [PASS] rset_envelope_reset" << std::endl;
 }
 
-// ========== 新增: 多事务 ==========
+// ========== 多事务 ==========
 
 TEST(multiple_transactions) {
-    // 一条连接中发送两封邮件
-    auto h = fx.make_session(
-        "EHLO test\r\n"
-        "MAIL FROM:<s1@client.example>\r\n"
-        "RCPT TO:<r1@test.local>\r\n"
-        "DATA\r\n"
-        "Subject: first\r\n"
-        "\r\n"
-        "body1\r\n"
-        ".\r\n"
-        "MAIL FROM:<s2@client.example>\r\n"
-        "RCPT TO:<r2@test.local>\r\n"
-        "DATA\r\n"
-        "Subject: second\r\n"
-        "\r\n"
-        "body2\r\n"
-        ".\r\n"
-        "QUIT\r\n");
-    size_t mails_accepted_before = fx.server->mails_accepted_total_.load();
+    struct RecordingRepository final : repository::IPersistenceRepository {
+        std::mutex mutex;
+        std::vector<std::shared_ptr<const ::mail>> messages;
+        void persist_async(repository::PersistenceRequest request, Complete complete) override {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                messages.push_back(std::move(request.message));
+            }
+            repository::PersistenceResult result;
+            result.disposition = repository::PersistenceDisposition::file_only;
+            complete(std::move(result));
+        }
+        std::vector<repository::RecipientPersistenceResult> persist_recipient_copies(
+            const repository::PersistenceRequest&, int) override { return {}; }
+        repository::PersistenceEraseResult erase_metadata(
+            const repository::PersistenceEraseRequest&) override { return {}; }
+        auto snapshot() {
+            std::lock_guard<std::mutex> lock(mutex);
+            return messages;
+        }
+    };
+    auto wait_until = [](const auto& predicate) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!predicate()) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        return true;
+    };
+    assert(wait_until([&] { return fx.persist_q->inflight_count() == 0; }));
+    auto receiver = std::make_shared<RecordingRepository>();
+    fx.persist_q->set_persistence_repository(receiver);
+    auto saved_config = std::atomic_load(&fx.server->m_config);
+    auto cfg = std::make_shared<ServerConfig>(*saved_config);
+    cfg->perf_mode = false;
+    cfg->inbound_ack_mode = InboundAckMode::AFTER_PERSIST;
+    cfg->inbound_spf_mode = cfg->inbound_dkim_mode = "off";
+    cfg->inbound_dmarc_mode = "on";
+    std::atomic_store(&fx.server->m_config, cfg);
+    auto previous_dns = std::exchange(fx.server->m_dnsResolver, std::make_shared<test::MockDnsResolver>());
+    auto dns = std::static_pointer_cast<test::MockDnsResolver>(fx.server->m_dnsResolver);
+    dns->set_mode(test::MockDnsResolver::Mode::Manual);
+
+    auto h = fx.make_session("EHLO test\r\nMAIL FROM:<discard@previous.invalid>\r\nRCPT TO:<r2@test.local>\r\n");
     fx.start(h);
-    auto w = h.conn->written();
-    // 应该有两次 250 OK (排队 ID)
-    size_t cnt = 0;
-    size_t pos = 0;
-    while ((pos = w.find("250 ", pos)) != std::string::npos) { ++cnt; ++pos; }
-    assert(cnt >= 3); // greeting + 2 queue-ID 接受
-    // 剧情 invariant：两封邮件 → 至少 2 次 submit_owned_mail → mails_accepted_total += 2
-    size_t mails_accepted_after = fx.server->mails_accepted_total_.load();
-    if (mails_accepted_after < mails_accepted_before + 2) {
-        std::cerr << "  [DEBUG] mails_accepted before=" << mails_accepted_before
-                  << " after=" << mails_accepted_after << std::endl;
+    for (int i = 0; i < 2; ++i) {
+        const auto n = std::to_string(i + 1);
+        const auto domain = "tx-" + n + ".invalid";
+        const auto sender = "sender@" + domain;
+        const auto rcpt = "r" + n + "@test.local";
+        const auto subject = "Message " + n;
+        const auto message_id = "<id-" + n + "@" + domain + ">";
+        const auto payload = "MAIL FROM:<" + sender + ">\r\nRCPT TO:<" + rcpt + ">\r\nDATA\r\n"
+            "From: " + sender + "\r\nSubject: " + subject + "\r\nMessage-ID: " + message_id + "\r\n"
+            + (i == 0 ? "\r\nRSET\r\n.\r\n" : ".\r\n"); // 第二封只有头字段
+        send_client_input(h, payload);
+        const auto lookup = "_dmarc." + domain;
+        assert(wait_until([&] { h.conn->pump_executor(); return dns->has_pending_txt(lookup); }));
+        assert(h.session->is_paused() && receiver->snapshot().size() == static_cast<size_t>(i));
+        h.conn->clear_written();
+        dns->fire_txt(lookup, {"v=DMARC1; p=none"});
+        assert(wait_for_response(h, "250 OK"));
+        const auto messages = receiver->snapshot();
+        assert(messages.size() == static_cast<size_t>(i + 1));
+        const auto& message = *messages.back();
+        assert(message.subject == subject && message.source_message_id == message_id);
+        assert(message.from == sender && message.to == std::vector<std::string>{rcpt});
+        assert(HAS(message.header, "Message-ID: " + message_id));
+        std::ifstream body(message.body_path, std::ios::binary);
+        assert(body);
+        if (i == 0) {
+            const std::string raw{std::istreambuf_iterator<char>(body), {}};
+            assert(HAS(raw, "RSET")); // DATA 内容不能被解释成 RSET 命令
+        }
+        assert(h.session->get_current_state() == static_cast<int>(SmtpsState::WAIT_MAIL_FROM));
     }
-    assert(mails_accepted_after >= mails_accepted_before + 2 &&
-           "Two DATA END should have triggered 2 submit_owned_mail -> mails_accepted += 2");
-    std::cout << "  [PASS] multiple_transactions (250 OK count=" << cnt << ")" << std::endl;
+    assert(wait_until([&] { return fx.persist_q->inflight_count() == 0; }));
+    fx.persist_q->set_persistence_repository(repository::make_sql_persistence_repository(fx.router));
+    fx.server->m_dnsResolver = std::move(previous_dns);
+    std::atomic_store(&fx.server->m_config, saved_config);
+    std::cout << "  [PASS] multiple_transactions (two independent metadata and DMARC results)" << std::endl;
 }
 
 // ========== 新增: DATA 边界条件 ==========
@@ -1023,21 +1132,41 @@ TEST(error_handler) {
     std::cout << "  [PASS] error_handler" << std::endl;
 }
 
-// ========== 新增: EHLO 重置 AUTH 状态 ==========
-
-TEST(ehlo_resets_auth_in_progress) {
-    auto h = fx.make_session(
-        "EHLO test\r\n"
-        "AUTH LOGIN\r\n",
-        InboundAuthPolicy::ON);
+TEST(auth_cancellation_and_malformed_input) {
+    auto h = fx.make_session("EHLO test\r\n", InboundAuthPolicy::ON);
     fx.start(h);
-    // AUTH 已开始，现在连接仍开着，追加 EHLO
-    h.conn->append_read_data("EHLO reset\r\nQUIT\r\n");
-    h.session->process_read();
-    auto w = h.conn->written();
-    // EHLO 应重置 AUTH 状态并返回 250 问候
-    assert(HAS(w, "250"));
-    std::cout << "  [PASS] ehlo_resets_auth_in_progress" << std::endl;
+    send_client_input(h, "AUTH PLAINER\r\n");
+    assert(HAS(h.conn->written(), "504"));
+    assert_waiting_for_auth(h);
+
+    send_client_input(h, "AUTH PLAIN " + auth_base64(std::string("\0user0@test.local", 17)) + "\r\n");
+    assert(HAS(h.conn->written(), "501"));
+    assert_waiting_for_auth(h);
+    send_client_input(h, "AUTH PLAIN\r\n");
+    assert(HAS(h.conn->written(), "334"));
+    send_client_input(h, "\r\n");
+    assert(HAS(h.conn->written(), "501"));
+    assert_waiting_for_auth(h);
+
+    send_client_input(h, "AUTH LOGIN\r\n");
+    assert(HAS(h.conn->written(), "334 VXNlcm5hbWU6"));
+    send_client_input(h, "*\r\n");
+    assert(HAS(h.conn->written(), "501"));
+    assert_waiting_for_auth(h);
+
+    send_client_input(h, "AUTH LOGIN " + auth_base64("user0@test.local") + "\r\n");
+    assert(HAS(h.conn->written(), "334 UGFzc3dvcmQ6"));
+    send_client_input(h, "*\r\n");
+    assert(HAS(h.conn->written(), "501"));
+    assert(static_cast<SmtpsContext*>(h.session->get_context())->auth_login_username.empty());
+    assert_waiting_for_auth(h);
+
+    send_client_input(h, "EHLO reset\r\n");
+    assert(HAS(h.conn->written(), "250"));
+    assert_waiting_for_auth(h);
+    send_client_input(h, "AUTH PLAIN " + plain_auth_token("user0@test.local", "test123") + "\r\n");
+    assert(wait_for_response(h, "235 Authentication successful"));
+    std::cout << "  [PASS] auth_cancellation_and_malformed_input" << std::endl;
 }
 
 // ========== 本域发件人边界（防伪造，2026-10-20）==========
@@ -1327,7 +1456,7 @@ TEST(delayed_auth_and_quota_resume_buffered_pipeline) {
     assert(HAS(reply, "250 Ok"));
     // NOOP is currently unsupported by this parser. Its explicit response proves
     // the command after RCPT was consumed, independently of earlier 250 replies.
-    assert(HAS(reply, "500 Error: Unknown command: NOOP"));
+    assert(HAS(reply, "500 Error: Unrecognized command"));
     auto* context = static_cast<SmtpsContext*>(h.session->get_context());
     assert(context->sender_address == "user0@test.local");
     assert(context->recipient_addresses == std::vector<std::string>{"rcpt@test.local"});
@@ -1480,6 +1609,65 @@ TEST(data_missing_layout_fails_commit_without_storage_io) {
     std::cout << "  [PASS] missing mail layout rejects DATA commit without guessing a path" << std::endl;
 }
 
+TEST(auth_logs_redact_failed_attempt_and_buffered_retry) {
+    struct CapturedLogs {
+        std::mutex mutex;
+        std::string text;
+    };
+    auto capture = std::make_shared<CapturedLogs>();
+    auto& logger = pr::Logger::get_instance();
+    logger.set_handler([capture](const pr::LogRecord& record) {
+        std::lock_guard<std::mutex> lock(capture->mutex);
+        capture->text += record.message + '\n';
+    });
+    logger.set_level(pr::LogLevel::debug);
+
+    struct DeferredAuthenticator final : IAccountAuthenticator {
+        Complete pending;
+        void login_async(const std::string&, const std::string&, Complete complete, bool) override {
+            assert(!pending);
+            pending = std::move(complete);
+        }
+    };
+    auto authenticator = std::make_shared<DeferredAuthenticator>();
+    fx.fsm->set_authenticator(authenticator);
+    const std::string user = "fixture-candidate@test.local";
+    const std::string password = "fixture-private-marker";
+    const auto login_response = auth_base64(user);
+    const auto password_response = auth_base64(password);
+    const auto plain = plain_auth_token(user, password);
+    auto h = fx.make_session("EHLO test\r\nAUTH LOGIN " + login_response + "\r\n" + password_response +
+                             "\r\nAUTH PLAIN " + plain + "\r\n", InboundAuthPolicy::ON);
+    fx.start(h);
+    assert(authenticator->pending && h.session->is_paused() && h.session->has_buffered_input());
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        assert(authenticator->pending);
+        auto complete = std::exchange(authenticator->pending, {});
+        complete(AccountAuthResult{});
+        h.conn->pump_executor();
+    }
+    assert_waiting_for_auth(h);
+    assert(HAS(h.conn->written(), "535 Authentication failed"));
+    const auto trace = h.session->take_trace_buffer();
+    assert_auth_trace_redacted(trace, 3);
+    {
+        std::lock_guard<std::mutex> lock(capture->mutex);
+        assert(HAS(capture->text, "SMTP auth failed: mechanism=LOGIN"));
+        assert(HAS(capture->text, "SMTP auth failed: mechanism=PLAIN"));
+#if ENABLE_SESSION_DEBUG_LOG
+        assert(HAS(capture->text, "SMTP AUTH response received"));
+#endif
+        for (const auto& secret : {user, password, login_response, password_response, plain}) {
+            assert(!HAS(capture->text, secret));
+            assert(!HAS(trace, secret));
+            assert(!HAS(h.conn->written(), secret));
+        }
+    }
+    fx.fsm->set_authenticator(std::make_shared<AccountAuthenticationService>(
+        fx.router, fx.fsm->m_authCache, fx.worker_pool));
+    std::cout << "  [PASS] auth_logs_redact_failed_attempt_and_buffered_retry" << std::endl;
+}
+
 int main() {
     std::cout << "Inbound SMTP FSM Test Suite\n===========================\n";
 
@@ -1514,6 +1702,7 @@ int main() {
         test_auth_required_rejected(fx);
         test_auth_login_username_prompt(fx);
         test_auth_login_full_flow(fx);
+        test_auth_login_with_initial_username(fx);
         test_auth_login_wrong_password(fx);
         test_auth_failures_exceed_close(fx);
         test_auth_plain_single_step(fx);
@@ -1552,7 +1741,7 @@ int main() {
         test_error_handler(fx);
 
         // ── EHLO 重置 AUTH ──
-        test_ehlo_resets_auth_in_progress(fx);
+        test_auth_cancellation_and_malformed_input(fx);
 
         // ── 本域发件人边界（防伪造） ──
         test_local_sender_mail_from_rejected(fx);
@@ -1564,6 +1753,7 @@ int main() {
         test_account_policy_completions_resume_on_connection_executor(fx);
         test_delayed_auth_and_quota_resume_buffered_pipeline(fx);
         test_idle_peer_waits_for_delayed_auth_then_explicit_eof_closes(fx);
+        test_auth_logs_redact_failed_attempt_and_buffered_retry(fx);
         test_auth_from_alias_case_normalized_accepted_at_data_end(fx);
         test_auth_from_alias_miss_rejected_at_data_end(fx);
         test_auth_from_alias_db_unavailable_fails_closed_at_data_end(fx);

@@ -280,8 +280,7 @@ std::string build_webmail_list_mail_attachments();
 
 std::string build_shard_lookup(const std::string& table_name,
                                 const std::string& email_column,
-                                const std::string& shard_column,
-                                const std::string& escaped_email);
+                                const std::string& shard_column);
 
 // ============================================================
 // 清理

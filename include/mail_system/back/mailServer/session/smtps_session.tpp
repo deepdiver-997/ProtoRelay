@@ -521,24 +521,43 @@ void SmtpsSession<ConnectionType>::reset_mail_state() {
     if (body_writer_) body_writer_->abort();
     body_writer_.reset();
     body_provider_.reset();
+    body_storage_shard_ = 0;
     body_requires_provider_ = body_requires_confirmed_publication_ = body_skip_unneeded_read_ = false;
     pipeline_trace_.reset();
     body_line_folder_.reset();
     submitting_mail_id_ = 0;
 
-    context_.mail_data.clear();
-    context_.header_buffer.clear();
-    context_.parsed_subject.clear();
-    context_.source_message_id.clear();
-    context_.text_body_buffer.clear();
-    context_.line_buffer.clear();
-    context_.body_limit_exceeded = false;
-    context_.streaming_enabled = false;
-    context_.multipart = false;
-    context_.boundary.clear();
-    context_.sender_address.clear();
-    context_.recipient_addresses.clear();
-    context_.streamed_attachments.clear();
+    // 只清本封状态；监听器、认证身份、EHLO 和认证分片随连接保留。
+    auto& c = context_;
+    c.sender_address.clear();
+    c.recipient_addresses.clear();
+    c.mail_data.clear();
+    c.header_buffer.clear();
+    c.header_parsed = false;
+    c.parsed_subject.clear();
+    c.source_message_id.clear();
+    c.text_body_buffer.clear();
+    c.line_buffer.clear();
+    c.text_body_size = c.buffered_body_size = 0;
+    c.body_limit_exceeded = false;
+    c.abort_reason.clear();
+    c.streaming_enabled = c.multipart = c.has_attachment = false;
+    c.boundary.clear();
+    c.current_part_headers.clear();
+    c.in_part_header = c.current_part_is_attachment = false;
+    c.current_part_encoding.clear();
+    c.current_part_mime.clear();
+    c.current_attachment_filename.clear();
+    c.current_attachment_path.clear();
+    c.base64_remainder.clear();
+    c.current_attachment_size = 0;
+    c.streamed_attachments.clear();
+    c.verification_run = c.spf_checked = false;
+    c.auth_results_header.clear();
+    c.spf_result.clear();
+    c.spf_reason.clear();
+    c.dkim_result.clear();
+    c.dmarc_result.clear();
 
     LOG_SESSION_DEBUG("Mail state reset");
 }
@@ -573,29 +592,66 @@ void SmtpsSession<ConnectionType>::finalize_attachment_from_context() {
     context_.base64_remainder.clear();
 }
 
+namespace {
+
+inline std::string_view smtp_line_content(std::string_view line) {
+    while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.remove_suffix(1);
+    return line;
+}
+
+inline std::string smtp_command_word(std::string_view line) {
+    const auto start = line.find_first_not_of(" \t\r\n\v\f");
+    if (start == std::string_view::npos) return {};
+    const auto end = line.find_first_of(" \t\r\n\v\f", start);
+    std::string word(line.substr(start, end - start));
+    std::transform(word.begin(), word.end(), word.begin(), [](unsigned char c) { return std::toupper(c); });
+    return word;
+}
+
+} // namespace
+
+template <typename ConnectionType>
+bool SmtpsSession<ConnectionType>::awaiting_auth_response() const {
+    const auto st = static_cast<SmtpsState>(state_.load(std::memory_order_acquire));
+    return st == SmtpsState::WAIT_AUTH_USERNAME || st == SmtpsState::WAIT_AUTH_PASSWORD ||
+           (st == SmtpsState::WAIT_AUTH && context_.plain_auth_expected);
+}
+
+template <typename ConnectionType>
+void SmtpsSession<ConnectionType>::trace_append_inbound(const std::string& data) {
+    using Base = pr::SessionBase<ConnectionType>;
+    if (awaiting_auth_response()) {
+        Base::trace_append_inbound("<AUTH response redacted>\r\n");
+    } else if (static_cast<SmtpsState>(state_.load(std::memory_order_acquire)) == SmtpsState::IN_MESSAGE) {
+        // DATA 的最后一块还可能夹带终止符之后的流水线命令。
+        Base::trace_append_inbound("<DATA chunk omitted: " + std::to_string(data.size()) + " bytes>\r\n");
+    } else {
+        const auto word = smtp_command_word(data);
+        if (word == "AUTH") {
+            Base::trace_append_inbound("AUTH <credentials redacted>\r\n");
+        } else if (word == "EHLO" || word == "HELO" || word == "MAIL" || word == "RCPT" ||
+                   word == "DATA" || word == "QUIT" || word == "STARTTLS" || word == "RSET") {
+            Base::trace_append_inbound(word + "\r\n");
+        } else if (!word.empty()) {
+            Base::trace_append_inbound("<unrecognized command redacted>\r\n");
+        }
+    }
+}
+
 template <typename ConnectionType>
 void SmtpsSession<ConnectionType>::parse_smtp_command(const std::string& data) {
-    std::string trimmed;
-
-    if (static_cast<SmtpsState>(state_.load(std::memory_order_acquire)) != SmtpsState::IN_MESSAGE) {
-        // extract_one_line 已返回一条完整命令（含 \n），直接 trim 即可
-        trimmed = algorithm::trim(data);
-
-        if (trimmed.empty()) {
-            // 空行 → EMPTY 事件（fsm 引擎分离，2026-10-26）：此前空行被重载成
-            // TIMEOUT 再靠 handle_timeout 的 handle_read("") 再解析分流。
-            next_event_ = SmtpsEvent::EMPTY;
-            last_command_args_.clear();
-            return;
-        }
-
-        LOG_SESSION_DEBUG("Handling data: {}", data);
-    } else {
-        trimmed = algorithm::trim(data);
-        LOG_SESSION_DEBUG("Handling data: {}", data);
+    const auto st = static_cast<SmtpsState>(state_.load(std::memory_order_acquire));
+    if (st != SmtpsState::IN_MESSAGE && awaiting_auth_response()) {
+        // AUTH 续行只剥去行结束符；空续行和带空格的 Base64 交给 AUTH handler 拒绝。
+        ignore_current_command_ = false;
+        next_event_ = SmtpsEvent::AUTH;
+        last_command_args_ = smtp_line_content(data);
+        LOG_SESSION_DEBUG("SMTP AUTH response received");
+        return;
     }
 
-    if (static_cast<SmtpsState>(state_.load(std::memory_order_acquire)) == SmtpsState::IN_MESSAGE) {
+    const auto trimmed = algorithm::trim(data);
+    if (st == SmtpsState::IN_MESSAGE) {
         // DATA 终结符检测/剥离先行：之后所有处理（multipart 引擎、正文落盘）
         // 一律基于剥离后的 write_chunk，终结符行与流水线残余命令不再进引擎。
         bool data_end_seen = (trimmed == ".") || (data.find("\r\n.\r\n") != std::string::npos);
@@ -630,6 +686,7 @@ void SmtpsSession<ConnectionType>::parse_smtp_command(const std::string& data) {
             if (std::string tail = body_line_folder_.flush(); !tail.empty()) {
                 append_body_data(tail.data(), tail.size());
             }
+            algorithm::finish_message_data(context_);
             finalize_attachment_from_context();
             next_event_ = SmtpsEvent::DATA_END;
             last_command_args_.clear();
@@ -653,47 +710,29 @@ void SmtpsSession<ConnectionType>::parse_smtp_command(const std::string& data) {
     }
 
     ignore_current_command_ = false;
-
-    auto st = static_cast<SmtpsState>(state_.load(std::memory_order_acquire));
-    if (st == SmtpsState::WAIT_AUTH_USERNAME || st == SmtpsState::WAIT_AUTH_PASSWORD ||
-        (st == SmtpsState::WAIT_AUTH && context_.plain_auth_expected)) {
-        next_event_ = SmtpsEvent::AUTH;
-        last_command_args_ = trimmed;
-        if (fsm_) {
-            LOG_SESSION_DEBUG("AUTH next_event_: {}", fsm_->get_event_name(next_event_));
-        }
+    if (trimmed.empty()) {
+        next_event_ = SmtpsEvent::EMPTY;
+        last_command_args_.clear();
         return;
     }
 
-    std::string command;
-    std::string args;
-    std::string upper_trimmed = trimmed;
-    std::transform(upper_trimmed.begin(), upper_trimmed.end(), upper_trimmed.begin(), ::toupper);
-
-    if (upper_trimmed.compare(0, 9, "MAIL FROM") == 0) {
-        command = "MAIL FROM";
-        args = trimmed.substr(4);
-    } else if (upper_trimmed.compare(0, 7, "RCPT TO") == 0) {
-        command = "RCPT TO";
-        args = trimmed.substr(4);
-    } else {
-        size_t space_pos = trimmed.find(' ');
-        if (space_pos != std::string::npos) {
-            command = trimmed.substr(0, space_pos);
-            args = trimmed.substr(space_pos + 1);
-        } else {
-            command = trimmed;
-        }
-        std::transform(command.begin(), command.end(), command.begin(), ::toupper);
+    std::string command = smtp_command_word(trimmed);
+    const auto sep = trimmed.find_first_of(" \t");
+    last_command_args_ = sep == std::string::npos ? std::string{} : trimmed.substr(sep + 1);
+    if (command == "MAIL" || command == "RCPT") {
+        std::string prefix = trimmed.substr(0, 9);
+        std::transform(prefix.begin(), prefix.end(), prefix.begin(), [](unsigned char c) { return std::toupper(c); });
+        if (prefix.compare(0, 9, "MAIL FROM") == 0) command = "MAIL FROM";
+        if (prefix.compare(0, 7, "RCPT TO") == 0) command = "RCPT TO";
     }
-
-    last_command_args_ = args;
-
-    LOG_SESSION_DEBUG("command: {}, args: {}", command, args);
 
     if (command == "EHLO" || command == "HELO") {
         next_event_ = SmtpsEvent::EHLO;
     } else if (command == "AUTH") {
+        const auto line = smtp_line_content(data);
+        const auto start = line.find_first_not_of(" \t\v\f");
+        const auto delim = line.find_first_of(" \t", start);
+        last_command_args_ = delim == std::string_view::npos ? std::string_view{} : line.substr(delim + 1);
         next_event_ = SmtpsEvent::AUTH;
     } else if (command == "MAIL FROM") {
         next_event_ = SmtpsEvent::MAIL_FROM;
@@ -705,9 +744,11 @@ void SmtpsSession<ConnectionType>::parse_smtp_command(const std::string& data) {
         next_event_ = SmtpsEvent::QUIT;
     } else if (command == "STARTTLS") {
         next_event_ = SmtpsEvent::STARTTLS;
+    } else if (command == "RSET") {
+        next_event_ = SmtpsEvent::RSET;
     } else {
         next_event_ = SmtpsEvent::ERROR;
-        last_command_args_ = "Unknown command: " + command;
+        last_command_args_.clear();
     }
 
     if (fsm_) {

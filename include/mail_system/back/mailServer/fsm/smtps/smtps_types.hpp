@@ -45,7 +45,8 @@ enum class SmtpsEvent {
     // handle_timeout 的 handle_read("") 再解析分流 —— 传输层现象不当事件用。
     // 现在空行直接发 EMPTY，全状态自环静默吞掉。
     EMPTY = 11,
-    COUNT = 12
+    RSET = 12,
+    COUNT = 13
 };
 
 // SMTPS 上下文
@@ -53,7 +54,14 @@ struct SmtpsContext {
     ListenerConfig listener_config;               // 当前连接所属监听器配置
     bool is_authenticated = false;               // AUTH 是否通过，决定后续命令是否允许
     bool plain_auth_expected = false;            // AUTH PLAIN 多步流程：等待客户端发送 base64 凭证
-    std::string client_username;                 // AUTH 登录名；MAIL FROM 缺省时作为发件人
+    std::string auth_login_username;             // LOGIN 挑战之间的候选身份
+    std::string client_username;                 // 已认证的登录名；MAIL FROM 缺省时作为发件人
+
+    void reset_auth_attempt() {
+        plain_auth_expected = false;
+        auth_login_username.clear();
+    }
+
     std::string sender_address;                  // MAIL FROM 解析出的地址
     std::vector<std::string> recipient_addresses;// RCPT TO 收件人列表
     std::string mail_data;                       // 旧逻辑保留：完整邮件字符串缓冲（非流式时）

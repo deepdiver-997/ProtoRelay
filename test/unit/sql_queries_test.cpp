@@ -352,10 +352,10 @@ void test_build_imap_copy() {
 
 void test_build_shard_lookup() {
     std::string sql = mail_system::db::sql::build_shard_lookup(
-        "user_shards", "email", "shard_id", "bob@example.com");
+        "user_shards", "email", "shard_id");
     check_contains("shard_table", sql, "FROM user_shards");
     check_contains("shard_col", sql, "SELECT shard_id");
-    check_contains("shard_email", sql, "email = 'bob@example.com'");
+    check_contains("shard_email", sql, "email = ?");
 }
 
 // ---- Cleanup ----

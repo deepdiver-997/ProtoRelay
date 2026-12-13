@@ -104,6 +104,8 @@ void TraditionalSmtpsFsm<ConnectionType>::register_handlers() {
         &TraditionalSmtpsFsm::handle_in_message_data);
     add(SmtpsState::IN_MESSAGE, SmtpsEvent::DATA_END,
         &TraditionalSmtpsFsm::handle_in_message_data_end);
+    for (auto state : smtp_rset_states)
+        add(state, SmtpsEvent::RSET, &TraditionalSmtpsFsm::handle_rset);
 
     for (int i = 1; i < static_cast<int>(SmtpsState::WAIT_QUIT) + 1; ++i)
         add(static_cast<SmtpsState>(i), SmtpsEvent::QUIT,
@@ -207,10 +209,90 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_starttls(
         });
 }
 
+namespace {
+
+inline std::optional<std::string> decode_smtp_auth_response(std::string_view response) {
+    if (response == "=") return std::string{};  // SASL 的零字节初始响应
+    if (response.empty() || response.size() > 4096 || response.size() % 4 != 0) return std::nullopt;
+    auto decoded = outbound::base64_decode(std::string(response));
+    if (decoded.empty() || outbound::base64_encode(
+            reinterpret_cast<const unsigned char*>(decoded.data()), decoded.size()) != response)
+        return std::nullopt;
+    return decoded;
+}
+
+inline bool valid_smtp_auth_user(std::string_view username) {
+    return !username.empty() && std::all_of(username.begin(), username.end(), [](unsigned char c) {
+        return c > 0x20 && c != 0x7f;
+    });
+}
+
+} // namespace
+
+template <typename ConnectionType>
+void TraditionalSmtpsFsm<ConnectionType>::reject_auth_response(
+    std::shared_ptr<pr::SessionBase<ConnectionType>> session, bool canceled)
+{
+    static_cast<SmtpsContext*>(session->get_context())->reset_auth_attempt();
+    engine_.reply_then_settle(session, canceled ? "501 5.7.0 Authentication canceled" :
+        "501 5.5.2 Invalid authentication response", SmtpsState::WAIT_AUTH);
+}
+
+template <typename ConnectionType>
+void TraditionalSmtpsFsm<ConnectionType>::verify_auth_attempt(
+    std::shared_ptr<pr::SessionBase<ConnectionType>> session,
+    std::string username, const std::string& password, const char* mechanism)
+{
+    auto* ctx = static_cast<SmtpsContext*>(session->get_context());
+    ctx->reset_auth_attempt();
+    if (username.find('@') == std::string::npos) {
+        auto cfg = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
+        username += "@" + cfg->system_domain;
+    }
+    // 验密回调前暂停读；成功才发布候选身份。失败留痕不包含客户端输入。
+    auto transition = std::make_shared<typename Engine::Transition>(
+        engine_.begin_transition(session, SmtpsState::WAIT_MAIL_FROM, "235 Authentication successful"));
+    auth_user_async(session, username, password,
+        [session, transition, username, mechanism](bool ok, int shard) mutable {
+            auto* c = static_cast<SmtpsContext*>(session->get_context());
+            if (ok) {
+                c->client_username = std::move(username);
+                c->is_authenticated = true;
+                c->shard_index = shard;
+                transition->finish(true);
+                return;
+            }
+            LOG_SMTP_WARN("SMTP auth failed: mechanism={} peer={}", mechanism, session->get_client_ip());
+            if (session->record_auth_failure_and_check()) { session->close_after_flush(); return; }
+            transition->finish(SmtpsState::WAIT_AUTH, "535 Authentication failed");
+        });
+}
+
+template <typename ConnectionType>
+void TraditionalSmtpsFsm<ConnectionType>::handle_plain_auth_response(
+    std::shared_ptr<pr::SessionBase<ConnectionType>> session, std::string_view response)
+{
+    const auto decoded = decode_smtp_auth_response(response);
+    if (decoded) {
+        const auto first = decoded->find('\0');
+        const auto second = first == std::string::npos ? first : decoded->find('\0', first + 1);
+        if (second != std::string::npos && second + 1 < decoded->size() &&
+            decoded->find('\0', second + 1) == std::string::npos) {
+            auto username = decoded->substr(first + 1, second - first - 1);
+            if (valid_smtp_auth_user(username)) {
+                verify_auth_attempt(session, std::move(username), decoded->substr(second + 1), "PLAIN");
+                return;
+            }
+        }
+    }
+    reject_auth_response(session, response == "*");
+}
+
 template <typename ConnectionType>
 void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_auth(
     std::shared_ptr<pr::SessionBase<ConnectionType>> session)
 {
+    const auto args = static_cast<SmtpsSession<ConnectionType>*>(session.get())->take_auth_input();
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     if (static_cast<SmtpsSession<ConnectionType>*>(session.get())->uses_batched_durable_spool()) {
         engine_.reply_then_settle(session, "502 AUTH disabled for this listener", SmtpsState::WAIT_AUTH);
@@ -218,104 +300,58 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_auth(
     }
 #endif
     auto* ctx = static_cast<SmtpsContext*>(session->get_context());
-    // 异步认证窗口由引擎 Transition 占据（pause 即刻生效，回调经包装的
-    // executor post 回连接线程）。成功出口 stash 的 WAIT_MAIL_FROM/235；
-    // 失败显式回 WAIT_AUTH/535；超限直接 close（转移不收口，POP3 同款）。
-    auto arm_auth = [this](std::shared_ptr<pr::SessionBase<ConnectionType>> s) {
-        return std::make_shared<typename Engine::Transition>(
-            engine_.begin_transition(s, SmtpsState::WAIT_MAIL_FROM,
-                                     "235 Authentication successful"));
-    };
-    auto on_auth_result = [](std::shared_ptr<pr::SessionBase<ConnectionType>> s,
-                             std::shared_ptr<typename Engine::Transition> transition,
-                             SmtpsContext* c, bool ok, int shard) {
-        if (ok) {
-            c->is_authenticated = true; c->shard_index = shard;
-            transition->finish(true);
-            return;
-        }
-        // AUTH 失败必须留痕：DEBUG 级在 Release 被编译掉，465 上的爆破/空转会话
-        // 在 info 日志里完全不可见（2026-10-29 例行检查结论）。只记账号名与来源，
-        // 不记原始 AUTH 行（含凭据，与 trace 脱敏策略一致）。
-        LOG_SMTP_WARN("SMTP auth failed: user={} peer={}",
-                      c->client_username.empty() ? "(unknown)" : c->client_username,
-                      s->get_client_ip());
-        if (s->record_auth_failure_and_check()) { s->close_after_flush(); return; }
-        transition->finish(SmtpsState::WAIT_AUTH, "535 Authentication failed");
-    };
-
-    // AUTH PLAIN step2
-    if (ctx->plain_auth_expected) {
-        ctx->plain_auth_expected = false;
-        std::string decoded = mail_system::outbound::base64_decode(session->get_last_command_args());
-        auto null1 = decoded.find('\0');
-        if (null1 != std::string::npos) {
-            auto null2 = decoded.find('\0', null1 + 1);
-            std::string username = decoded.substr(null1 + 1, null2 - null1 - 1);
-            std::string password = (null2 != std::string::npos) ? decoded.substr(null2 + 1) : "";
-            ctx->client_username = username;
-            if (username.find('@') == std::string::npos) {
-                auto cfg = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
-                username += "@" + cfg->system_domain;
-                ctx->client_username = username;
-            }
-            auto transition = arm_auth(session);
-            this->auth_user_async(session, username, password,
-                [session, ctx, transition, on_auth_result](bool ok, int shard) {
-                    on_auth_result(session, transition, ctx, ok, shard);
-                });
-            return;
-        }
-    }
-
-    // AUTH PLAIN 1-step
-    std::string upper_args = session->get_last_command_args();
-    std::transform(upper_args.begin(), upper_args.end(), upper_args.begin(), ::toupper);
-    if (upper_args.find("PLAIN") == 0) {
-        std::string token = session->get_last_command_args().length() > 6 ? session->get_last_command_args().substr(6) : "";
-        if (token.empty()) {
-            ctx->plain_auth_expected = true;
-            engine_.reply_then_settle(session, "334 ", SmtpsState::WAIT_AUTH);
-            return;
-        }
-        std::string decoded = mail_system::outbound::base64_decode(token);
-        auto null1 = decoded.find('\0');
-        if (null1 != std::string::npos) {
-            auto null2 = decoded.find('\0', null1 + 1);
-            std::string username = decoded.substr(null1 + 1, null2 - null1 - 1);
-            std::string password = (null2 != std::string::npos) ? decoded.substr(null2 + 1) : "";
-            ctx->client_username = username;
-            if (username.find('@') == std::string::npos) {
-                auto cfg = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
-                username += "@" + cfg->system_domain;
-                ctx->client_username = username;
-            }
-            auto transition = arm_auth(session);
-            this->auth_user_async(session, username, password,
-                [session, ctx, transition, on_auth_result](bool ok, int shard) {
-                    on_auth_result(session, transition, ctx, ok, shard);
-                });
-            return;
-        }
-        handle_wait_auth_auth_login(session);
+    if (ctx->is_authenticated) {
+        engine_.reply_then_settle(session, "503 5.5.1 Already authenticated", SmtpsState::WAIT_AUTH);
         return;
     }
-    handle_wait_auth_auth_login(session);
-}
+    if (ctx->plain_auth_expected) {
+        handle_plain_auth_response(session, args);
+        return;
+    }
 
-template <typename ConnectionType>
-void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_auth_login(
-    std::shared_ptr<pr::SessionBase<ConnectionType>> session)
-{
-    engine_.reply_then_settle(session, "334 VXNlcm5hbWU6", SmtpsState::WAIT_AUTH_USERNAME);
+    const auto start = args.find_first_not_of(" \t");
+    const auto end = args.find_first_of(" \t", start);
+    auto mechanism = start == std::string::npos ? std::string{} : args.substr(start, end - start);
+    std::transform(mechanism.begin(), mechanism.end(), mechanism.begin(),
+                   [](unsigned char c) { return std::toupper(c); });
+    const auto sep = args.find_first_not_of(" \t", end);
+    const auto response = sep == std::string::npos ? std::string_view{} : std::string_view(args).substr(sep);
+    if (mechanism == "PLAIN") {
+        if (response.empty()) {
+            ctx->plain_auth_expected = true;
+            engine_.reply_then_settle(session, "334 ", SmtpsState::WAIT_AUTH);
+        } else {
+            handle_plain_auth_response(session, response);
+        }
+    } else if (mechanism == "LOGIN") {
+        if (response.empty()) {
+            engine_.reply_then_settle(session, "334 VXNlcm5hbWU6", SmtpsState::WAIT_AUTH_USERNAME);
+        } else {
+            auto username = decode_smtp_auth_response(response);
+            if (!username || !valid_smtp_auth_user(*username)) {
+                reject_auth_response(session, response == "*");
+                return;
+            }
+            ctx->auth_login_username = std::move(*username);
+            engine_.reply_then_settle(session, "334 UGFzc3dvcmQ6", SmtpsState::WAIT_AUTH_PASSWORD);
+        }
+    } else {
+        ctx->reset_auth_attempt();
+        engine_.reply_then_settle(session, "504 5.5.4 Unrecognized authentication mechanism", SmtpsState::WAIT_AUTH);
+    }
 }
 
 template <typename ConnectionType>
 void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_username(
     std::shared_ptr<pr::SessionBase<ConnectionType>> session)
 {
-    std::string decoded = mail_system::outbound::base64_decode(session->get_last_command_args());
-    static_cast<SmtpsContext*>(session->get_context())->client_username = decoded;
+    const auto response = static_cast<SmtpsSession<ConnectionType>*>(session.get())->take_auth_input();
+    auto username = decode_smtp_auth_response(response);
+    if (!username || !valid_smtp_auth_user(*username)) {
+        reject_auth_response(session, response == "*");
+        return;
+    }
+    static_cast<SmtpsContext*>(session->get_context())->auth_login_username = std::move(*username);
     engine_.reply_then_settle(session, "334 UGFzc3dvcmQ6", SmtpsState::WAIT_AUTH_PASSWORD);
 }
 
@@ -323,33 +359,15 @@ template <typename ConnectionType>
 void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_password(
     std::shared_ptr<pr::SessionBase<ConnectionType>> session)
 {
-    std::string username = static_cast<SmtpsContext*>(session->get_context())->client_username;
-    std::string password = mail_system::outbound::base64_decode(session->get_last_command_args());
-    if (username.find('@') == std::string::npos) {
-        auto cfg = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
-        username += "@" + cfg->system_domain;
-        static_cast<SmtpsContext*>(session->get_context())->client_username = username;
+    auto* ctx = static_cast<SmtpsContext*>(session->get_context());
+    const auto response = static_cast<SmtpsSession<ConnectionType>*>(session.get())->take_auth_input();
+    const auto password = decode_smtp_auth_response(response);
+    if (!password || password->empty() || password->find('\0') != std::string::npos ||
+        ctx->auth_login_username.empty()) {
+        reject_auth_response(session, response == "*");
+        return;
     }
-    // 异步认证窗口由引擎 Transition 占据；出口语义同 handle_wait_auth_auth。
-    auto transition = std::make_shared<typename Engine::Transition>(
-        engine_.begin_transition(session, SmtpsState::WAIT_MAIL_FROM,
-                                 "235 Authentication successful"));
-    this->auth_user_async(session, username, password,
-        [session, transition](bool ok, int shard) {
-            auto* ctx = static_cast<SmtpsContext*>(session->get_context());
-            if (ok) {
-                ctx->is_authenticated = true; ctx->shard_index = shard;
-                transition->finish(true);
-            } else {
-                // 同 handle_wait_auth_auth：AUTH 失败留痕（只记账号名与来源）。
-                const std::string& uname = ctx->client_username;
-                LOG_SMTP_WARN("SMTP auth failed: user={} peer={}",
-                              uname.empty() ? "(unknown)" : uname,
-                              session->get_client_ip());
-                if (session->record_auth_failure_and_check()) { session->close_after_flush(); return; }
-                transition->finish(SmtpsState::WAIT_AUTH, "535 Authentication failed");
-            }
-        });
+    verify_auth_attempt(session, std::move(ctx->auth_login_username), *password, "LOGIN");
 }
 
 template <typename ConnectionType>
@@ -415,11 +433,11 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_mail_from(
             }
         }
 
+        // 新的有效信封替换上一事务，必须在保存本封 SPF 等状态之前清理。
+        static_cast<SmtpsSession<ConnectionType>*>(session.get())->discard_current_mail();
         ctx->sender_address = AccountPolicy::submission_sender(
             ctx->is_authenticated ? ctx->client_username : "",
             session->get_last_command_args().substr(addr_start + 1, addr_end - addr_start - 1));
-        ctx->recipient_addresses.clear();
-        ctx->spf_checked = false;
 
         // MAIL FROM 后续处理（SPF 检查 → 250 / 拒绝）抽成 proceed：
         // 认证账号要先过每日发信配额，通过后再进入 SPF 逻辑
@@ -467,9 +485,10 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_mail_from(
                     std::string reject;
                     if (spf.result == "fail" && spf_mode == "hard")
                         reject = "SPF hard-fail for " + sender;
-                    if (!reject.empty()) {
-                        transition->finish(SmtpsState::WAIT_AUTH,
-                                           "550 5.7.1 SPF verification failed: " + reject);
+                if (!reject.empty()) {
+                    static_cast<SmtpsSession<ConnectionType>*>(session.get())->discard_current_mail();
+                    transition->finish(SmtpsState::WAIT_AUTH,
+                                       "550 5.7.1 SPF verification failed: " + reject);
                     } else {
                         transition->finish(true);
                     }
@@ -483,6 +502,7 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_mail_from(
             this->check_send_quota_async(session, ctx->sender_address,
                 [this, session, transition, proceed](bool allowed) {
                     if (!allowed) {
+                        static_cast<SmtpsSession<ConnectionType>*>(session.get())->discard_current_mail();
                         transition->finish(SmtpsState::WAIT_AUTH,
                                            "550 5.7.0 Daily sending quota exceeded");
                         return;
@@ -503,6 +523,19 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_mail_from_mail_from(
     std::shared_ptr<pr::SessionBase<ConnectionType>> session)
 {
     handle_wait_auth_mail_from(session);
+}
+
+template <typename ConnectionType>
+void TraditionalSmtpsFsm<ConnectionType>::handle_rset(
+    std::shared_ptr<pr::SessionBase<ConnectionType>> session)
+{
+    const auto state = static_cast<SmtpsState>(session->get_current_state());
+    if (!algorithm::trim(session->get_last_command_args()).empty()) {
+        engine_.reply_then_settle(session, "501 5.5.2 RSET does not take arguments", state);
+        return;
+    }
+    static_cast<SmtpsSession<ConnectionType>*>(session.get())->discard_current_mail();
+    engine_.reply_then_settle(session, "250 2.0.0 Reset state", smtp_state_after_rset(state));
 }
 
 namespace {
@@ -1087,15 +1120,15 @@ template <typename ConnectionType>
 void TraditionalSmtpsFsm<ConnectionType>::handle_error(
     std::shared_ptr<pr::SessionBase<ConnectionType>> session)
 {
-    LOG_SMTP_DETAIL_WARN("SMTP error: state={} session->get_last_command_args()=[{}] stay={}",
+    LOG_SMTP_DETAIL_WARN("SMTP error: state={} stay={}",
         TraditionalSmtpsFsm<ConnectionType>::get_state_name(static_cast<SmtpsState>(session->get_current_state())),
-        session->get_last_command_args(), session->stay_times_);
+        session->stay_times_);
     session->stay_times_++;
     if (session->stay_times_ > 3) {
         session->close();
     } else {
         engine_.reply_then_settle(session,
-            "500 Error: " + session->get_last_command_args(),
+            "500 Error: Unrecognized command",
             static_cast<SmtpsState>(session->get_current_state()));
     }
 }
@@ -1139,7 +1172,8 @@ std::string TraditionalSmtpsFsm<ConnectionType>::get_event_name(SmtpsEvent event
         {SmtpsEvent::QUIT, "QUIT"},
         {SmtpsEvent::ERROR, "ERROR"},
         {SmtpsEvent::TIMEOUT, "TIMEOUT"},
-        {SmtpsEvent::EMPTY, "EMPTY"}
+        {SmtpsEvent::EMPTY, "EMPTY"},
+        {SmtpsEvent::RSET, "RSET"}
     };
     auto it = event_names.find(event);
     if (it != event_names.end()) {
