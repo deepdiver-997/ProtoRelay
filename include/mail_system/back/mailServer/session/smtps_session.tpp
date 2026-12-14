@@ -322,8 +322,20 @@ void SmtpsSession<ConnectionType>::async_submit_mail(
         if (cancel) cancel->store(true, std::memory_order_release);
         complete({outcome, mail_id, std::move(error)});
     };
+    if (inbound_ack_requires_queue(ack_mode) && !persistent_queue_) {
+        finish(Outcome::refused, "SMTP ACK policy requires an ordinary persistence queue");
+        return;
+    }
+    if (ack_mode == InboundAckMode::AFTER_MEMORY_ENQUEUE && body_requires_confirmed_publication_) {
+        finish(Outcome::refused, "mail body requires database publication before acknowledgement");
+        return;
+    }
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     if (durable_spool_) {
+        if (inbound_ack_requires_queue(ack_mode)) {
+            finish(Outcome::refused, "explicit SMTP ACK policies are not available with the experimental spool");
+            return;
+        }
         if (!async_submit_durable_spool(timeout, [finish](auto result) {
                 using Completion = persist_storage::SmtpSpoolCompletion;
                 if (result == Completion::durable) finish(Outcome::journaled);
@@ -350,17 +362,20 @@ void SmtpsSession<ConnectionType>::async_submit_mail(
         return;
     }
     LOG_SESSION_INFO("Submitted mail {} to persistent queue", mail_id);
-    if (!body_requires_confirmed_publication_ && ack_mode == InboundAckMode::AFTER_ENQUEUE) {
+    if (!body_requires_confirmed_publication_ && inbound_ack_on_enqueue(ack_mode)) {
         finish(Outcome::queued);
         return;
     }
     result.ticket.async_wait(this->get_connection().executor(), timeout,
-        [finish = std::move(finish), cancel = result.ticket.cancel_requested](persist_storage::PersistResult persisted) {
+        [ack_mode, finish = std::move(finish), cancel = result.ticket.cancel_requested](persist_storage::PersistResult persisted) {
             using Publication = persist_storage::PublishConfirmation;
             if (persisted.timed_out) finish(Outcome::timed_out, std::move(persisted.error), cancel);
             else if (persisted.publication == Publication::unknown) finish(Outcome::unknown, std::move(persisted.error));
             else if (persisted.status == persist_storage::PersistStatus::SUCCESS) {
-                finish(persisted.publication == Publication::confirmed ? Outcome::published : Outcome::without_database);
+                if (persisted.publication == Publication::confirmed) finish(Outcome::published);
+                else if (ack_mode == InboundAckMode::AFTER_DB_PUBLISH)
+                    finish(Outcome::failed, "database publication was not confirmed");
+                else finish(Outcome::without_database);
             } else finish(Outcome::failed, std::move(persisted.error));
         });
 }

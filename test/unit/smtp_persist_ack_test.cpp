@@ -4,12 +4,14 @@
 #undef NDEBUG
 #include <cassert>
 #include "mail_system/back/mailServer/smtps_server.h"
+#include "mail_system/back/db/null_db_pool.h"
 #include "mail_system/back/mailServer/fsm/smtps/traditional_smtps_fsm.tpp"
 #include "mail_system/back/mailServer/session/smtps_session.tpp"
 #include "framework/session_base.tpp"
 #include "framework/thread_pool/io_thread_pool.h"
 #include "framework/thread_pool/worker_thread_pool.h"
 #include "mail_system/back/router/static_shard_router.h"
+#include "mail_system/back/repository/persistence_repository.h"
 #include "mail_system/back/storage/local_file_storage_provider.h"
 #include "framework/storage/null_storage_provider.h"
 #include "mail_system/back/storage/mail_object_key_layout.h"
@@ -206,6 +208,135 @@ bool run(Scenario scenario) {
         assert(response == "451 Requested action aborted: local processing timeout\r\n" && !kept_body && accepted == 0);
     return true;
 }
+namespace {
+using Disposition = repository::PersistenceDisposition;
+using Transaction = repository::PersistenceTransaction;
+
+enum class QueueState { Ready, Stopped, Missing };
+
+void check_db_publish_rejects_null_pool() {
+    auto io = std::make_shared<pr::IOThreadPool>(1);
+    auto workers = std::make_shared<GatePool>();
+    auto router = std::make_shared<router::StaticShardRouter>(std::vector<std::pair<std::string,int>>{}, 0,
+        std::vector<std::shared_ptr<DBPool>>{std::make_shared<NullDBPool>()},
+        std::vector<std::shared_ptr<storage::IStorageProvider>>{});
+    ServerConfig cfg;
+    cfg.use_database = true;
+    cfg.inbound_ack_mode = InboundAckMode::AFTER_DB_PUBLISH;
+    bool rejected = false;
+    try {
+        TestServer server(cfg, io, workers, router);
+    } catch (const std::invalid_argument& error) {
+        rejected = std::string(error.what()).find("real database pool") != std::string::npos;
+    }
+    assert(rejected);
+}
+
+class AckRepository final : public repository::IPersistenceRepository {
+public:
+    AckRepository(Disposition disposition, Transaction transaction)
+        : disposition_(disposition), transaction_(transaction) {}
+
+    void persist_async(repository::PersistenceRequest request, Complete complete) override {
+        assert(request.message && !request.message->body_path.empty());
+        ++calls;
+        repository::PersistenceResult result;
+        result.disposition = disposition_;
+        result.transaction = transaction_;
+        if (transaction_ == Transaction::commit_uncertain) result.error = "unconfirmed COMMIT";
+        complete(std::move(result));
+    }
+    std::vector<repository::RecipientPersistenceResult> persist_recipient_copies(
+        const repository::PersistenceRequest&, int) override { return {}; }
+    repository::PersistenceEraseResult erase_metadata(
+        const repository::PersistenceEraseRequest&) override { return {}; }
+
+    std::atomic<unsigned> calls{0};
+
+private:
+    Disposition disposition_;
+    Transaction transaction_;
+};
+
+void check_ack_contract(InboundAckMode mode, QueueState queue_state, bool expect_success,
+                        Disposition disposition = Disposition::file_only,
+                        Transaction transaction = Transaction::not_started) {
+    const auto directory = test_support::temp_root() / ("smtp-ack-contract-" + std::to_string(getpid()));
+    auto io = std::make_shared<pr::IOThreadPool>(1); io->start();
+    auto workers = std::make_shared<GatePool>(); workers->start();
+    auto storage = std::make_shared<storage::LocalFileStorageProvider>(
+        (directory / "mail").string(), (directory / "att").string());
+    auto router = std::make_shared<router::StaticShardRouter>(std::vector<std::pair<std::string,int>>{}, 0,
+        std::vector<std::shared_ptr<DBPool>>{}, std::vector<std::shared_ptr<storage::IStorageProvider>>{storage});
+    auto repo = std::make_shared<AckRepository>(disposition, transaction);
+    std::shared_ptr<pq::PersistentQueue> queue;
+    if (queue_state != QueueState::Missing) {
+        queue = std::make_shared<pq::PersistentQueue>(router, workers, repo);
+        queue->set_pressure_config({100, 0, 0});
+        if (queue_state == QueueState::Stopped) queue->shutdown();
+    }
+
+    ServerConfig cfg; cfg.perf_mode = true; cfg.apply_perf_mode(); cfg.use_database = false;
+    cfg.inbound_ack_mode = InboundAckMode::AFTER_ENQUEUE;
+    cfg.inbound_persist_wait_timeout_ms = 5000;
+    cfg.log_to_file = false; cfg.log_to_console = false;
+    auto server = std::make_shared<TestServer>(cfg, io, workers, router);
+    server->m_persistentQueue = queue;
+    // Exercise the defensive runtime paths without asking startup to accept a fake DB or missing queue.
+    auto snapshot = std::make_shared<ServerConfig>(*std::atomic_load(&server->m_config));
+    snapshot->inbound_ack_mode = mode;
+    snapshot->use_database = mode == InboundAckMode::AFTER_MEMORY_ENQUEUE || mode == InboundAckMode::AFTER_DB_PUBLISH;
+    std::atomic_store(&server->m_config, snapshot);
+
+    auto fsm = std::make_shared<TraditionalSmtpsFsm<MockConnection>>(io, workers, queue, router);
+    auto connection = std::make_unique<MockConnection>();
+    auto* wire = connection.get();
+    wire->set_deferred_read(true);
+    auto session = std::make_shared<SmtpsSession<MockConnection>>(server.get(), std::move(connection), fsm);
+    auto* context = static_cast<SmtpsContext*>(session->get_context());
+    context->sender_address = "sender@test.local";
+    context->recipient_addresses = {"rcpt@test.local"};
+    session->set_current_state(static_cast<int>(SmtpsState::IN_MESSAGE));
+    session->create_mail_on_data_command();
+    session->parse_smtp_command("Subject: test\r\n\r\nhello\r\n.\r\n");
+    fsm->process_event(session, SmtpsEvent::DATA_END);
+    wire->pump_executor();
+
+    if (queue_state == QueueState::Ready) {
+        assert(workers->wait_held());
+        wire->pump_executor();
+        assert(queue->inflight_count() == 1 && repo->calls == 0);
+        if (mode == InboundAckMode::AFTER_MEMORY_ENQUEUE) {
+            assert(wire->written() == "250 OK\r\n");
+            assert(server->mails_accepted_total_.load() == 1);
+        } else {
+            assert(wire->written().empty());
+            assert(server->mails_accepted_total_.load() == 0);
+        }
+        workers->release();
+    }
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    do {
+        wire->pump_executor();
+        if (!wire->written().empty() && (!queue || queue->inflight_count() == 0)) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    } while (std::chrono::steady_clock::now() < deadline);
+    wire->pump_executor();
+    assert(!queue || queue->inflight_count() == 0);
+    assert(repo->calls == (queue_state == QueueState::Ready ? 1u : 0u));
+    const auto response = wire->written();
+    if (expect_success) assert(response == "250 OK\r\n");
+    else assert(response.compare(0, 4, "451 ") == 0 && response.find("250 OK") == std::string::npos);
+    assert(server->mails_accepted_total_.load() == (expect_success ? 1u : 0u));
+
+    finish_session(session);
+    if (queue) queue->shutdown();
+    workers->stop(); io->stop();
+    std::filesystem::remove_all(directory);
+}
+} // namespace
+
 int main() {
     if (!run(Scenario::Success)) return 1;
     assert(run(Scenario::Closed));
@@ -214,5 +345,17 @@ int main() {
     assert(run(Scenario::Refused));
     assert(run(Scenario::SplitReadFailure));
     assert(run(Scenario::SplitAfterEnqueue));
-    std::cout << "PASS: after_persist waits without blocking workers; split provider read failure rejects before ACK\n";
+    using Mode = InboundAckMode;
+    check_db_publish_rejects_null_pool();
+    check_ack_contract(Mode::AFTER_DB_PUBLISH, QueueState::Ready, true, Disposition::committed, Transaction::committed);
+    check_ack_contract(Mode::AFTER_DB_PUBLISH, QueueState::Ready, true, Disposition::deduplicated);
+    check_ack_contract(Mode::AFTER_DB_PUBLISH, QueueState::Ready, false, Disposition::file_only);
+    check_ack_contract(Mode::AFTER_DB_PUBLISH, QueueState::Ready, false, Disposition::failed, Transaction::commit_uncertain);
+    check_ack_contract(Mode::AFTER_MEMORY_ENQUEUE, QueueState::Ready, true);
+    check_ack_contract(Mode::AFTER_MEMORY_ENQUEUE, QueueState::Stopped, false);
+    check_ack_contract(Mode::AFTER_MEMORY_ENQUEUE, QueueState::Missing, false);
+    check_ack_contract(Mode::AFTER_DB_PUBLISH, QueueState::Missing, false);
+    check_ack_contract(Mode::AFTER_ENQUEUE, QueueState::Missing, true);
+    check_ack_contract(Mode::AFTER_PERSIST, QueueState::Missing, true);
+    std::cout << "PASS: legacy SMTP ACKs, split provider failure, and strict queue admission/DB publication\n";
 }

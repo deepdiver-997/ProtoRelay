@@ -34,6 +34,12 @@ bool MailServerBase::reload_config(const std::string& filename) {
     Config replacement = *current;
     try {
         if (!replacement.loadFromFile(filename) || !validate_reload_structure(replacement)) return false;
+        if (replacement.inbound_ack_mode != current->inbound_ack_mode &&
+            (inbound_ack_requires_queue(current->inbound_ack_mode) ||
+             inbound_ack_requires_queue(replacement.inbound_ack_mode))) {
+            LOG_SERVER_WARN("Config reload rejected: entering or leaving an explicit SMTP ACK mode requires restart");
+            return false;
+        }
         // A combined listener may have inherited the peer's explicit startup identity.
         if (!current->snowflake_identity_explicit) replacement.inherit_snowflake_identity(*current);
         if (replacement.snowflake_identity() != current->snowflake_identity()) {
@@ -51,15 +57,15 @@ bool MailServerBase::reload_config(const std::string& filename) {
         const auto& new_s3 = replacement.storage.s3;
         if (new_s3.split_smtp_attachments != old_s3.split_smtp_attachments ||
             new_s3.split_upload_concurrency != old_s3.split_upload_concurrency ||
-            (old_s3.split_smtp_attachments && replacement.inbound_ack_mode != InboundAckMode::AFTER_PERSIST)) {
-            LOG_SERVER_WARN("Config reload rejected: S3 split settings are startup-only and require after_persist");
+            (old_s3.split_smtp_attachments && !inbound_ack_waits_for_persistence(replacement.inbound_ack_mode))) {
+            LOG_SERVER_WARN("Config reload rejected: S3 split settings are startup-only and require after_persist or after_db_publish");
             return false;
         }
         if (replacement.storage.local_segment != current->storage.local_segment ||
             (current->storage.local_segment.write_smtp &&
-             (replacement.inbound_ack_mode != InboundAckMode::AFTER_PERSIST ||
+             (!inbound_ack_waits_for_persistence(replacement.inbound_ack_mode) ||
               replacement.external_delivery_enabled))) {
-            LOG_SERVER_WARN("Config reload rejected: local segment settings are startup-only and require after_persist without external delivery");
+            LOG_SERVER_WARN("Config reload rejected: local segment settings are startup-only and require after_persist or after_db_publish, without external delivery");
             return false;
         }
         if (replacement.storage.body_routing != current->storage.body_routing) {

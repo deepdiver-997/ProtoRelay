@@ -33,6 +33,7 @@ protected:
         std::unique_ptr<pr::SslConnection> conn, const ListenerConfig& lc) override;
 
 private:
+    void log_inbound_ack_policy();
     bool m_smtpDbExperiment = false;
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     std::shared_ptr<persist_storage::SmtpDurableSpool> m_durableSpool;
