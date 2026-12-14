@@ -210,6 +210,7 @@ void batch_count_and_publication_barriers() {
     file_sync.release();
     dir_sync.wait_until_entered();
     assert(committed_key(*first).empty() && provider.stats().file_syncs == 0);
+    assert(handoff.wait_for(0s) == std::future_status::timeout);
     assert(second_done.wait_for(0s) == std::future_status::timeout);
     dir_sync.release();
 
@@ -540,7 +541,9 @@ void shutdown_drains_and_releases_unsubmitted_buffers() {
     assert(read(*successor, committed_key(*b)) == "b");
 }
 
-void restart_after_interrupted_append(bool synced) {
+enum class RestartPoint { before_file_sync = 71, before_directory_sync = 72, after_commit = 73 };
+
+void restart_after_interrupted_append(RestartPoint stop) {
     TempRoot tmp;
     auto cfg = tmp.config();
     auto inner = std::make_shared<Inner>();
@@ -557,21 +560,35 @@ void restart_after_interrupted_append(bool synced) {
     assert(child >= 0);
     if (child == 0) {
         ::alarm(8);
+        IWriteStream* pending = nullptr;
+        bool file_synced = false;
         LocalSegmentIo injected;
-        if (!synced) injected.sync = [](int, bool directory) -> int {
-            ::_exit(directory ? 73 : 71);
+        injected.sync = [&](int fd, bool directory) -> int {
+            if (!pending || !committed_key(*pending).empty()) ::_exit(75);
+            if (directory) {
+                if (!file_synced) ::_exit(76);
+                if (stop == RestartPoint::before_directory_sync) ::_exit(static_cast<int>(stop));
+            } else if (stop == RestartPoint::before_file_sync) {
+                ::_exit(static_cast<int>(stop));
+            }
+            const auto result = ::fsync(fd);
+            if (!directory && result == 0) file_synced = true;
+            return result;
         };
         LocalSegmentProvider writer(inner, cfg, std::move(injected));
         if (!writer.ensure_ready(error)) ::_exit(74);
-        (void)commit(writer, 2, "not published to the database");
-        // End without destructor/close, after both syncs but before a locator
-        // would be made visible in MySQL. This is not a power-loss test.
-        ::_exit(synced ? 72 : 75);
+        auto stream = open(writer, 2);
+        pending = stream.get();
+        write(*stream, "not published to the database");
+        // Exit without destructor/close. Process restart preserves what is
+        // visible on this filesystem; it does not simulate power loss.
+        if (!stream->commit(error) || !is_local_segment_key(committed_key(*stream))) ::_exit(77);
+        ::_exit(stop == RestartPoint::after_commit ? static_cast<int>(stop) : 78);
     }
     int status = 0;
     pid_t waited;
     do { waited = ::waitpid(child, &status, 0); } while (waited == -1 && errno == EINTR);
-    assert(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == (synced ? 72 : 71));
+    assert(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == static_cast<int>(stop));
     const auto old_files = segment_files(tmp);
     assert(old_files.size() == 2);
     LocalSegmentProvider reopened(inner, cfg);
@@ -598,6 +615,7 @@ int main() {
     io_failure_invalidates_batch_and_retires_segment(Fault::file_sync);
     io_failure_invalidates_batch_and_retires_segment(Fault::directory_sync);
     shutdown_drains_and_releases_unsubmitted_buffers();
-    restart_after_interrupted_append(false);
-    restart_after_interrupted_append(true);
+    restart_after_interrupted_append(RestartPoint::before_file_sync);
+    restart_after_interrupted_append(RestartPoint::before_directory_sync);
+    restart_after_interrupted_append(RestartPoint::after_commit);
 }

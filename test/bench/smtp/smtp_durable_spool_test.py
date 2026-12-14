@@ -125,6 +125,14 @@ class MailRow(NamedTuple):
     body_key: str
 
 
+class Inbox(NamedTuple):
+    address: str
+    mailbox_id: int
+    user_id: int
+    uidvalidity: int
+    uidnext: int
+
+
 class Probe:
     def __init__(self, db, root, bin_dir, env, ports):
         self.db, self.root, self.bin_dir, self.env, self.ports = db, root, bin_dir, env, ports
@@ -194,20 +202,27 @@ class Case:
         self.root.mkdir()
         self.journal = self.root / 'journal'
         self.routed_journal = self.root / 'journal-routed' / 'routed-batch-v1'
-        self.recipient = f'durable-{recipient_label}@{DOMAIN}'
+        self.inbox = self.add_inbox(recipient_label)
+        self.recipient, self.mailbox, self.user, self.epoch, self.first_uid = self.inbox
+
+    def add_inbox(self, label):
+        require(re.fullmatch(r'[a-z0-9-]+', label), 'invalid isolated INBOX label')
+        address = f'durable-{label}@{DOMAIN}'
         sql(self.db, f"INSERT INTO users (mail_address,password,name) "
-                     f"VALUES ('{self.recipient}','{probe.imap_hash}','Durable spool fixture');",
+                     f"VALUES ('{address}','{self.probe.imap_hash}','Durable spool fixture');",
             label='recipient creation')
         inbox = sql(self.db, 'SELECT b.id,b.user_id,s.uidvalidity,s.uidnext FROM mailboxes b '
                              'JOIN users u ON u.id=b.user_id JOIN imap_mailbox_state s ON s.mailbox_id=b.id '
-                             f"WHERE b.box_type=1 AND b.is_system AND u.mail_address='{self.recipient}';")
-        require(len(inbox) == 1, 'expected one recipient INBOX with UID state')
-        self.mailbox, self.user, self.epoch, self.first_uid = map(int, inbox[0].split('\t'))
-        require(self.epoch > 0 and self.first_uid == 1, 'fresh INBOX has invalid UID state')
+                             f"WHERE b.box_type=1 AND b.is_system AND u.status=1 AND u.mail_address='{address}';")
+        require(len(inbox) == 1, 'expected one active local recipient INBOX with UID state')
+        result = Inbox(address, *map(int, inbox[0].split('\t')))
+        require(result.uidvalidity > 0 and result.uidnext == 1, 'fresh INBOX has invalid UID state')
+        return result
 
     @contextmanager
     def server(self, protocol, phase, *, spool=False, legacy_smtp=False, hold=None, recipients=None,
-               batch=None, connections=None, body_routing=None, expect_startup_failure=False):
+               batch=None, connections=None, body_routing=None, expect_startup_failure=False,
+               ack_mode='after_persist', require_auth=False, tls_files=None):
         if batch is None:
             require(recipients is None and connections is None, 'batch settings provided for a legacy profile')
         else:
@@ -220,6 +235,9 @@ class Case:
                                  and hold in ('before-publish', 'after-commit')), 'invalid crash guard')
         is_smtp = protocol == 'smtp'
         require(is_smtp or not spool, 'durable spool is SMTP-only')
+        require(ack_mode == 'after_persist' or (is_smtp and ack_mode == 'after_db_publish'),
+                'invalid isolated fixture ACK mode')
+        require(is_smtp or not (require_auth or tls_files), 'fixture submission settings are SMTP-only')
         require(not legacy_smtp or (is_smtp and not spool and body_routing is None),
                 'legacy storage is a stock SMTP-only profile')
         require(not (spool and body_routing is not None) or batch is not None,
@@ -229,11 +247,12 @@ class Case:
         name = f'{protocol}-{phase}'
         conf = {
             'address': LOOPBACK, 'system_name': name, 'system_domain': DOMAIN,
-            'listeners': [{'type': 'tcp', 'port': port, 'auth_policy': 'off', 'advertise_starttls': False}],
+            'listeners': [{'type': 'tcp', 'port': port, 'auth_policy': 'on' if require_auth else 'off',
+                           'advertise_starttls': tls_files is not None}],
             'use_database': True, 'db_config_file': str(self.probe.db_config),
             'io_thread_count': 2, 'worker_thread_count': 4, 'snowflake_worker_id': 2 if is_smtp else 20,
             'snowflake_datacenter_id': 0, 'perf_mode': is_smtp, 'metrics_enabled': False,
-            'inbound_ack_mode': 'after_persist', 'inbound_persist_wait_timeout_ms': 20000,
+            'inbound_ack_mode': ack_mode, 'inbound_persist_wait_timeout_ms': 20000,
             'inbound_mime_parse_limit_bytes': 0, 'persist_min_available_memory_mb': 0,
             'external_delivery_enabled': False, 'trusted_relay_networks': [], 'inbound_auth_policy': 'off',
             'inbound_spf_mode': 'off', 'inbound_dkim_mode': 'off', 'inbound_dmarc_mode': 'off',
@@ -243,6 +262,11 @@ class Case:
                         'local': {'mail_path': str(self.root / 'mail'),
                                   'attachment_path': str(self.root / 'attachments'), 'commit_mode': 'offload'}},
         }
+        if tls_files is not None:
+            cert, key = tls_files
+            require(all(path.resolve(strict=True).parent == self.root.resolve() for path in (cert, key)),
+                    'fixture TLS material must be in the private case directory')
+            conf.update(certFile=str(cert), keyFile=str(key))
         if body_routing is not None:
             # Keep the legacy single-file reader, but never enable a legacy segment writer.
             conf['storage']['body_routing'] = body_routing
@@ -412,37 +436,45 @@ class Case:
 
     def check_imap_inbox(self, rows, labels, *, exact=False):
         require(len(rows) == len(labels), 'IMAP verification needs one expected message per UID')
+        for raw, label in zip(self.read_imap_inbox(self.inbox, [row.uid for row in rows]), labels):
+            if exact:
+                require(raw == self.accepted_mime(label), f'IMAP MIME literal differs byte-for-byte for {label}')
+            mime = BytesParser(policy=policy.default).parsebytes(raw)
+            require(mime['Subject'] == self.subject(label) and mime['To'] == self.recipient and
+                    mime['From'] == SENDER and mime['Message-ID'] is None and
+                    mime.get_content_type() == 'text/plain' and not mime.is_multipart() and
+                    mime.get_payload(decode=True).rstrip(b'\r\n') == self.body(label).encode(),
+                    'IMAP MIME headers or body do not match the accepted DATA')
 
+    def read_imap_inbox(self, inbox, uids):
         def ok(reply, command):
             status, data = reply
             require(status == 'OK', f'IMAP {command} failed')
             return data
 
+        messages = []
         with imaplib.IMAP4(LOOPBACK, self.probe.ports['imap'], timeout=6) as imap:
-            ok(imap.login(self.recipient, self.probe.imap_password), 'LOGIN')
-            require(ok(imap.select('INBOX', readonly=True), 'EXAMINE') == [str(len(rows)).encode()],
+            try:
+                ok(imap.login(inbox.address, self.probe.imap_password), 'LOGIN')
+            except imaplib.IMAP4.error:
+                raise RuntimeError('IMAP LOGIN failed') from None
+            require(ok(imap.select('INBOX', readonly=True), 'EXAMINE') == [str(len(uids)).encode()],
                     'IMAP INBOX has the wrong number of messages')
-            require(imap.response('UIDVALIDITY')[1] == [str(self.epoch).encode()] and
-                    imap.response('UIDNEXT')[1] == [str(self.first_uid + len(rows)).encode()],
+            require(imap.response('UIDVALIDITY')[1] == [str(inbox.uidvalidity).encode()] and
+                    imap.response('UIDNEXT')[1] == [str(inbox.uidnext + len(uids)).encode()],
                     'IMAP reports a different UIDNEXT or UIDVALIDITY')
-            uid_bytes = [str(row.uid).encode() for row in rows]
+            uid_bytes = [str(uid).encode() for uid in uids]
             require(ok(imap.uid('SEARCH', None, 'ALL'), 'UID SEARCH') == [b' '.join(uid_bytes)],
                     'IMAP INBOX does not contain exactly the expected UIDs')
-            for uid, label in zip(uid_bytes, labels):
+            for uid in uid_bytes:
                 reply = ok(imap.uid('FETCH', uid.decode(), '(UID BODY.PEEK[])'), 'UID FETCH')
                 literals = [item for item in reply if isinstance(item, tuple)]
                 require(len(literals) == 1, 'IMAP FETCH did not return exactly one MIME literal')
                 header, raw = literals[0]
                 rest = b' '.join(part for part in reply if isinstance(part, bytes))
                 require(re.search(rb'\bUID ' + uid + rb'\b', header + b' ' + rest), 'IMAP FETCH UID mismatch')
-                if exact:
-                    require(raw == self.accepted_mime(label), f'IMAP MIME literal differs byte-for-byte for {label}')
-                mime = BytesParser(policy=policy.default).parsebytes(raw)
-                require(mime['Subject'] == self.subject(label) and mime['To'] == self.recipient and
-                        mime['From'] == SENDER and mime['Message-ID'] is None and
-                        mime.get_content_type() == 'text/plain' and not mime.is_multipart() and
-                        mime.get_payload(decode=True).rstrip(b'\r\n') == self.body(label).encode(),
-                        'IMAP MIME headers or body do not match the accepted DATA')
+                messages.append(raw)
+        return messages
 
 
 def smtp_expect(reply, code, stage):
@@ -651,7 +683,7 @@ def check_mixed(probe):
 
 
 @contextmanager
-def isolated_probe(bin_dir, *, extra_binaries=(), pop3=False):
+def isolated_probe(bin_dir, *, extra_binaries=(), pop3=False, smtp_sink=False):
     agent = agent_settings()
     for key in ('AGENT_DB', 'AGENT_TMP_ROOT', 'AGENT_PORT_BASE'):
         require(os.environ.get(key, agent[key]) == agent[key], f'{key} does not match this worktree assignment')
@@ -671,6 +703,8 @@ def isolated_probe(bin_dir, *, extra_binaries=(), pop3=False):
     ports = {'smtp': base + 36, 'imap': base + 37, 'mysql': base + 95}
     if pop3:
         ports['pop3'] = base + 38
+    if smtp_sink:
+        ports['smtp_sink'] = base + 39
     lock_flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW
     with os.fdopen(os.open(scratch / '.local-segment-bench.lock', lock_flags, 0o600), 'r+') as lock:
         try:

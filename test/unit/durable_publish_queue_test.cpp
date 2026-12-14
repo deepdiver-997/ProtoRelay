@@ -17,6 +17,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 #include <sys/wait.h>
@@ -29,6 +30,8 @@ namespace {
 namespace fs = std::filesystem;
 constexpr auto unlimited_bytes = std::numeric_limits<std::size_t>::max();
 constexpr auto nonce = "0123456789abcdef0123456789abcdef";
+// One default record fits in a segment, but two do not.
+constexpr DurablePublishQueueOptions rolling_options{128, 1024, 16};
 
 template <typename Exception = std::exception, typename Fn>
 void expect_throws(Fn fn) {
@@ -334,7 +337,161 @@ void injected_sync_failure(DurablePublishSync failure_at, StateMutation mutation
     expect_range(recovered.append_batch({a}), status.written_through + 1, status.written_through + 1);
 }
 
-void tail_truncation_and_confirmed_corruption() {
+enum class InterruptedUpdate { rotation, hole_closure };
+enum class SurvivingState { old_snapshot, new_snapshot };
+
+void interrupted_state_replacement(InterruptedUpdate update, SurvivingState survives) {
+    const test_support::TestTempRoot tmp;
+    const auto state = tmp.path() / "publish.state";
+    const auto state_tmp = tmp.path() / "publish.state.tmp";
+    const auto a = record(10), b = record(20), c = record(30), d = record(40);
+    const auto first = segment_path(tmp.path(), 1), second = segment_path(tmp.path(), 2);
+    const auto rotated = segment_path(tmp.path(), 4);
+    const bool rotation = update == InterruptedUpdate::rotation;
+    const bool use_old = survives == SurvivingState::old_snapshot;
+    std::string old_state, new_state;
+    bool replacing = false;
+    DurablePublishIo io;
+    io.sync = [&](int fd, DurablePublishSync point) {
+        if (point == DurablePublishSync::state_file && !old_state.empty()) replacing = true;
+        if (replacing && point == DurablePublishSync::directory) {
+            assert(!fs::exists(state_tmp)); // rename happened, directory fsync did not
+            new_state = read_file(state);
+            assert(new_state != old_state);
+            errno = EIO;
+            return -1;
+        }
+        return ::fsync(fd);
+    };
+    {
+        DurablePublishQueue owner(tmp.path(), rolling_options, io);
+        expect_range(owner.append_batch({a}), 1, 1);
+        expect_range(owner.append_batch({b}), 2, 2);
+        expect_range(owner.append_batch({c}), 3, 3);
+        assert(owner.confirm_published({2}) == 0); // a hole prevents reclaiming either sealed segment
+        old_state = read_file(state);
+        expect_throws<std::system_error>([&] {
+            if (rotation) owner.append_batch({d});
+            else owner.confirm_published({1});
+        });
+        assert(!new_state.empty() && owner.status().poisoned);
+        expect_throws([&] { owner.reclaim_published_segments(); });
+        assert(fs::exists(first) && fs::exists(second) && fs::exists(rotated) == rotation);
+    }
+    // Choose the authoritative snapshot explicitly; reopening in this process
+    // would always see the rename and would not exercise the old-state outcome.
+    if (use_old) write_file(state, old_state);
+    if (!rotation && !use_old) {
+        // Even with no cleanup to do, recovery must sync the newly visible
+        // checkpoint before it can expose an owner capable of reclaiming.
+        bool attempted_sync = false;
+        DurablePublishIo recovery_io;
+        recovery_io.sync = [&](int fd, DurablePublishSync point) {
+            if (point != DurablePublishSync::directory) return ::fsync(fd);
+            attempted_sync = true;
+            errno = EIO;
+            return -1;
+        };
+        expect_throws<std::system_error>([&] { DurablePublishQueue rejected(tmp.path(), rolling_options, recovery_io); });
+        assert(attempted_sync && read_file(state) == new_state);
+        assert(fs::exists(first) && fs::exists(second));
+    }
+
+    DurablePublishQueue recovered(tmp.path(), rolling_options);
+    const auto written = rotation && !use_old ? 4u : 3u;
+    const bool has_hole = rotation || use_old;
+    expect_boundary(recovered, written, has_hole ? 0 : 2);
+    assert(!recovered.status().poisoned && fs::exists(rotated) == (written == 4));
+    assert(read_file(state) == (use_old ? old_state : new_state));
+    if (has_hole) {
+        const auto expected = written == 4 ? std::vector<uint64_t>{1, 3, 4} : std::vector<uint64_t>{1, 3};
+        assert(recovered.pending_sequences(10, unlimited_bytes) == expected);
+        expect_entries(recovered.read_pending(1, unlimited_bytes), 1, {a});
+        assert(recovered.reclaim_published_segments() == 0);
+        assert(recovered.confirm_published({1}) == 2); // sequence 2's sparse bit survived
+    }
+    assert(recovered.reclaim_published_segments() == 2);
+    assert(!fs::exists(first) && !fs::exists(second));
+    assert(fs::exists(segment_path(tmp.path(), 3)) && recovered.reclaim_published_segments() == 0);
+    const auto expected = written == 4 ? std::vector<DurablePublishRecord>{c, d} : std::vector<DurablePublishRecord>{c};
+    expect_entries(recovered.read_pending(10, unlimited_bytes), 3, expected);
+    expect_range(recovered.append_batch({record(50)}), written + 1, written + 1);
+}
+
+void torn_authoritative_files_are_not_recovered_as_uncommitted_data() {
+    const test_support::TestTempRoot tmp;
+    const auto state = tmp.path() / "publish.state", state_tmp = tmp.path() / "publish.state.tmp";
+    const auto sealed = segment_path(tmp.path(), 1), active = segment_path(tmp.path(), 2);
+    const auto orphan = segment_path(tmp.path(), 3);
+    const auto a = record(10), b = record(20);
+    {
+        DurablePublishQueue queue(tmp.path(), rolling_options);
+        expect_range(queue.append_batch({a}), 1, 1);
+        expect_range(queue.append_batch({b}), 2, 2);
+    }
+    const auto original_state = read_file(state);
+    write_file(state_tmp, original_state); // a valid non-authoritative snapshot is not a fallback
+    write_file(orphan, "uncommitted segment");
+    const std::map<fs::path, std::string> image{{state, original_state}, {state_tmp, original_state},
+        {sealed, read_file(sealed)}, {active, read_file(active)}, {orphan, read_file(orphan)}};
+    for (const auto& torn : {state, sealed, active}) {
+        const auto& bytes = image.at(torn);
+        const auto truncated = bytes.substr(0, bytes.size() - 1);
+        write_file(torn, truncated);
+        expect_throws([&] { DurablePublishQueue rejected(tmp.path(), rolling_options); });
+        for (const auto& [path, original] : image) assert(read_file(path) == (path == torn ? truncated : original));
+        write_file(torn, bytes);
+    }
+    DurablePublishQueue recovered(tmp.path(), rolling_options);
+    expect_entries(recovered.read_pending(10, unlimited_bytes), 1, {a, b});
+    assert(!fs::exists(orphan));
+}
+
+void reclaim_directory_sync_failure_recovers_partial_unlinks() {
+    const test_support::TestTempRoot tmp;
+    const auto first = segment_path(tmp.path(), 1), second = segment_path(tmp.path(), 2);
+    const auto third = segment_path(tmp.path(), 3), fourth = segment_path(tmp.path(), 4);
+    const auto state = tmp.path() / "publish.state";
+    const auto a = record(10), b = record(20), c = record(30), d = record(40);
+    std::string second_bytes, checkpoint;
+    bool reclaiming = false, failed = false;
+    DurablePublishIo io;
+    io.sync = [&](int fd, DurablePublishSync point) {
+        if (reclaiming && point == DurablePublishSync::directory) {
+            assert(!fs::exists(first) && !fs::exists(second));
+            assert(fs::exists(third) && fs::exists(fourth));
+            failed = true;
+            errno = EIO;
+            return -1;
+        }
+        return ::fsync(fd);
+    };
+    {
+        DurablePublishQueue owner(tmp.path(), rolling_options, io);
+        expect_range(owner.append_batch({a}), 1, 1);
+        expect_range(owner.append_batch({b}), 2, 2);
+        expect_range(owner.append_batch({c}), 3, 3);
+        expect_range(owner.append_batch({d}), 4, 4);
+        assert(owner.confirm_published({1, 2, 4}) == 2);
+        second_bytes = read_file(second);
+        checkpoint = read_file(state);
+        reclaiming = true;
+        expect_throws<std::system_error>([&] { owner.reclaim_published_segments(); });
+        assert(failed && owner.status().poisoned && read_file(state) == checkpoint);
+        expect_throws([&] { owner.read_pending(10, unlimited_bytes); });
+        expect_throws([&] { owner.reclaim_published_segments(); });
+    }
+    write_file(second, second_bytes); // model only the first unlink surviving
+    DurablePublishQueue recovered(tmp.path(), rolling_options);
+    expect_boundary(recovered, 4, 2);
+    assert(!recovered.status().poisoned && recovered.status().segments == 3);
+    expect_entries(recovered.read_pending(10, unlimited_bytes), 3, {c});
+    assert(recovered.reclaim_published_segments() == 1);
+    assert(!fs::exists(first) && !fs::exists(second) && fs::exists(third) && fs::exists(fourth));
+    expect_range(recovered.append_batch({record(50)}), 5, 5);
+}
+
+void tail_truncation_failure_and_confirmed_corruption() {
     const test_support::TestTempRoot tmp;
     const auto log = segment_path(tmp.path(), 1);
     const auto a = record(10), b = record(20);
@@ -343,10 +500,24 @@ void tail_truncation_and_confirmed_corruption() {
         expect_range(queue.append_batch({a, b}), 1, 2);
         queue.checkpoint_published(1);
     }
+    const auto state = tmp.path() / "publish.state";
+    const auto authoritative = read_file(state);
     auto confirmed = read_file(log);
     assert(!confirmed.empty());
-    write_file(log, "unconfirmed junk", std::ios::app);
-    assert(fs::file_size(log) > confirmed.size());
+    constexpr auto tail = "unconfirmed junk";
+    write_file(log, tail, std::ios::app);
+    bool failed = false;
+    DurablePublishIo io;
+    io.sync = [&](int fd, DurablePublishSync point) {
+        if (point != DurablePublishSync::segment) return ::fsync(fd);
+        assert(read_file(log) == confirmed); // truncation happened, but its sync fails
+        failed = true;
+        errno = EIO;
+        return -1;
+    };
+    expect_throws<std::system_error>([&] { DurablePublishQueue rejected(tmp.path(), {}, io); });
+    assert(failed && read_file(state) == authoritative);
+    write_file(log, tail, std::ios::app); // model the truncation not surviving
     {
         DurablePublishQueue queue(tmp.path());
         expect_boundary(queue, 2, 1);
@@ -601,7 +772,13 @@ int main() {
     injected_sync_failure(DurablePublishSync::directory, StateMutation::checkpoint);
     injected_sync_failure(DurablePublishSync::state_file, StateMutation::sparse);
     injected_sync_failure(DurablePublishSync::directory, StateMutation::sparse);
-    tail_truncation_and_confirmed_corruption();
+    for (const auto survives : {SurvivingState::old_snapshot, SurvivingState::new_snapshot}) {
+        interrupted_state_replacement(InterruptedUpdate::rotation, survives);
+        interrupted_state_replacement(InterruptedUpdate::hole_closure, survives);
+    }
+    torn_authoritative_files_are_not_recovered_as_uncommitted_data();
+    reclaim_directory_sync_failure_recovers_partial_unlinks();
+    tail_truncation_failure_and_confirmed_corruption();
     new_segment_directory_barrier_precedes_state();
     missing_unpublished_segment_is_not_a_gap_to_skip();
     sparse_confirmations_replay_only_holes();
