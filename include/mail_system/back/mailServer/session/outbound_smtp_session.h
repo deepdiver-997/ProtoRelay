@@ -14,7 +14,7 @@ namespace mail_system::outbound {
 // SMTP 协议和连接状态由 ClientSession 唯一实现，不再继承服务端 SessionBase。
 class OutboundSmtpSession : public std::enable_shared_from_this<OutboundSmtpSession> {
 public:
-    using CompletionCb = std::function<void(uint64_t, smtp::Result)>;
+    using CompletionCb = std::function<void(std::optional<OutboxLease>, smtp::Result)>;
     using WorkerPost = std::function<void(std::function<void()>)>;
     OutboundSmtpSession(smtp::TransportProvider transports, std::shared_ptr<pr::net::IExecutor> executor,
                         WorkerPost worker_post,

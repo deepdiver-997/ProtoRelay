@@ -40,6 +40,7 @@ void handle_part_header_parsed(SmtpsContext& ctx);
 void handle_multipart_line(SmtpsContext& ctx, const std::string& line);
 
 void process_message_data(SmtpsContext& ctx, const std::string& data);
+void finish_message_data(SmtpsContext& ctx);
 
 void cleanup_streamed_attachments(SmtpsContext& ctx);
 

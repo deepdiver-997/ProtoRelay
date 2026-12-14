@@ -29,6 +29,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 
 namespace mail_system {
 
@@ -64,6 +65,7 @@ public:
     static void start_after_starttls(std::shared_ptr<SmtpsSession> self);
 
     void handle_read(const std::string& data) override;
+    void trace_append_inbound(const std::string& data) override;
     void process_read() override;
     bool has_buffered_input() const override;
     std::string extract_one_line() override;
@@ -76,6 +78,7 @@ public:
     int get_current_state() const override;
     int get_next_event() const override;
     std::string get_last_command_args() const override;
+    std::string take_auth_input() { return std::exchange(last_command_args_, {}); }
 
     // ── Mail 实体管理（已从 pr::SessionBase 下放到此）──────────────
     mail* get_mail() { return mail_.get(); }
@@ -111,6 +114,7 @@ public:
     void parse_smtp_command(const std::string& data);
 
 private:
+    bool awaiting_auth_response() const;
     void handle_write_failure();
     void finalize_submission_metadata();
     void transfer_mail_ownership_to_outbound();

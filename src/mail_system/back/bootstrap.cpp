@@ -129,7 +129,7 @@ bool routed_smtp_write_config_is_safe(const ServerConfig& config) {
     return config.use_database && config.db_pool_config.achieve == "mysql" && router.shard_count == 1 &&
            (router.shards.empty() || (router.shards.front().storage_root.empty() &&
                                       router.shards.front().db_config_file.empty())) &&
-           config.inbound_ack_mode == InboundAckMode::AFTER_PERSIST &&
+           inbound_ack_waits_for_persistence(config.inbound_ack_mode) &&
            !config.external_delivery_enabled && config.trusted_relay_networks.empty() &&
            !config.storage.local_segment.write_smtp && !config.storage.s3.split_smtp_attachments;
 }
@@ -180,7 +180,7 @@ void validate_body_routing(const ServerConfig& config, const std::string& write_
     const auto& routing = *config.storage.body_routing;
     routing.validate();
     if (!write_source.empty() && !routed_smtp_write_config_is_safe(config))
-        throw std::invalid_argument("Routed SMTP writes require after_persist, one main MySQL shard without overrides, "
+        throw std::invalid_argument("Routed SMTP writes require after_persist or after_db_publish, one main MySQL shard without overrides, "
                                     "and no external delivery, trusted relay, or legacy experimental writes");
     for (const auto& source : routing.sources) {
         if (source.kind == storage::MailBodySourceKind::local_segment) {
@@ -313,9 +313,9 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
                                         !router.shards.front().db_config_file.empty()))) {
             throw std::invalid_argument("Local segments require local storage and a single main MySQL shard without overrides");
         }
-        if (segment.write_smtp && (config.inbound_ack_mode != InboundAckMode::AFTER_PERSIST ||
+        if (segment.write_smtp && (!inbound_ack_waits_for_persistence(config.inbound_ack_mode) ||
                                    config.external_delivery_enabled || segment.max_segment_bytes < (16ULL << 20))) {
-            throw std::invalid_argument("Local segment SMTP writes require after_persist, external delivery disabled, and segments of at least 16 MiB");
+            throw std::invalid_argument("Local segment SMTP writes require after_persist or after_db_publish, external delivery disabled, and segments of at least 16 MiB");
         }
         // The regular provider can create its own paths. Check before doing so:
         // segment startup only synchronizes the new root's immediate parent.
@@ -394,10 +394,10 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
         const auto& router = config.router_config;
         if (config.storage.provider != "s3" || !main_db_pool ||
             config.db_pool_config.achieve != "mysql" ||
-            config.inbound_ack_mode != InboundAckMode::AFTER_PERSIST || router.shard_count != 1 ||
+            !inbound_ack_waits_for_persistence(config.inbound_ack_mode) || router.shard_count != 1 ||
             (!router.shards.empty() && (!router.shards.front().storage_root.empty() ||
                                         !router.shards.front().db_config_file.empty()))) {
-            throw std::invalid_argument("S3 SMTP split writes require S3, a main MySQL DB, after_persist, and a single shard without overrides");
+            throw std::invalid_argument("S3 SMTP split writes require S3, a main MySQL DB, after_persist or after_db_publish, and a single shard without overrides");
         }
     }
     if (!main_db_pool) {

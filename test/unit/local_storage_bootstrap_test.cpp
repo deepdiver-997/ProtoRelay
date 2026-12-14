@@ -363,6 +363,11 @@ void routed_registry_and_markers() {
     unsafe = approved;
     unsafe.inbound_ack_mode = mail_system::InboundAckMode::AFTER_ENQUEUE;
     expect_write_rejection(unsafe);
+    unsafe.inbound_ack_mode = mail_system::InboundAckMode::AFTER_MEMORY_ENQUEUE;
+    expect_write_rejection(unsafe);
+    auto strict_db = approved;
+    strict_db.inbound_ack_mode = mail_system::InboundAckMode::AFTER_DB_PUBLISH;
+    assert(bootstrap::routed_smtp_write_config_is_safe(strict_db));
     unsafe = approved;
     unsafe.router_config.shard_count = 2;
     expect_write_rejection(unsafe);
@@ -378,6 +383,38 @@ void routed_registry_and_markers() {
     unsafe = approved;
     unsafe.storage.s3.split_smtp_attachments = true;
     expect_write_rejection(unsafe);
+}
+
+void explicit_smtp_ack_requires_restart() {
+    using mail_system::InboundAckMode;
+    auto config = configuration("smtp-ack-reload");
+    bootstrap::ShutdownScope shutdown;
+    auto resources = bootstrap::assemble(config);
+    shutdown.add_resources(resources);
+    auto strict = config;
+    strict.use_database = true;
+    strict.inbound_ack_mode = InboundAckMode::AFTER_DB_PUBLISH;
+    const auto path = test_support::temp_path("smtp-ack-reload.json");
+    const auto db = test_support::temp_path("smtp-ack-reload-db.json");
+    std::ofstream(db) << "{}";
+    auto write = [&](const char* mode, bool use_db) {
+        std::ofstream(path) << json{{"inbound_ack_mode", mode}, {"use_database", use_db}, {"db_config_file", db}};
+    };
+    TestServer legacy(config, resources.io_pool, resources.worker_pool, resources.shard_router);
+    write("after_enqueue", false);
+    assert(legacy.reload_config(path));
+    const auto legacy_snapshot = legacy.config_snapshot();
+    for (auto* mode : {"after_memory_enqueue", "after_db_publish"}) {
+        write(mode, true);
+        assert(!legacy.reload_config(path));
+        assert(legacy.config_snapshot() == legacy_snapshot);
+    }
+    // Test the snapshot gate in isolation, without starting a strict SMTP listener.
+    TestServer configured_strict(strict, resources.io_pool, resources.worker_pool, resources.shard_router);
+    const auto strict_snapshot = configured_strict.config_snapshot();
+    write("after_persist", true);
+    assert(!configured_strict.reload_config(path));
+    assert(configured_strict.config_snapshot() == strict_snapshot);
 }
 
 void routed_segment_reader_does_not_lock() {
@@ -566,6 +603,7 @@ int main() {
     reload_preserves_snowflake_identity();
     routed_config_parsing();
     routed_registry_and_markers();
+    explicit_smtp_ack_requires_restart();
     routed_segment_reader_does_not_lock();
     routed_reload_is_startup_only();
     metrics_are_per_exporter_and_deduplicated();

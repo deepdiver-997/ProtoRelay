@@ -296,6 +296,44 @@ int main() {
                     !config.snowflake_identity_explicit, "omitting both fields restores the file's default");
     }
 
+    // Explicit ACK policies round-trip without changing the legacy defaults.
+    {
+        using mail_system::InboundAckMode;
+        using nlohmann::json;
+        constexpr const char* ack = "inbound_ack_mode";
+        const auto path = test_support::temp_path("smtp-ack-config.json");
+        const auto db = test_support::temp_path("smtp-ack-db-config.json");
+        std::ofstream(db) << "{}";
+        auto load = [&](mail_system::ServerConfig& config, const json& value) {
+            { std::ofstream output(path); output << value; }
+            try { return config.loadFromFile(path); }
+            catch (const std::exception&) { return false; }
+        };
+        mail_system::ServerConfig config;
+        expect_true(load(config, json::object()) && config.inbound_ack_mode == InboundAckMode::AFTER_PERSIST,
+                    "omitted ACK mode preserves the legacy default");
+        expect_true(load(config, {{ack, "after_enqueue"}}) && config.inbound_ack_mode == InboundAckMode::AFTER_ENQUEUE,
+                    "legacy enqueue still parses without a database");
+        const std::pair<const char*, InboundAckMode> modes[] = {
+            {"after_memory_enqueue", InboundAckMode::AFTER_MEMORY_ENQUEUE},
+            {"after_db_publish", InboundAckMode::AFTER_DB_PUBLISH},
+        };
+        for (auto [name, mode] : modes) {
+            expect_true(!load(config, {{ack, name}, {"use_database", false}}), "explicit ACK requires a queue");
+            expect_true(load(config, {{ack, name}, {"use_database", true}, {"db_config_file", db}}) &&
+                        config.inbound_ack_mode == mode &&
+                        std::string(mail_system::inbound_ack_mode_to_string(mode)) == name,
+                        "explicit ACK policy round-trips");
+            expect_true(load(config, {{"db_config_file", db}}) && config.inbound_ack_mode == mode,
+                        "omitting ACK mode on reload retains the explicit policy");
+        }
+        for (const auto& value : {json("after_body_commit"), json("after_durable_spool"),
+                                  json("after_db_publsh"), json(""), json(false), json(nullptr)}) {
+            expect_true(!load(config, {{ack, value}, {"use_database", true}, {"db_config_file", db}}),
+                        "unavailable or misspelled ACK configuration is rejected");
+        }
+    }
+
     std::printf("  pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

@@ -55,10 +55,9 @@ int TableShardRouter::route(const std::string& email) {
         return -1;
     }
 
-    std::string sql = db::sql::build_shard_lookup(m_table_name, m_email_column, m_shard_column,
-                                                    (*conn)->escape_string(key));
-
-    auto result = (*conn)->query(sql);
+    // 路由也会收到未验证的 AUTH 候选身份；不把候选值拼入可记录的 SQL。
+    const auto sql = db::sql::build_shard_lookup(m_table_name, m_email_column, m_shard_column);
+    auto result = (*conn)->query(sql, {key});
     if (result && result->get_row_count() > 0) {
         try {
             shard = std::stoi(result->get_value(0, m_shard_column));
@@ -66,8 +65,8 @@ int TableShardRouter::route(const std::string& email) {
                 m_cache.put(key, shard);
                 return shard;
             }
-        } catch (const std::exception& e) {
-            LOG_SERVER_ERROR("TableShardRouter: failed to parse shard_id for {}: {}", key, e.what());
+        } catch (const std::exception&) {
+            LOG_SERVER_ERROR("TableShardRouter: failed to parse shard_id");
         }
     }
 

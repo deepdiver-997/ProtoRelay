@@ -113,8 +113,13 @@ void OutboundSmtpSession::connect() {
     });
 }
 void OutboundSmtpSession::send() {
+    if (task_->expired()) {
+        complete({smtp::Outcome::TemporaryFailure, 0, "queue", "task TTL expired before send"}); return;
+    }
     state_ = SessionState::DELIVERING;
     smtp::Message message{task_->sender, {task_->recipient}, payload_};
+    // Leave the SQL result write a short window before another owner can reclaim.
+    if (task_->lease) message.send_before = task_->created_at + task_->ttl - std::chrono::seconds(5);
     auto self = shared_from_this();
     client_->async_send(std::move(message), [self](smtp::Result result) {
         self->executor_->post([self, result = std::move(result)]() mutable {
@@ -127,10 +132,10 @@ void OutboundSmtpSession::send() {
 void OutboundSmtpSession::complete(smtp::Result result) {
     LOG_SMTP_INFO("Outbound: completed mail_id={} host={} stage={} code={} outcome={} reason={}",
                   task_->mail_id, host_, result.stage, result.code, static_cast<int>(result.outcome), result.error);
-    const auto record_id = task_->record_id;
+    auto lease = std::move(task_->lease);
     task_.reset(); payload_.reset(); active_ = false;
     pending_.fetch_sub(1);
-    if (complete_) complete_(record_id, std::move(result));
+    if (complete_) complete_(std::move(lease), std::move(result));
     if (sent_ >= 100 && client_ && client_->is_open()) { quit(); return; }
     // 不在协议错误回调栈里直接递归推进队列。
     executor_->post([self = shared_from_this()] { self->pump(); });

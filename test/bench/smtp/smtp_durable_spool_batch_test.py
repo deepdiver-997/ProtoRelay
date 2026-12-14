@@ -273,6 +273,8 @@ def check_sparse(probe):
         b_before = cohort.verify({b.mailbox: [b1]})[b.mailbox]
         server.crash_smtp()  # A's real InnoDB blocker is not released until after the kill.
 
+    require(cohort.verify({b.mailbox: [b1]})[b.mailbox] == b_before,
+            'after SIGKILL, before restart: B changed or A reached SQL publication')
     with cohort.server('sparse-restart', connections=2) as replay:
         a_checkpoints = [(item.sequence, 0) for item in a_deliveries]
         verify_published(replay, a_checkpoints)
@@ -294,8 +296,11 @@ def check_sparse(probe):
         known[b.mailbox].append(b2)
         rows = cohort.verify(known)
         require(rows[b.mailbox][:1] == b_before, 'new B record changed checkpointed B identity')
-        a.check_imap(rows[a.mailbox], labels)
-    print('PASS sparse: separate INBOXes overlap in SQL, B survives SIGKILL without reattempt, A replays FIFO', flush=True)
+        # Both inboxes' bodies were written under the primary case's segment root.
+        with a.server('imap', 'verify'):
+            a.check_imap_inbox(rows[a.mailbox], labels, exact=True)
+            b.check_imap_inbox(rows[b.mailbox], ('b1', 'b2'), exact=True)
+    print('PASS sparse: B survives SIGKILL without reattempt, A replays FIFO, both INBOXes have exact MIME', flush=True)
 
 
 def check_blocked(probe):
@@ -378,6 +383,7 @@ def seed(cohort):
                 'seeding did not leave four contiguous, unpublished ACKed records')
         cohort.verify({})
         server.crash_smtp()
+    cohort.verify({})  # No committed rows or receipts while SMTP is down.
     return deliveries
 
 
@@ -397,6 +403,7 @@ def check_replay(probe):
         before = cohort.verify(known)
         cut.crash_smtp()
 
+    require(cohort.verify(known) == before, 'committed batch changed after SIGKILL, before restart')
     with cohort.server('receipt-replay') as replay:
         verify_published(replay, [(seq, 1) for seq in seqs])
         starts, results, _ = batch_events(replay, cohort, 4, 1)
@@ -404,8 +411,11 @@ def check_replay(probe):
                 [(r.status, r.confirmed) for r in results] == [('already_committed', 4)] and
                 replay.markers('PUBLISH_START') == [(seq, 'journal') for seq in seqs] and not replay.markers('ACK'),
                 'replay did not classify the four original receipts as already committed')
-        require(cohort.verify(known) == before, 'receipt replay duplicated UIDs or changed a committed row/receipt')
-    print('PASS replay: four records commit before checkpoint, replay confirms existing receipts and exact UIDs', flush=True)
+        rows = cohort.verify(known)
+        require(rows == before, 'receipt replay duplicated UIDs or changed a committed row/receipt')
+        target.check_imap(rows[target.mailbox], [f'seed{i}' for i in range(1, 5)], exact=True)
+        require(cohort.verify(known) == before, 'IMAP readback changed the committed batch')
+    print('PASS replay: four records commit before checkpoint, replay preserves receipts, UIDs and exact MIME', flush=True)
 
 
 def check_prefix(probe):

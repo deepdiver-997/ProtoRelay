@@ -12,6 +12,15 @@
 
 namespace mail_system {
 
+inline constexpr SmtpsState smtp_rset_states[] = {
+    SmtpsState::WAIT_EHLO, SmtpsState::WAIT_AUTH, SmtpsState::WAIT_MAIL_FROM,
+    SmtpsState::WAIT_RCPT_TO, SmtpsState::WAIT_DATA,
+};
+
+inline constexpr SmtpsState smtp_state_after_rset(SmtpsState state) {
+    return (state == SmtpsState::WAIT_RCPT_TO || state == SmtpsState::WAIT_DATA) ? SmtpsState::WAIT_MAIL_FROM : state;
+}
+
 inline pr::fsm::Desc<SmtpsState, SmtpsEvent> make_smtps_desc(bool allow_starttls) {
     pr::fsm::Desc<SmtpsState, SmtpsEvent> d;
     // First-token table (session parse maps commands itself; the table is
@@ -21,6 +30,7 @@ inline pr::fsm::Desc<SmtpsState, SmtpsEvent> make_smtps_desc(bool allow_starttls
         {"AUTH", SmtpsEvent::AUTH},     {"MAIL FROM", SmtpsEvent::MAIL_FROM},
         {"RCPT TO", SmtpsEvent::RCPT_TO}, {"DATA", SmtpsEvent::DATA},
         {"QUIT", SmtpsEvent::QUIT},     {"STARTTLS", SmtpsEvent::STARTTLS},
+        {"RSET", SmtpsEvent::RSET},
     };
     d.guards = {
         // 两段 banner：先落 GREETING（CONNECT 行），写完 220 再落 WAIT_EHLO。
@@ -35,12 +45,12 @@ inline pr::fsm::Desc<SmtpsState, SmtpsEvent> make_smtps_desc(bool allow_starttls
         // WAIT_MAIL_FROM 与失败回 WAIT_AUTH 是真实写点（strict-guard 断言
         // 目标，同键多行不改变 dispatch 合法性判定）。
         {SmtpsState::WAIT_AUTH, SmtpsEvent::AUTH, SmtpsState::WAIT_AUTH_USERNAME},
+        {SmtpsState::WAIT_AUTH, SmtpsEvent::AUTH, SmtpsState::WAIT_AUTH_PASSWORD},
         {SmtpsState::WAIT_AUTH, SmtpsEvent::AUTH, SmtpsState::WAIT_MAIL_FROM},
         {SmtpsState::WAIT_AUTH, SmtpsEvent::AUTH, SmtpsState::WAIT_AUTH},
-        // USERNAME 步只做解码 + 334 提示，恒去 WAIT_AUTH_PASSWORD——验证与
-        // 失败回退发生在 PASSWORD 步（"每键一行、每行有写入者"审计，
-        // 2026-10-26：此处曾有一行幻觉出口 → WAIT_AUTH，已删）。
+        // LOGIN 的用户名续行不做验密；取消或格式错误回 WAIT_AUTH。
         {SmtpsState::WAIT_AUTH_USERNAME, SmtpsEvent::AUTH, SmtpsState::WAIT_AUTH_PASSWORD},
+        {SmtpsState::WAIT_AUTH_USERNAME, SmtpsEvent::AUTH, SmtpsState::WAIT_AUTH},
         {SmtpsState::WAIT_AUTH_PASSWORD, SmtpsEvent::AUTH, SmtpsState::WAIT_MAIL_FROM},
         {SmtpsState::WAIT_AUTH_PASSWORD, SmtpsEvent::AUTH, SmtpsState::WAIT_AUTH},
         // MAIL FROM：成功出口进 RCPT 阶段；策略拒绝（530/550/501）回
@@ -65,6 +75,11 @@ inline pr::fsm::Desc<SmtpsState, SmtpsEvent> make_smtps_desc(bool allow_starttls
     };
     if (allow_starttls)
         d.guards.push_back({SmtpsState::WAIT_AUTH, SmtpsEvent::STARTTLS, SmtpsState::INIT});
+    for (auto from : smtp_rset_states) {
+        const auto to = smtp_state_after_rset(from);
+        d.guards.push_back({from, SmtpsEvent::RSET, to});
+        if (from != to) d.guards.push_back({from, SmtpsEvent::RSET, from}); // 参数错误时保持事务
+    }
 
     for (int i = 0; i < static_cast<int>(SmtpsState::CLOSED); ++i) {
         // QUIT 全态 → CLOSED。旧表此行的 to 从未被执行（handler 靠写回调里
@@ -93,7 +108,7 @@ inline pr::fsm::Desc<SmtpsState, SmtpsEvent> make_smtps_desc(bool allow_starttls
                      "IN_MESSAGE",   "WAIT_QUIT",      "CLOSED"};
     d.event_names = {"CONNECT", "EHLO",    "AUTH",     "MAIL_FROM", "RCPT_TO",
                      "DATA",     "DATA_END", "QUIT",    "STARTTLS",  "ERROR",
-                     "TIMEOUT",  "EMPTY"};
+                     "TIMEOUT",  "EMPTY", "RSET"};
     return d;
 }
 

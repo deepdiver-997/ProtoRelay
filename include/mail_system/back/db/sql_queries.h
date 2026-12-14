@@ -4,6 +4,7 @@
 #include "mail_system/back/db/db_service.h"
 #include "mail_system/back/entities/mail.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -112,40 +113,42 @@ std::string build_insert_outbox_reserved(std::uint64_t mail_id,
                                           int lease_seconds,
                                           IDBConnection* conn);
 
-// 领取待投递批次
-std::string build_outbox_claim_select(int limit);
+// 选出到期的待投递记录和可重新领取的过期租约
+std::string build_outbox_claim_select(std::size_t limit);
 
-// 标记单条 outbox 为 SENDING（竞争更新）
+// 竞争领取：重新检查可投递条件和 SELECT 读到的尝试次数
 std::string build_outbox_claim_update(std::uint64_t outbox_id,
-                                       const std::string& worker_id,
-                                       int lease_seconds,
-                                       IDBConnection* conn);
+                                      int observed_attempt_count,
+                                      const std::string& lease_owner,
+                                      int lease_seconds,
+                                      IDBConnection* conn);
 
-// 释放本地预留
-std::string build_outbox_release_reservations(const std::vector<std::uint64_t>& outbox_ids);
+// 批量将耗尽尝试次数的过期租约标记为 DEAD（投递结果未知）
+std::string build_outbox_sweep_exhausted_leases(std::size_t limit);
 
-// 标记已发送
+// 将确定尚未开始 SMTP 投递的当前租约延期，不消耗尝试次数
+std::string build_outbox_defer_unstarted(std::uint64_t outbox_id,
+                                         const std::string& lease_owner,
+                                         int delay_seconds,
+                                         IDBConnection* conn);
+
+// 仅持有当前租约的投递方可设置结果
 std::string build_outbox_mark_sent(std::uint64_t outbox_id,
-                                    const std::string& smtp_response,
-                                    IDBConnection* conn);
+                                   const std::string& lease_owner,
+                                   const std::string& smtp_response,
+                                   IDBConnection* conn);
 
-// 查询 attempt 信息
-std::string build_outbox_select_attempts(std::uint64_t outbox_id);
-
-// 标记重试/死亡
-std::string build_outbox_mark_retry_or_dead(std::uint64_t outbox_id,
-                                             int status,
-                                             const std::string& error_message,
-                                             int retry_delay_seconds,
-                                             IDBConnection* conn);
-
-// 标记死亡
-std::string build_outbox_mark_dead(std::uint64_t outbox_id,
+// 在同一个持租约写入中根据尝试次数决定 RETRY 或 DEAD
+std::string build_outbox_mark_retry(std::uint64_t outbox_id,
+                                    const std::string& lease_owner,
                                     const std::string& error_message,
+                                    int retry_delay_seconds,
                                     IDBConnection* conn);
 
-// 回收过期租约
-std::string build_outbox_requeue_expired_leases();
+std::string build_outbox_mark_dead(std::uint64_t outbox_id,
+                                   const std::string& lease_owner,
+                                   const std::string& error_message,
+                                   IDBConnection* conn);
 
 // ============================================================
 // 邮件加载（出站时从 DB 重建 mail 对象）
@@ -280,8 +283,7 @@ std::string build_webmail_list_mail_attachments();
 
 std::string build_shard_lookup(const std::string& table_name,
                                 const std::string& email_column,
-                                const std::string& shard_column,
-                                const std::string& escaped_email);
+                                const std::string& shard_column);
 
 // ============================================================
 // 清理

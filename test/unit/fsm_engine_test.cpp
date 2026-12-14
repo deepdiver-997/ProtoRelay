@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include <boost/asio.hpp>
@@ -279,19 +280,27 @@ void test_registration_audit_real_protocols() {
         expect_true(report->find("NO-GUARD") == std::string::npos,
                     "real protocol descs have no handler without a guard row");
     }
-    // The intended multi-exit inventory: SMTP 5 keys (AUTH x3-exits,
-    // PASSWORD-AUTH, MAIL FROM x2, RCPT-MAIL FROM, DATA_END), IMAP 2
-    // (LOGIN/AUTHENTICATE success rows), HTTP 1 (HEADER_END), POP3 0.
     auto count = [](const std::string& r) {
         size_t n = 0, pos = 0;
         while ((pos = r.find("MULTI-EXIT", pos)) != std::string::npos) { ++n; ++pos; }
         return n;
     };
     expect_true(count(pop3_out.str()) == 0, "POP3 has no multi-exit keys");
-    expect_true(count(smtps_out.str()) == 5, "SMTPS has exactly 5 multi-exit keys");
-    expect_true(smtps_out.str().find(
-                    "MULTI-EXIT  WAIT_AUTH + AUTH: 3 exits from 3 rows") != std::string::npos,
-                "SMTPS AUTH keeps its three documented exits");
+    const auto smtp_report = smtps_out.str();
+    const std::string_view smtp_multi_exits[] = {
+        "MULTI-EXIT  WAIT_AUTH + AUTH: 4 exits from 4 rows",
+        "MULTI-EXIT  WAIT_AUTH_USERNAME + AUTH: 2 exits from 2 rows",
+        "MULTI-EXIT  WAIT_AUTH_PASSWORD + AUTH: 2 exits from 2 rows",
+        "MULTI-EXIT  WAIT_MAIL_FROM + MAIL_FROM: 2 exits from 2 rows",
+        "MULTI-EXIT  WAIT_RCPT_TO + MAIL_FROM: 2 exits from 2 rows",
+        "MULTI-EXIT  IN_MESSAGE + DATA_END: 2 exits from 2 rows",
+        "MULTI-EXIT  WAIT_RCPT_TO + RSET: 2 exits from 2 rows",
+        "MULTI-EXIT  WAIT_DATA + RSET: 2 exits from 2 rows",
+    };
+    for (auto row : smtp_multi_exits)
+        expect_true(smtp_report.find(row) != std::string::npos, "SMTPS has the documented multi-exit row");
+    expect_true(count(smtp_report) == sizeof(smtp_multi_exits) / sizeof(smtp_multi_exits[0]),
+                "SMTPS has no undocumented multi-exit rows");
     expect_true(count(imap_out.str()) == 2, "IMAP has exactly 2 multi-exit keys");
     expect_true(count(http_out.str()) == 1, "HTTP has exactly 1 multi-exit key");
 }

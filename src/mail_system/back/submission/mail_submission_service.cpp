@@ -151,7 +151,7 @@ struct MailSubmissionService::Operation : std::enable_shared_from_this<Operation
         request.raw.clear();
         writer.reset();
         admission_started = true;
-        auto admitted = service->queue_->submit_owned_mail(std::move(data));
+        auto admitted = service->queue_->submit_owned_mail(std::move(data), static_cast<size_t>(shard));
         if (!admitted.accepted) {
             storage::IoError error;
             if (!storage->remove_object(path, error))

@@ -25,6 +25,7 @@ struct PersistenceRequest {
     // Checked only between attempts; cannot cancel a transaction already in progress.
     std::function<bool()> retry_cancelled = {};
     std::shared_ptr<diagnostics::SmtpPipelineTrace> trace = {};
+    std::optional<size_t> body_storage_shard = std::nullopt;
 };
 enum class PersistenceDisposition { failed, committed, file_only, deduplicated };
 // commit_uncertain: COMMIT was attempted, but a durable row for this exact

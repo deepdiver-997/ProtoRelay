@@ -254,101 +254,122 @@ std::string build_insert_outbox_reserved(std::uint64_t mail_id,
     return s.str();
 }
 
-std::string build_outbox_claim_select(int limit) {
+namespace {
+void append_expired_sending(std::ostringstream& s, const char* prefix) {
+    s << prefix << "status = " << static_cast<int>(outbound::OutboxStatus::SENDING)
+      << " AND " << prefix << "lease_until IS NOT NULL"
+      << " AND " << prefix << "lease_until <= NOW()";
+}
+
+void append_claimable(std::ostringstream& s, const char* prefix) {
+    s << "((" << prefix << "status IN (" << static_cast<int>(outbound::OutboxStatus::PENDING)
+      << ", " << static_cast<int>(outbound::OutboxStatus::RETRY) << ")"
+      << " AND " << prefix << "next_attempt_at <= NOW()) OR (";
+    append_expired_sending(s, prefix);
+    s << ")) AND " << prefix << "attempt_count < " << prefix << "max_attempts";
+}
+
+void append_lease_fence(std::ostringstream& s,
+                        std::uint64_t outbox_id,
+                        const std::string& lease_owner,
+                        IDBConnection* conn) {
+    // Compare bytes rather than relying on the column's (possibly case-insensitive) collation.
+    s << " WHERE id = " << outbox_id
+      << " AND status = " << static_cast<int>(outbound::OutboxStatus::SENDING)
+      << " AND CAST(lease_owner AS BINARY) = CAST('"
+      << (conn ? conn->escape_string(lease_owner) : lease_owner) << "' AS BINARY)";
+}
+} // namespace
+
+std::string build_outbox_claim_select(std::size_t limit) {
     std::ostringstream s;
     s << "SELECT o.id, o.mail_id, o.sender, o.recipient, o.attempt_count, o.max_attempts, m.body_path "
-      << "FROM mail_outbox o LEFT JOIN mails m ON m.id = o.mail_id "
-      << "WHERE (status = " << static_cast<int>(outbound::OutboxStatus::PENDING)
-      << " OR status = " << static_cast<int>(outbound::OutboxStatus::RETRY) << ") "
-      << "AND next_attempt_at <= NOW() "
-      << "AND (lease_until IS NULL OR lease_until <= NOW()) "
-      << "ORDER BY o.priority DESC, o.id ASC LIMIT " << limit;
+      << "FROM mail_outbox o LEFT JOIN mails m ON m.id = o.mail_id WHERE ";
+    append_claimable(s, "o.");
+    s << " ORDER BY o.priority DESC, o.id ASC LIMIT " << limit;
     return s.str();
 }
 
 std::string build_outbox_claim_update(std::uint64_t outbox_id,
-                                       const std::string& worker_id,
-                                       int lease_seconds,
-                                       IDBConnection* conn) {
+                                      int observed_attempt_count,
+                                      const std::string& lease_owner,
+                                      int lease_seconds,
+                                      IDBConnection* conn) {
     std::ostringstream s;
     s << "UPDATE mail_outbox SET status = " << static_cast<int>(outbound::OutboxStatus::SENDING)
-      << ", lease_owner = '" << (conn ? conn->escape_string(worker_id) : worker_id) << "'"
-      << ", lease_until = DATE_ADD(NOW(), INTERVAL " << lease_seconds << " SECOND)"
+      << ", lease_owner = '" << (conn ? conn->escape_string(lease_owner) : lease_owner) << "'"
+      << ", lease_until = DATE_ADD(NOW(), INTERVAL " << std::max(1, lease_seconds) << " SECOND)"
       << ", attempt_count = attempt_count + 1, updated_at = NOW()"
-      << " WHERE id = " << outbox_id
-      << " AND (status = " << static_cast<int>(outbound::OutboxStatus::PENDING)
-      << " OR status = " << static_cast<int>(outbound::OutboxStatus::RETRY) << ")"
-      << " AND (lease_until IS NULL OR lease_until <= NOW())";
+      << " WHERE id = " << outbox_id << " AND attempt_count = " << observed_attempt_count << " AND ";
+    append_claimable(s, "");
     return s.str();
 }
 
-std::string build_outbox_release_reservations(const std::vector<std::uint64_t>& outbox_ids) {
-    if (outbox_ids.empty()) return {};
-    std::ostringstream id_list;
-    for (size_t i = 0; i < outbox_ids.size(); ++i) {
-        id_list << outbox_ids[i];
-        if (i + 1 < outbox_ids.size()) id_list << ",";
-    }
+std::string build_outbox_sweep_exhausted_leases(std::size_t limit) {
     std::ostringstream s;
-    s << "UPDATE mail_outbox SET status = " << static_cast<int>(outbound::OutboxStatus::PENDING)
-      << ", attempt_count = GREATEST(attempt_count - 1, 0)"
-      << ", lease_owner = NULL, lease_until = NULL, updated_at = NOW()"
-      << " WHERE id IN (" << id_list.str() << ")"
-      << " AND status = " << static_cast<int>(outbound::OutboxStatus::SENDING);
+    s << "UPDATE mail_outbox SET status = " << static_cast<int>(outbound::OutboxStatus::DEAD)
+      << ", last_error_message = 'Lease expired on final delivery attempt; delivery outcome unknown'"
+      << ", lease_owner = NULL, lease_until = NULL, updated_at = NOW() WHERE ";
+    append_expired_sending(s, "");
+    s << " AND attempt_count >= max_attempts ORDER BY lease_until ASC, id ASC LIMIT " << limit;
+    return s.str();
+}
+
+std::string build_outbox_defer_unstarted(std::uint64_t outbox_id,
+                                         const std::string& lease_owner,
+                                         int delay_seconds,
+                                         IDBConnection* conn) {
+    std::ostringstream s;
+    s << "UPDATE mail_outbox SET status = " << static_cast<int>(outbound::OutboxStatus::RETRY)
+      << ", lease_owner = NULL, lease_until = NULL"
+      << ", next_attempt_at = DATE_ADD(NOW(), INTERVAL " << std::max(1, delay_seconds) << " SECOND)"
+      << ", attempt_count = GREATEST(attempt_count - 1, 0), updated_at = NOW()";
+    append_lease_fence(s, outbox_id, lease_owner, conn);
     return s.str();
 }
 
 std::string build_outbox_mark_sent(std::uint64_t outbox_id,
-                                    const std::string& smtp_response,
-                                    IDBConnection* conn) {
+                                   const std::string& lease_owner,
+                                   const std::string& smtp_response,
+                                   IDBConnection* conn) {
     std::ostringstream s;
     s << "UPDATE mail_outbox SET status = " << static_cast<int>(outbound::OutboxStatus::SENT)
       << ", sent_at = NOW(), smtp_response = '"
       << (conn ? conn->escape_string(smtp_response) : smtp_response) << "'"
-      << ", lease_owner = NULL, lease_until = NULL, updated_at = NOW()"
-      << " WHERE id = " << outbox_id;
+      << ", lease_owner = NULL, lease_until = NULL, updated_at = NOW()";
+    append_lease_fence(s, outbox_id, lease_owner, conn);
     return s.str();
 }
 
-std::string build_outbox_select_attempts(std::uint64_t outbox_id) {
-    return "SELECT attempt_count, max_attempts FROM mail_outbox WHERE id = " + std::to_string(outbox_id);
-}
-
-std::string build_outbox_mark_retry_or_dead(std::uint64_t outbox_id,
-                                             int status,
-                                             const std::string& error_message,
-                                             int retry_delay_seconds,
-                                             IDBConnection* conn) {
+std::string build_outbox_mark_retry(std::uint64_t outbox_id,
+                                    const std::string& lease_owner,
+                                    const std::string& error_message,
+                                    int retry_delay_seconds,
+                                    IDBConnection* conn) {
     std::ostringstream s;
-    s << "UPDATE mail_outbox SET status = " << status
+    s << "UPDATE mail_outbox SET status = CASE WHEN attempt_count >= max_attempts THEN "
+      << static_cast<int>(outbound::OutboxStatus::DEAD)
+      << " ELSE " << static_cast<int>(outbound::OutboxStatus::RETRY) << " END"
       << ", last_error_message = '"
       << (conn ? conn->escape_string(error_message) : error_message) << "'"
       << ", lease_owner = NULL, lease_until = NULL"
-      << ", next_attempt_at = DATE_ADD(NOW(), INTERVAL " << std::max(1, retry_delay_seconds) << " SECOND)"
-      << ", updated_at = NOW()"
-      << " WHERE id = " << outbox_id;
+      << ", next_attempt_at = CASE WHEN attempt_count >= max_attempts THEN next_attempt_at"
+      << " ELSE DATE_ADD(NOW(), INTERVAL " << std::max(1, retry_delay_seconds) << " SECOND) END"
+      << ", updated_at = NOW()";
+    append_lease_fence(s, outbox_id, lease_owner, conn);
     return s.str();
 }
 
 std::string build_outbox_mark_dead(std::uint64_t outbox_id,
-                                    const std::string& error_message,
-                                    IDBConnection* conn) {
+                                   const std::string& lease_owner,
+                                   const std::string& error_message,
+                                   IDBConnection* conn) {
     std::ostringstream s;
     s << "UPDATE mail_outbox SET status = " << static_cast<int>(outbound::OutboxStatus::DEAD)
       << ", last_error_message = '"
       << (conn ? conn->escape_string(error_message) : error_message) << "'"
-      << ", lease_owner = NULL, lease_until = NULL, updated_at = NOW()"
-      << " WHERE id = " << outbox_id;
-    return s.str();
-}
-
-std::string build_outbox_requeue_expired_leases() {
-    std::ostringstream s;
-    s << "UPDATE mail_outbox SET status = " << static_cast<int>(outbound::OutboxStatus::RETRY)
-      << ", lease_owner = NULL, lease_until = NULL"
-      << ", next_attempt_at = NOW(), updated_at = NOW()"
-      << " WHERE status = " << static_cast<int>(outbound::OutboxStatus::SENDING)
-      << " AND lease_until IS NOT NULL AND lease_until <= NOW()";
+      << ", lease_owner = NULL, lease_until = NULL, updated_at = NOW()";
+    append_lease_fence(s, outbox_id, lease_owner, conn);
     return s.str();
 }
 
@@ -695,10 +716,8 @@ std::string build_webmail_list_mail_attachments() {
 
 std::string build_shard_lookup(const std::string& table_name,
                                 const std::string& email_column,
-                                const std::string& shard_column,
-                                const std::string& escaped_email) {
-    return "SELECT " + shard_column + " FROM " + table_name +
-           " WHERE " + email_column + " = '" + escaped_email + "'";
+                                const std::string& shard_column) {
+    return "SELECT " + shard_column + " FROM " + table_name + " WHERE " + email_column + " = ?";
 }
 
 // ============================================================

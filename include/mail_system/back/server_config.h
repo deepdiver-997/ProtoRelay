@@ -26,19 +26,38 @@ using pr::listener_type_from_string;
 using pr::InboundAuthPolicy;
 
 // 邮件特有枚举 (不属于框架通用配置)
-enum class InboundAckMode : int { AFTER_PERSIST = 0, AFTER_ENQUEUE = 1 };
+enum class InboundAckMode : int {
+    AFTER_PERSIST = 0, AFTER_ENQUEUE = 1, AFTER_MEMORY_ENQUEUE = 2, AFTER_DB_PUBLISH = 3,
+};
 
 inline const char* inbound_ack_mode_to_string(InboundAckMode mode) {
     switch (mode) {
     case InboundAckMode::AFTER_ENQUEUE: return "after_enqueue";
+    case InboundAckMode::AFTER_MEMORY_ENQUEUE: return "after_memory_enqueue";
+    case InboundAckMode::AFTER_DB_PUBLISH: return "after_db_publish";
     case InboundAckMode::AFTER_PERSIST:
     default: return "after_persist";
     }
 }
 
 inline InboundAckMode inbound_ack_mode_from_string(const std::string& s) {
+    if (s == "after_persist") return InboundAckMode::AFTER_PERSIST;
     if (s == "after_enqueue") return InboundAckMode::AFTER_ENQUEUE;
-    return InboundAckMode::AFTER_PERSIST;
+    if (s == "after_memory_enqueue") return InboundAckMode::AFTER_MEMORY_ENQUEUE;
+    if (s == "after_db_publish") return InboundAckMode::AFTER_DB_PUBLISH;
+    throw std::invalid_argument("inbound_ack_mode must be after_persist, after_enqueue, after_memory_enqueue or after_db_publish");
+}
+
+inline constexpr bool inbound_ack_requires_queue(InboundAckMode mode) {
+    return mode == InboundAckMode::AFTER_MEMORY_ENQUEUE || mode == InboundAckMode::AFTER_DB_PUBLISH;
+}
+
+inline constexpr bool inbound_ack_waits_for_persistence(InboundAckMode mode) {
+    return mode == InboundAckMode::AFTER_PERSIST || mode == InboundAckMode::AFTER_DB_PUBLISH;
+}
+
+inline constexpr bool inbound_ack_on_enqueue(InboundAckMode mode) {
+    return mode == InboundAckMode::AFTER_ENQUEUE || mode == InboundAckMode::AFTER_MEMORY_ENQUEUE;
 }
 
 // InboundAuthPolicy 转换函数
@@ -464,6 +483,8 @@ struct ServerConfig : public pr::ServerConfig {
 
         inbound_ack_mode = inbound_ack_mode_from_string(
             j.value("inbound_ack_mode", std::string(inbound_ack_mode_to_string(inbound_ack_mode))));
+        if (inbound_ack_requires_queue(inbound_ack_mode) && !use_database)
+            throw std::invalid_argument("after_memory_enqueue and after_db_publish require use_database=true");
         inbound_persist_wait_timeout_ms = j.value("inbound_persist_wait_timeout_ms", inbound_persist_wait_timeout_ms);
         inbound_mime_parse_limit_bytes = j.value("inbound_mime_parse_limit_bytes", inbound_mime_parse_limit_bytes);
         persist_max_inflight_mails      = j.value("persist_max_inflight_mails", persist_max_inflight_mails);

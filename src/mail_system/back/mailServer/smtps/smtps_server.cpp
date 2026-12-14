@@ -22,6 +22,22 @@
 namespace mail_system {
 namespace {
 
+const ServerConfig& check_inbound_ack_startup(const ServerConfig& config,
+                                              const std::shared_ptr<router::IShardRouter>& router) {
+    if (inbound_ack_requires_queue(config.inbound_ack_mode) && !config.use_database)
+        throw std::invalid_argument("Explicit SMTP ACK modes require the ordinary persistence queue");
+    if (config.inbound_ack_mode == InboundAckMode::AFTER_DB_PUBLISH) {
+        if (!router || router->shard_count() == 0)
+            throw std::invalid_argument("after_db_publish requires real database pools");
+        for (size_t shard = 0; shard < router->shard_count(); ++shard) {
+            const auto pool = router->get_db_pool(shard);
+            if (!pool || dynamic_cast<NullDBPool*>(pool.get()))
+                throw std::invalid_argument("after_db_publish requires a real database pool for every SMTP shard");
+        }
+    }
+    return config;
+}
+
 std::shared_ptr<repository::IPersistenceRepository> make_smtp_db_experiment(
     const ServerConfig& cfg, const std::shared_ptr<router::IShardRouter>& router, SmtpDbExperiment experiment) {
     if (experiment.mode.empty()) return {};
@@ -83,7 +99,7 @@ SmtpsServer::SmtpsServer(const ServerConfig& config,
      std::shared_ptr<pr::ThreadPoolBase> ioThreadPool,
       std::shared_ptr<pr::ThreadPoolBase> wokerThreadPool,
        std::shared_ptr<router::IShardRouter> shardRouter)
-        : TcpServerBase(config, ioThreadPool, wokerThreadPool, shardRouter) {
+        : TcpServerBase(check_inbound_ack_startup(config, shardRouter), ioThreadPool, wokerThreadPool, shardRouter) {
     auto cfg = std::atomic_load(&m_config);
     const auto experiment = read_smtp_db_experiment(*cfg);
     m_smtpDbExperiment = !experiment.mode.empty();
@@ -159,6 +175,10 @@ SmtpsServer::SmtpsServer(const ServerConfig& config,
         LOG_SERVER_WARN("No database pool — SMTP outbound delivery disabled");
     }
 
+    if (inbound_ack_requires_queue(cfg->inbound_ack_mode) && !m_persistentQueue)
+        throw std::invalid_argument("Explicit SMTP ACK modes require the ordinary persistence queue");
+    log_inbound_ack_policy();
+
     m_tcp_fsm = std::make_shared<TraditionalSmtpsFsm<pr::TcpConnection>>(
         m_ioThreadPool, m_workerThreadPool, m_persistentQueue, m_shardRouter);
     m_ssl_fsm = std::make_shared<TraditionalSmtpsFsm<pr::SslConnection>>(
@@ -186,7 +206,23 @@ bool SmtpsServer::reload_config(const std::string& filename) {
         LOG_SERVER_WARN("Config reload is disabled for the SMTP database fixture");
         return false;
     }
-    return MailServerBase::reload_config(filename);
+    if (!MailServerBase::reload_config(filename)) return false;
+    log_inbound_ack_policy();
+    return true;
+}
+
+void SmtpsServer::log_inbound_ack_policy() {
+    const auto mode = std::atomic_load(&m_config)->inbound_ack_mode;
+    const char* path = "after_body_commit";
+    if (m_persistentQueue) {
+        if (inbound_ack_on_enqueue(mode)) path = "after_memory_enqueue";
+        else if (mode == InboundAckMode::AFTER_DB_PUBLISH) path = "after_db_publish";
+        else path = "after_persistence_result"; // 旧模式也接受仅正文成功
+    }
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    if (m_durableSpool) path = "after_durable_spool";
+#endif
+    LOG_SERVER_INFO("SMTP inbound ACK: policy={} path={}", inbound_ack_mode_to_string(mode), path);
 }
 
 void SmtpsServer::stop(pr::ServerState state) {

@@ -265,6 +265,23 @@ void handle_multipart_line(SmtpsContext& ctx, const std::string& line) {
     }
 }
 
+static void finish_top_header(SmtpsContext& ctx) {
+    ctx.header_parsed = true;
+    analyze_top_header(ctx);
+    LOG_SESSION_DEBUG("Header parsing complete, multipart={}, boundary=[{}], streaming={}",
+                     ctx.multipart, ctx.boundary, ctx.streaming_enabled);
+}
+
+void finish_message_data(SmtpsContext& ctx) {
+    if (ctx.header_parsed || ctx.body_limit_exceeded) return;
+    // RFC 5322 允许只有头字段、没有正文分隔行。DATA 终止符不属于 MIME 内容。
+    if (!ctx.line_buffer.empty()) {
+        ctx.header_buffer += ctx.line_buffer + "\r\n";
+        ctx.line_buffer.clear();
+    }
+    finish_top_header(ctx);
+}
+
 void process_message_data(SmtpsContext& ctx, const std::string& data) {
     ctx.line_buffer += data;
     LOG_SESSION_DEBUG("process_message_data: buffer size={}, streaming_enabled={}",
@@ -284,12 +301,7 @@ void process_message_data(SmtpsContext& ctx, const std::string& data) {
 
         if (!ctx.header_parsed) {
             ctx.header_buffer += line + "\r\n";
-            if (line.empty()) {
-                ctx.header_parsed = true;
-                analyze_top_header(ctx);
-                LOG_SESSION_DEBUG("Header parsing complete, multipart={}, boundary=[{}], streaming={}",
-                                 ctx.multipart, ctx.boundary, ctx.streaming_enabled);
-            }
+            if (line.empty()) finish_top_header(ctx);
             continue;
         }
 
