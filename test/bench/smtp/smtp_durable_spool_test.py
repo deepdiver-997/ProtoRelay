@@ -3,7 +3,8 @@
 
 From the agent worktree: python3 test/bench/smtp/smtp_durable_spool_test.py
 Use --case control for a stock after_persist smoke test, --case lock for both
-UID-row-lock arms (A), --case recovery for the two SMTP SIGKILL cuts (B), or
+UID-row-lock arms (A), --case recovery for the two SMTP SIGKILL cuts (B),
+--case disconnect for incomplete DATA and an unread final reply (C), or
 --case mixed for legacy, stock segment and durable segment writes to one INBOX.
 Requires the local-segment server binaries (default build/segment), a current
 MySQL with performance_schema.data_lock_waits, and bcrypt-capable htpasswd.
@@ -391,7 +392,7 @@ class Case:
                 f'{self.body(label)}').encode('ascii')
 
     @contextmanager
-    def send_data(self, label):
+    def send_data(self, label, *, terminate_data=True):
         # Use separate send/getreply operations to observe DATA while holding the lock.
         # The message carries no Message-ID, attachments, or submission metadata.
         smtp = smtplib.SMTP(LOOPBACK, self.probe.ports['smtp'], local_hostname='probe.test', timeout=10)
@@ -400,12 +401,16 @@ class Case:
             smtp_expect(smtp.mail(SENDER), 250, 'MAIL FROM')
             smtp_expect(smtp.rcpt(self.recipient), 250, 'RCPT TO')
             smtp_expect(smtp.docmd('DATA'), 354, 'DATA')
-            smtp.send(self.accepted_mime(label) + b'\r\n.\r\n')
+            smtp.send(self.accepted_mime(label) + (b'\r\n.\r\n' if terminate_data else b'\r\n'))
             yield smtp
         finally:
             smtp.close()
 
     def check_imap(self, rows, labels, *, exact=False, body_routing=None):
+        with self.server('imap', 'verify', body_routing=body_routing):
+            self.check_imap_inbox(rows, labels, exact=exact)
+
+    def check_imap_inbox(self, rows, labels, *, exact=False):
         require(len(rows) == len(labels), 'IMAP verification needs one expected message per UID')
 
         def ok(reply, command):
@@ -413,8 +418,7 @@ class Case:
             require(status == 'OK', f'IMAP {command} failed')
             return data
 
-        with self.server('imap', 'verify', body_routing=body_routing), \
-                imaplib.IMAP4(LOOPBACK, self.probe.ports['imap'], timeout=6) as imap:
+        with imaplib.IMAP4(LOOPBACK, self.probe.ports['imap'], timeout=6) as imap:
             ok(imap.login(self.recipient, self.probe.imap_password), 'LOGIN')
             require(ok(imap.select('INBOX', readonly=True), 'EXAMINE') == [str(len(rows)).encode()],
                     'IMAP INBOX has the wrong number of messages')
@@ -506,18 +510,22 @@ def check_recovery(probe):
         require(not initial.markers('PUBLISHED') and initial.markers('BLOCKED') == [('before-publish', seq_a)],
                 'before-publish cut was not held at A while both messages were ACKed')
         initial.crash_smtp()
-    print('PASS B/cut 1: A and B received DATA 250, with zero mail rows or UIDs at SMTP SIGKILL', flush=True)
+    # Observe the database with no SMTP child running, before recovery can publish.
+    case.snapshot(0)
+    print('PASS B/cut 1: A and B received DATA 250; zero mail rows or UIDs before and after SMTP SIGKILL', flush=True)
 
     with case.server('smtp', 'after-commit', spool=True, hold='after-commit') as first_restart:
         require(first_restart.wait_markers('BLOCKED') == [('after-commit', seq_a)],
                 'after-commit did not stop at the first journal record')
-        require(first_restart.markers('PUBLISH_START') == [(seq_a, 'journal')] and not first_restart.markers('ACK'),
-                'after-commit recovery did not start with only the original A journal record')
+        require(first_restart.markers('PUBLISH_START') == [(seq_a, 'journal')]
+                and not first_restart.markers('ACK') and not first_restart.markers('PUBLISHED'),
+                'after-commit cut must contain only A replay, without a new ACK or checkpoint')
         [row_a] = case.snapshot(1)
         require(row_a.mail_id == id_a and row_a.subject == case.subject('A'),
                 'pre-checkpoint A did not commit with the original ACKed ID and first UID')
         first_restart.crash_smtp()
-    print('PASS B/cut 2: only A committed with its first UID before SMTP SIGKILL', flush=True)
+    require(case.snapshot(1) == [row_a], 'committed A changed after SIGKILL, before the final restart')
+    print('PASS B/cut 2: only A committed with its first UID, unchanged after pre-checkpoint SMTP SIGKILL', flush=True)
 
     with case.server('smtp', 'replay', spool=True) as replay:
         require(replay.wait_markers('PUBLISHED', 2) == [(seq_a, 1), (seq_b, 0)],
@@ -527,11 +535,42 @@ def check_recovery(probe):
         rows = case.snapshot(2)
         require(rows[0] == row_a and rows[1].mail_id == id_b and rows[1].subject == case.subject('B'),
                 'final DB identities differ from committed A or ACKed B')
-        case.check_imap(rows, ('A', 'B'))
+        case.check_imap(rows, ('A', 'B'), exact=True)
         require(case.snapshot(2) == rows and replay.markers('PUBLISHED') == [(seq_a, 1), (seq_b, 0)]
                 and not replay.markers('ACK') and not replay.markers('BLOCKED'),
                 'replay added an unexpected publication, ACK, guard or DB change')
-    print('PASS B/replay: same A mail ID/UID, B published once, UIDNEXT +2, UIDVALIDITY unchanged, no outbox',
+    print('PASS B/replay: same A mail ID/UID, B published once, exact MIME, UIDNEXT +2, UIDVALIDITY unchanged, no outbox',
+          flush=True)
+
+
+def check_disconnect(probe):
+    case = probe.new_case('disconnect')
+    with case.server('smtp', 'unread-reply', spool=True, hold='before-publish') as initial:
+        # Keep this peer in DATA, even when the other peer's full message reaches the journal.
+        with case.send_data('incomplete', terminate_data=False):
+            with case.send_data('complete'):
+                [(seq, mail_id)] = initial.wait_markers('ACK')
+                require(seq == 1 and mail_id > 0, 'expected one durable record for complete DATA')
+                require(initial.wait_markers('BLOCKED') == [('before-publish', seq)]
+                        and not initial.markers('PUBLISH_START') and not initial.markers('PUBLISHED'),
+                        'publication started before the unread-reply crash cut')
+                # Disconnect without getreply(). TCP may already have buffered the server's reply.
+            case.snapshot(0)
+            require(initial.markers('ACK') == [(seq, mail_id)], 'incomplete DATA acquired a durable record')
+            initial.crash_smtp()
+    case.snapshot(0)
+
+    with case.server('smtp', 'disconnect-replay', spool=True) as replay:
+        require(replay.wait_markers('PUBLISHED') == [(seq, 0)]
+                and replay.markers('PUBLISH_START') == [(seq, 'journal')] and not replay.markers('ACK'),
+                'restart did not publish only the original record without client resubmission')
+        [row] = case.snapshot(1)
+        require(row.mail_id == mail_id and row.subject == case.subject('complete'),
+                'replayed identity differs or incomplete DATA was published')
+        case.check_imap([row], ('complete',), exact=True)
+        require(case.snapshot(1) == [row] and replay.markers('PUBLISHED') == [(seq, 0)],
+                'unexpected duplicate publication during IMAP readback')
+    print('PASS C/disconnect: incomplete DATA absent; complete DATA replayed once with exact MIME despite unread final reply',
           flush=True)
 
 
@@ -653,7 +692,7 @@ def isolated_probe(bin_dir, *, extra_binaries=(), pop3=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=Path, default=WORKTREE / 'build/segment')
-    parser.add_argument('--case', choices=('all', 'control', 'lock', 'recovery', 'mixed'), default='all')
+    parser.add_argument('--case', choices=('all', 'control', 'lock', 'recovery', 'disconnect', 'mixed'), default='all')
     args = parser.parse_args()
     with isolated_probe(args.bin_dir) as probe:
         if args.case in ('all', 'lock', 'control'):
@@ -662,6 +701,8 @@ def main():
             check_lock(probe, spool=True)
         if args.case in ('all', 'recovery'):
             check_recovery(probe)
+        if args.case in ('all', 'disconnect'):
+            check_disconnect(probe)
         if args.case in ('all', 'mixed'):
             check_mixed(probe)
 
