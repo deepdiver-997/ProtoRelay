@@ -118,50 +118,82 @@ void test_build_insert_outbox_reserved() {
     check_contains("outbox_resv_lease_sec", sql, "INTERVAL 30 SECOND");
 }
 
+constexpr char kTestLeaseOwner[] = "0123456789abcdef0123456789abcdef";
+constexpr char kExpectedLeaseFence[] =
+    "WHERE id = 500 AND status = 1 AND CAST(lease_owner AS BINARY) = "
+    "CAST('0123456789abcdef0123456789abcdef' AS BINARY)";
+
 void test_build_outbox_claim_select() {
     std::string sql = mail_system::db::sql::build_outbox_claim_select(10);
     check_contains("claim_select_from", sql, "FROM mail_outbox o LEFT JOIN mails m");
-    check_contains("claim_select_where", sql, "WHERE (status = ");
-    check_contains("claim_select_limit", sql, "LIMIT 10");
+    check_contains("claim_select_only_due_or_expired_and_under_cap", sql,
+                   "WHERE ((o.status IN (0, 3) AND o.next_attempt_at <= NOW()) OR "
+                   "(o.status = 1 AND o.lease_until IS NOT NULL AND o.lease_until <= NOW())) "
+                   "AND o.attempt_count < o.max_attempts");
+    check_contains("claim_select_limit", sql, "ORDER BY o.priority DESC, o.id ASC LIMIT 10");
 }
 
 void test_build_outbox_claim_update() {
-    std::string sql = mail_system::db::sql::build_outbox_claim_update(500ULL, "w1", 30, nullptr);
-    check_contains("claim_update_table", sql, "UPDATE mail_outbox");
-    check_contains("claim_update_id", sql, "WHERE id = 500");
-    check_contains("claim_update_worker", sql, "'w1'");
+    std::string sql = mail_system::db::sql::build_outbox_claim_update(500ULL, 2, kTestLeaseOwner, 30, nullptr);
+    check_contains("claim_update_new_lease", sql,
+                   "UPDATE mail_outbox SET status = 1, lease_owner = '0123456789abcdef0123456789abcdef', "
+                   "lease_until = DATE_ADD(NOW(), INTERVAL 30 SECOND), attempt_count = attempt_count + 1");
+    check_contains("claim_update_rechecks_attempt_due_expiry_and_cap", sql,
+                   "WHERE id = 500 AND attempt_count = 2 AND "
+                   "((status IN (0, 3) AND next_attempt_at <= NOW()) OR "
+                   "(status = 1 AND lease_until IS NOT NULL AND lease_until <= NOW())) "
+                   "AND attempt_count < max_attempts");
 }
 
-void test_build_outbox_release() {
-    std::vector<std::uint64_t> ids{1, 2, 3};
-    std::string sql = mail_system::db::sql::build_outbox_release_reservations(ids);
-    check_contains("release_table", sql, "UPDATE mail_outbox");
-    check_contains("release_in", sql, "WHERE id IN (1,2,3)");
-    check_contains("release_greatest", sql, "GREATEST");
+void test_build_outbox_sweep_exhausted_leases() {
+    std::string sql = mail_system::db::sql::build_outbox_sweep_exhausted_leases(128);
+    check_contains("exhausted_sweep_dead_with_unknown_outcome", sql,
+                   "UPDATE mail_outbox SET status = 4, "
+                   "last_error_message = 'Lease expired on final delivery attempt; delivery outcome unknown', "
+                   "lease_owner = NULL, lease_until = NULL");
+    check_contains("exhausted_sweep_only_expired_and_at_cap_bounded", sql,
+                   "WHERE status = 1 AND lease_until IS NOT NULL AND lease_until <= NOW() "
+                   "AND attempt_count >= max_attempts ORDER BY lease_until ASC, id ASC LIMIT 128");
+}
 
-    // Empty list returns empty string
-    std::string empty = mail_system::db::sql::build_outbox_release_reservations({});
-    check("release_empty", empty.empty());
+void test_build_outbox_defer_unstarted() {
+    std::string sql = mail_system::db::sql::build_outbox_defer_unstarted(500ULL, kTestLeaseOwner, 30, nullptr);
+    check_contains("defer_unstarted_refunds_attempt_and_reschedules", sql,
+                   "UPDATE mail_outbox SET status = 3, lease_owner = NULL, lease_until = NULL, "
+                   "next_attempt_at = DATE_ADD(NOW(), INTERVAL 30 SECOND), "
+                   "attempt_count = GREATEST(attempt_count - 1, 0), updated_at = NOW()");
+    check_contains("defer_unstarted_fenced", sql, kExpectedLeaseFence);
+
+    auto min_delay_sql = mail_system::db::sql::build_outbox_defer_unstarted(500ULL, kTestLeaseOwner, 0, nullptr);
+    check_contains("defer_unstarted_min_delay", min_delay_sql, "INTERVAL 1 SECOND");
 }
 
 void test_build_outbox_mark_sent() {
-    std::string sql = mail_system::db::sql::build_outbox_mark_sent(500ULL, "250 OK", nullptr);
-    check_contains("mark_sent_table", sql, "UPDATE mail_outbox");
-    check_contains("mark_sent_sent_at", sql, "sent_at = NOW()");
-    check_contains("mark_sent_response", sql, "'250 OK'");
+    std::string sql = mail_system::db::sql::build_outbox_mark_sent(500ULL, kTestLeaseOwner, "250 OK", nullptr);
+    check_contains("mark_sent_status_and_response", sql,
+                   "UPDATE mail_outbox SET status = 2, sent_at = NOW(), smtp_response = '250 OK'");
+    check_contains("mark_sent_null_lease", sql, "lease_owner = NULL, lease_until = NULL");
+    check_contains("mark_sent_fenced", sql, kExpectedLeaseFence);
+}
+
+void test_build_outbox_mark_retry() {
+    std::string sql = mail_system::db::sql::build_outbox_mark_retry(500ULL, kTestLeaseOwner, "try again", 60, nullptr);
+    check_contains("mark_retry_atomic_attempt_cap", sql,
+                   "UPDATE mail_outbox SET status = CASE WHEN attempt_count >= max_attempts THEN 4 ELSE 3 END");
+    check_contains("mark_retry_reschedule_only_below_cap", sql,
+                   "next_attempt_at = CASE WHEN attempt_count >= max_attempts THEN next_attempt_at "
+                   "ELSE DATE_ADD(NOW(), INTERVAL 60 SECOND) END");
+    check_contains("mark_retry_error_and_clear_lease", sql,
+                   "last_error_message = 'try again', lease_owner = NULL, lease_until = NULL");
+    check_contains("mark_retry_fenced", sql, kExpectedLeaseFence);
 }
 
 void test_build_outbox_mark_dead() {
-    std::string sql = mail_system::db::sql::build_outbox_mark_dead(500ULL, "timeout", nullptr);
-    check_contains("mark_dead_null_lease", sql, "lease_owner = NULL, lease_until = NULL, updated_at = NOW()");
-    check_contains("mark_dead_error", sql, "'timeout'");
-}
-
-void test_build_outbox_requeue() {
-    std::string sql = mail_system::db::sql::build_outbox_requeue_expired_leases();
-    check_contains("requeue_table", sql, "UPDATE mail_outbox");
-    check_contains("requeue_next_attempt", sql, "next_attempt_at = NOW()");
-    check_contains("requeue_lease", sql, "lease_until IS NOT NULL AND lease_until <= NOW()");
+    std::string sql = mail_system::db::sql::build_outbox_mark_dead(500ULL, kTestLeaseOwner, "timeout", nullptr);
+    check_contains("mark_dead_status_and_error", sql,
+                   "UPDATE mail_outbox SET status = 4, last_error_message = 'timeout'");
+    check_contains("mark_dead_null_lease", sql, "lease_owner = NULL, lease_until = NULL");
+    check_contains("mark_dead_fenced", sql, kExpectedLeaseFence);
 }
 
 // ---- Mail load ----
@@ -629,10 +661,11 @@ int main() {
     test_build_insert_outbox_reserved();
     test_build_outbox_claim_select();
     test_build_outbox_claim_update();
-    test_build_outbox_release();
+    test_build_outbox_sweep_exhausted_leases();
+    test_build_outbox_defer_unstarted();
     test_build_outbox_mark_sent();
+    test_build_outbox_mark_retry();
     test_build_outbox_mark_dead();
-    test_build_outbox_requeue();
 
     test_build_load_mail_metadata();
     test_build_load_mail_recipients();

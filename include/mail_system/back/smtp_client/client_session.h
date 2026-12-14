@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include "mail_system/back/smtp_client/secret.h"
 #include <string>
 #include <string_view>
@@ -48,6 +49,7 @@ struct Message {
     std::vector<std::string> recipients;
     std::shared_ptr<const std::string> raw;
     std::chrono::milliseconds timeout = std::chrono::seconds(30);
+    std::optional<std::chrono::steady_clock::time_point> send_before = std::nullopt;
 };
 
 // 一条固定 executor/strand 上的连接；调用可来自任意线程，回调在该 strand。

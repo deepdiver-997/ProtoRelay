@@ -26,7 +26,7 @@ namespace outbound {
 //   水位预占 + CAS 单拉取周期：
 //   - try_pull() 先判水位，再 CAS 抢占拉取周期
 //   - 抢占后预占 BATCH_SIZE，claim 回调中修正
-//   - completion_cb / submit() 事件驱动触发 try_pull()
+//   - 新入队通知可唤醒退避中的轮询器；DB 任务只由领取路径派发
 //   - claim 返回空时指数退避重试，不释放 is_pulling_
 //   - 空闲回收由独立 steady_timer 驱动
 //   - 不再常驻占用 worker 线程
@@ -55,7 +55,8 @@ public:
     void stop();
 
     // ── 投递入口 ──────────────────────────────────────────────
-    void submit(std::unique_ptr<MailDeliveryTask> task, int port = -1);
+    void submit(std::unique_ptr<MailDeliveryTask> task, int port = -1); // 无 DB 直投
+    void notify_outbox_ready();
 
     // ── 拉取入口（水位检查 + CAS 抢占） ───────────────────────
     void try_pull();
@@ -101,10 +102,11 @@ private:
 
     // ── DB 拉取（发送到 worker 线程池） ───────────────────────
     void do_claim_batch();
-    void on_delivery_complete(uint64_t record_id, smtp::Result result);
+    void on_delivery_complete(std::optional<OutboxLease> lease, smtp::Result result);
 
     // ── claim 回调：修正水位 + 分发 + 续拉 / 退避重试 ────────
-    void on_claim_complete(std::vector<OutboxRecord> records);
+    void on_claim_complete(size_t shard, const std::shared_ptr<DBPool>& db,
+                           MailDeliveryTask::Clock::time_point claim_started, std::vector<OutboxRecord> records);
 
     // ── 退避重试（claim 返回空时） ────────────────────────────
     void schedule_retry();
@@ -112,8 +114,9 @@ private:
     // ── 空闲回收定时器（30 秒周期） ───────────────────────────
     void schedule_evict();
 
-    SessionPtr acquire_session(const std::string& mx, int port);
+    SessionPtr acquire_session(const std::string& mx, int port, bool ready_only = false);
     SessionPtr create_session(const std::string& mx, int port);
+    std::shared_ptr<pr::storage::IStorageProvider> outbox_body_storage(size_t shard, const std::string& locator);
 
     static std::string extract_domain(const std::string& addr);
 
@@ -130,10 +133,15 @@ private:
     OutboxRepository repo_;
     CompletionCb completion_cb_;
     OutboundConfig config_;   // set_config() 注入；submit() 派生 port 用
+    std::vector<std::string> shard_storage_roots_;
 
     std::atomic<int64_t> pending_count_{0};
     std::atomic<bool> is_pulling_{false};
+    std::atomic<bool> outbox_ready_{false};
+    size_t next_claim_shard_ = 0; // Accessed only by the active claim worker.
     int retry_delay_sec_ = MIN_RETRY_DELAY_SEC;
+    uint64_t retry_generation_ = 0;
+    bool retry_waiting_ = false; // Retry state is owned by the scheduler executor.
 
     mutable std::shared_mutex mutex_;
     std::map<std::string, SessionList> mx_sessions_;

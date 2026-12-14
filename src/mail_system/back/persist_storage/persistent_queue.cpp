@@ -330,10 +330,10 @@ bool PersistentQueue::process_task() {
     }
     const repository::PersistenceRequest request{message, std::move(options), [this, ticket] {
         return ticket.is_cancel_requested() || is_shutdown();
-    }, std::move(item->trace)};
+    }, std::move(item->trace), item->storage_shard};
     auto received = std::make_shared<std::atomic<bool>>(false);
-    auto publish_result = [this, request, message, persistence_repository, outbound_snapshot, finish, remove_files,
-                           versioned, storage_shard](repository::PersistenceResult result, bool inline_local) {
+        auto publish_result = [this, request, message, persistence_repository, outbound_snapshot, finish, remove_files,
+                           versioned](repository::PersistenceResult result, bool inline_local) {
         if (versioned && result.disposition == repository::PersistenceDisposition::file_only) {
             result.disposition = repository::PersistenceDisposition::failed;
             result.error = "Versioned mail body persistence requires a database";
@@ -359,12 +359,13 @@ bool PersistentQueue::process_task() {
         }
         try {
             auto finalize = [this, request, message, persistence_repository, outbound_snapshot, result = std::move(result),
-                             finish, remove_files, versioned, storage_shard, inline_local, publication]() mutable {
+                             finish, remove_files, versioned, inline_local, publication]() mutable {
                 if (request.trace) request.trace->mark_finalizer(inline_local);
                 if (!result.success()) {
                     // The transaction was never started or rolled back; an ID-only
                     // DELETE could target an older row, not this exclusive key.
-                    if (!versioned && !result.batch_publication) cleanup_failed_metadata(*message, persistence_repository);
+                    if (!versioned && !result.batch_publication)
+                        cleanup_failed_metadata(*message, result.source_shard, persistence_repository);
                     remove_files();
                     finish(PersistStatus::FAILED, std::move(result.error), publication);
                     return;
@@ -381,15 +382,9 @@ bool PersistentQueue::process_task() {
                                 else LOG_PERSISTENT_QUEUE_WARN("Recipient copy failed mail_id={} recipient={}: {}", message->id, copy.recipient, copy.error);
                             }
                         } catch (...) { LOG_PERSISTENT_QUEUE_WARN("Post-commit recipient copies failed mail_id={}", message->id); }
-                        if (outbound_snapshot && outbound::has_external_recipient(*message, request.options.local_domain)) for (const auto& record : result.outbox_records) {
-                            auto task = std::make_unique<outbound::MailDeliveryTask>();
-                            task->mail_id = record.mail_id; task->record_id = record.id;
-                            task->sender = record.sender; task->recipient = record.recipient;
-                            task->mail_ptr = std::make_shared<mail>(*message);
-                            if (m_shardRouter) task->body_storage = m_shardRouter->get_storage(storage_shard);
-                            task->attempt_count = record.attempt_count; task->max_attempts = record.max_attempts;
-                            outbound_snapshot->submit(std::move(task));
-                        }
+                        // A committed row is not a lease: only the poller may dispatch it.
+                        if (outbound_snapshot && outbound::has_external_recipient(*message, request.options.local_domain))
+                            outbound_snapshot->notify_outbox_ready();
                     }
                 } catch (...) { LOG_PERSISTENT_QUEUE_WARN("Post-commit handoff failed mail_id={}", message->id); }
                 finish(PersistStatus::SUCCESS, {}, publication);
@@ -483,9 +478,9 @@ void PersistentQueue::cleanup_mail_files(const mail& mail_data, size_t storage_s
     if (!versioned) for (const auto& attachment : mail_data.attachments) remove(attachment.filepath);
 }
 
-void PersistentQueue::cleanup_failed_metadata(const mail& mail_data, const std::shared_ptr<repository::IPersistenceRepository>& persistence_repository) {
+void PersistentQueue::cleanup_failed_metadata(const mail& mail_data, int shard, const std::shared_ptr<repository::IPersistenceRepository>& persistence_repository) {
     try {
-        const auto result = persistence_repository->erase_metadata({shard_from_mail(&mail_data), {mail_data.id}, !mail_data.attachments.empty()});
+        const auto result = persistence_repository->erase_metadata({shard, {mail_data.id}, !mail_data.attachments.empty()});
         if (!result.ok) LOG_PERSISTENT_QUEUE_WARN("Failed metadata cleanup mail_id={}: {}", mail_data.id, result.error);
     } catch (...) { LOG_PERSISTENT_QUEUE_WARN("Metadata cleanup exception mail_id={}", mail_data.id); }
 }

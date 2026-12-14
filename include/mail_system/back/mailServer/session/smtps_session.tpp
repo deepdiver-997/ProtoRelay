@@ -453,7 +453,6 @@ void SmtpsSession<ConnectionType>::transfer_mail_ownership_to_outbound() {
         if (domain.empty() || domain == local_domain) continue;
         auto task = std::make_unique<outbound::MailDeliveryTask>();
         task->mail_id = mail_id;
-        task->record_id = 0; // 无 outbox 行：结果记账走空池
         task->sender = owned->from;
         task->recipient = recipient;
         task->mail_ptr = std::make_shared<mail>(*owned);

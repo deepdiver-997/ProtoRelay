@@ -52,6 +52,36 @@ void test_reuse() {
     std::thread other([&] { io.run(); }); io.run(); other.join();
     assert(accepted == 2 && peer->completed == steps.size() && !client->is_open());
 }
+void test_absolute_send_deadline() {
+    asio::io_context io;
+    auto steps = transaction(""); // DATA consumed, final reply withheld.
+    steps.insert(steps.begin(), {"EHLO client.test\r\n", "250 Ready\r\n"});
+    auto peer = std::make_shared<Peer>(io, steps); peer->start();
+    ClientSession client(pr::net::make_asio_client_transport(std::make_shared<pr::net::AsioExecutor>(io.get_executor())));
+    asio::steady_timer watchdog(io, std::chrono::seconds(6));
+    watchdog.async_wait([](auto ec) { assert(ec); });
+    int calls = 0;
+    client.async_connect(options(peer->port()), [&](Result r) {
+        assert(r.outcome == Outcome::Ready);
+        auto expired = message();
+        expired.send_before = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+        client.async_send(std::move(expired), [&](Result r) {
+            assert(r.outcome == Outcome::TemporaryFailure && r.stage == "queue" && r.reusable);
+            assert(peer->completed == 1); // No MAIL, even though scheduling succeeded.
+            ++calls;
+            auto in_budget = message();
+            in_budget.timeout = std::chrono::seconds(30);
+            in_budget.send_before = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            client.async_send(std::move(in_budget), [&](Result r) {
+                assert(r.outcome == Outcome::OutcomeUnknown && r.stage == "body" && !r.reusable);
+                ++calls;
+                watchdog.cancel(); peer->stop();
+            });
+        });
+    });
+    io.run();
+    assert(calls == 2 && peer->completed == steps.size() && !client.is_open());
+}
 void test_failure(std::vector<Step> tx, Outcome expected, std::string stage, int code) {
     asio::io_context io;
     tx.insert(tx.begin(), {"EHLO client.test\r\n", "250 Ready\r\n"});
@@ -173,6 +203,7 @@ void test_cancel_reconnect() {
 }
 int main() {
     test_reuse();
+    test_absolute_send_deadline();
     auto tx = transaction(); tx[2].reply = "550 Missing\r\n"; tx.resize(3);
     test_failure(tx, Outcome::Rejected, "recipient", 550);
     tx[2].reply = "450 Later\r\n";

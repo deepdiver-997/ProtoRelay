@@ -22,11 +22,16 @@ std::vector<Step> tx(std::string result = "250 Stored\r\n") {
 }
 std::unique_ptr<MailDeliveryTask> task(uint64_t id) {
     auto task = std::make_unique<MailDeliveryTask>();
-    task->mail_id = id; task->record_id = id;
+    task->mail_id = id;
+    task->lease = OutboxLease{id, 2, "smoke-lease-" + std::to_string(id)};
     task->sender = "sender@test.local"; task->recipient = "a@test.local";
     task->mail_ptr = std::make_shared<::mail>();
     task->mail_ptr->body = "Subject: outbound\r\n\r\n.payload\r\n";
     return task;
+}
+bool matches_lease(const std::optional<OutboxLease>& lease, uint64_t id) {
+    return lease && lease->record_id == id && lease->source_shard == 2 &&
+        lease->owner == "smoke-lease-" + std::to_string(id);
 }
 constexpr char kSplitBodyKey[] = "mail-split-v1/outbound-fixture";
 
@@ -77,8 +82,8 @@ void reuse() {
     auto client = session(io, worker, peer->port(), &connection_io);
     client->set_mx_pool({"::1", "127.0.0.1"}); // 首候选拒连，第二候选成功
     int calls = 0;
-    client->set_completion_cb([&](uint64_t id, smtp::Result result) {
-        assert(id == static_cast<uint64_t>(++calls));
+    client->set_completion_cb([&](std::optional<OutboxLease> lease, smtp::Result result) {
+        assert(matches_lease(lease, static_cast<uint64_t>(++calls)));
         assert(result.outcome == smtp::Outcome::Accepted && result.code == 250);
         if (calls == 2) { client->close(); peer->stop(); guard.reset(); }
     });
@@ -101,9 +106,9 @@ void cold_failure(bool with_provider) {
     unsigned calls = 0;
     asio::steady_timer watchdog(io, std::chrono::seconds(3));
     watchdog.async_wait([](auto ec) { if (!ec) std::abort(); });
-    client->set_completion_cb([&](uint64_t id, smtp::Result result) {
+    client->set_completion_cb([&](std::optional<OutboxLease> lease, smtp::Result result) {
         ++calls;
-        assert(id == 17 && result.outcome == smtp::Outcome::TemporaryFailure && result.stage == "payload");
+        assert(matches_lease(lease, 17) && result.outcome == smtp::Outcome::TemporaryFailure && result.stage == "payload");
         assert(result.error == (with_provider ? "attachment object missing" : "mail body storage provider missing"));
         watchdog.cancel(); client->close(); guard.reset();
     });
@@ -119,8 +124,8 @@ void failure(std::vector<Step> commands, smtp::Outcome outcome, int code, std::s
     int calls = 0;
     asio::steady_timer watchdog(io, std::chrono::seconds(3));
     watchdog.async_wait([&](auto ec) { if (!ec) { std::cerr << "outbound completion lost\n"; std::abort(); } });
-    client->set_completion_cb([&](uint64_t id, smtp::Result r) {
-        assert(id == 17); ++calls;
+    client->set_completion_cb([&](std::optional<OutboxLease> lease, smtp::Result r) {
+        assert(matches_lease(lease, 17)); ++calls;
         assert(r.outcome == outcome && r.code == code && r.stage == stage);
         watchdog.cancel(); client->close(); peer->stop(); guard.reset();
     });
@@ -136,8 +141,8 @@ void connect_exhausted() {
     int calls = 0;
     asio::steady_timer watchdog(io, std::chrono::seconds(5));
     watchdog.async_wait([&](auto ec) { if (!ec) { std::cerr << "queued submit cancelled connection retry\n"; std::abort(); } });
-    client->set_completion_cb([&](uint64_t id, smtp::Result r) {
-        assert(id == static_cast<uint64_t>(++calls) && r.outcome == smtp::Outcome::TemporaryFailure && r.stage == "connect");
+    client->set_completion_cb([&](std::optional<OutboxLease> lease, smtp::Result r) {
+        assert(matches_lease(lease, static_cast<uint64_t>(++calls)) && r.outcome == smtp::Outcome::TemporaryFailure && r.stage == "connect");
         if (calls == 2) { watchdog.cancel(); client->close(); guard.reset(); }
     });
     client->submit(task(1));

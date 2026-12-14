@@ -16,11 +16,16 @@
 #include "mail_system/back/common/logger.h"
 #include "mail_system/back/router/i_shard_router.h"  // 解引用 m_shardRouter：server_base.h 已不再传递完整类型（泄漏清理）
 #include "mail_system/back/mailServer/outbound/dns_resolver.h"  // SyncDnsWrapper（MX 解析）
+#include <filesystem>
 #include <stdexcept>
 #include <unordered_set>
 
 namespace mail_system {
 namespace outbound {
+
+namespace {
+constexpr int kOutboxLeaseSeconds = 120;
+} // namespace
 
 // ── 构造 / 析构 ────────────────────────────────────────────
 OutboundServer::OutboundServer(mail_system::MailServerBase* server,
@@ -43,6 +48,9 @@ OutboundServer::OutboundServer(mail_system::MailServerBase* server,
     auto cfg = std::atomic_load(&server->m_config);
     helo_domain_ = cfg && !cfg->outbound_helo_domain.empty() && cfg->outbound_helo_domain != "outbound.local"
         ? cfg->outbound_helo_domain : server->m_domain;
+    if (cfg) {
+        for (const auto& shard : cfg->router_config.shards) shard_storage_roots_.push_back(shard.storage_root);
+    }
 }
 
 OutboundServer::~OutboundServer() { stop(); }
@@ -52,9 +60,9 @@ void OutboundServer::start() {
     auto weak = weak_from_this();
     if (weak.expired()) throw std::logic_error("OutboundServer::start requires shared ownership");
     if (running_.exchange(true)) return;
-    completion_cb_ = [weak](uint64_t record_id, smtp::Result result) {
+    completion_cb_ = [weak](std::optional<OutboxLease> lease, smtp::Result result) {
         if (auto self = weak.lock(); self && self->running_.load())
-            self->on_delivery_complete(record_id, std::move(result));
+            self->on_delivery_complete(std::move(lease), std::move(result));
     };
 
     // 初始拉取：post 到 worker 池，不占常驻线程（直投模式下 try_pull 空转，
@@ -70,31 +78,39 @@ void OutboundServer::start() {
     LOG_SMTP_INFO("OutboundServer started: worker={}", worker_id_);
 }
 
-void OutboundServer::on_delivery_complete(uint64_t record_id, smtp::Result result) {
+void OutboundServer::on_delivery_complete(std::optional<OutboxLease> lease, smtp::Result result) {
     const bool success = result.outcome == smtp::Outcome::Accepted;
     const bool permanent = result.outcome == smtp::Outcome::Rejected || result.outcome == smtp::Outcome::AuthFailed;
-    const std::string response = std::to_string(result.code) + " " + result.stage + " " + result.error;
-    // DB 写入 post 到 worker 池，不阻塞 IO 线程。直投模式无 outbox 记录可记账，
-    // 也不得触碰 DB 池（见 set_direct_mode 注释）。
-    if (!direct_mode_) {
-        auto db = shard_router_->get_db_pool(0);
-        if (db) {
-            worker_pool_->post([db, record_id, success, permanent, response]() {
-                OutboxRepository repo;
-                const bool saved = success ? repo.mark_sent(*db, record_id, response) :
-                    permanent ? repo.mark_dead(*db, record_id, response) : repo.mark_retry(*db, record_id, response, 30);
-                if (!saved) LOG_SMTP_ERROR("Outbound: result persistence failed record_id={} response={}", record_id, response);
-            });
-        } else LOG_SMTP_ERROR("Outbound: no database for completion record_id={}", record_id);
-    } // direct_mode_: 无 outbox 记录，跳过记账
+    const bool unstarted = result.stage == "queue";
+    // 直投没有租约，不触碰 DB；DB 任务只能回写领取时的分片和租约。
+    if (lease) {
+        const auto response = std::to_string(result.code) + " " + result.stage + " " + result.error;
+        const auto router = shard_router_;
+        worker_pool_->post([router, lease = std::move(*lease), success, permanent, unstarted, response] {
+            OutboxWriteResult saved = OutboxWriteResult::error;
+            try {
+                if (auto db = router->get_db_pool(lease.source_shard)) {
+                    OutboxRepository repo;
+                    if (unstarted) saved = repo.defer_unstarted(*db, lease.record_id, lease.owner, 5);
+                    else if (success) saved = repo.mark_sent(*db, lease.record_id, lease.owner, response);
+                    else if (permanent) saved = repo.mark_dead(*db, lease.record_id, lease.owner, response);
+                    else saved = repo.mark_retry(*db, lease.record_id, lease.owner, response, 30);
+                }
+            } catch (...) {} // The lease remains reclaimable after a DB failure.
+            if (saved == OutboxWriteResult::stale)
+                LOG_SMTP_INFO("Outbound: ignored stale result shard={} record_id={}", lease.source_shard, lease.record_id);
+            else if (saved == OutboxWriteResult::error)
+                LOG_SMTP_ERROR("Outbound: result persistence failed shard={} record_id={}", lease.source_shard, lease.record_id);
+        });
+    }
 
     // 2026-08-27: 投递结果 metrics。domain label 在此 lambda 拿不到（task
     // 已 reset），仅用 {} 标签。counts 数本身比按域分桶价值高（聚合告警阈值）。
-    if (auto m = m_metrics.lock()) {
-        m->inc_counter(success ? "protorelay_outbound_delivered_total"
-                               : permanent ? "protorelay_outbound_bounced_total"
-                                           : "protorelay_outbound_deferred_total",
-                       {}, 1);
+    if (!unstarted) {
+        if (auto m = m_metrics.lock())
+            m->inc_counter(success ? "protorelay_outbound_delivered_total"
+                                   : permanent ? "protorelay_outbound_bounced_total"
+                                               : "protorelay_outbound_deferred_total", {}, 1);
     }
 
     // 计数递减和 try_pull 立即可执行（不依赖 DB 写入结果）；直投模式下
@@ -122,6 +138,10 @@ void OutboundServer::stop() {
 // ── 投递入口 ────────────────────────────────────────────────
 void OutboundServer::submit(std::unique_ptr<MailDeliveryTask> task, int port) {
     if (!running_.load()) { LOG_SMTP_WARN("Outbound: submit while stopped"); return; }
+    if (!direct_mode_ || task->lease) {
+        LOG_SMTP_ERROR("Outbound: direct submit is not allowed for DB delivery");
+        return;
+    }
     std::string domain = extract_domain(task->recipient);
     if (domain.empty()) return;
 
@@ -145,10 +165,28 @@ void OutboundServer::submit(std::unique_ptr<MailDeliveryTask> task, int port) {
             if (!pool.empty()) session->set_mx_pool(std::move(pool));
         }
         session->submit(std::move(task));
-        try_pull();  // 事件驱动：新任务到达后检查是否需要拉取
     } else {
         pending_count_.fetch_sub(1);
     }
+}
+
+void OutboundServer::notify_outbox_ready() {
+    if (!running_.load() || direct_mode_ || outbox_ready_.exchange(true)) return;
+    scheduler_executor_->post([weak = weak_from_this()] {
+        auto self = weak.lock();
+        if (!self || !self->running_.load() || !self->outbox_ready_.load()) return;
+        if (!self->retry_waiting_) {
+            self->try_pull();
+            return;
+        }
+        // The idle retry retains the claim slot; take it over without a second claim.
+        self->retry_waiting_ = false;
+        ++self->retry_generation_;
+        self->retry_timer_->cancel();
+        self->retry_delay_sec_ = MIN_RETRY_DELAY_SEC;
+        self->pending_count_.fetch_add(DEFAULT_BATCH_SIZE, std::memory_order_relaxed);
+        self->do_claim_batch();
+    });
 }
 
 // ── 拉取入口（水位检查 + CAS 抢占） ─────────────────────────
@@ -292,25 +330,38 @@ std::vector<std::string> OutboundServer::resolve_mx_pool(const std::string& doma
 
 // ── 私有：DB 拉取（发送到 worker 线程池） ────────────────────
 void OutboundServer::do_claim_batch() {
-    auto db = shard_router_->get_db_pool(0);
-    if (!db) {
-        // DB 不可用，退还预占并放弃本次拉取周期
-        pending_count_.fetch_sub(DEFAULT_BATCH_SIZE, std::memory_order_relaxed);
-        is_pulling_.store(false);
-        return;
-    }
-
-    auto weak = weak_from_this();
-    worker_pool_->post([weak, db]() {
-        if (auto self = weak.lock(); self && self->running_.load()) {
-            auto records = self->repo_.claim_batch(*db, self->worker_id_, DEFAULT_BATCH_SIZE, 120);
-            self->on_claim_complete(std::move(records));
+    // Commits that notified before this point are visible to the new claim.
+    outbox_ready_.exchange(false);
+    worker_pool_->post([weak = weak_from_this()] {
+        auto self = weak.lock();
+        if (!self || !self->running_.load()) return;
+        const auto count = self->shard_router_ ? self->shard_router_->shard_count() : 0;
+        // Start after the last successful shard to avoid starving quieter shards.
+        for (size_t i = 0; i < count; ++i) {
+            const auto shard = self->next_claim_shard_ % count;
+            self->next_claim_shard_ = (shard + 1) % count;
+            std::shared_ptr<DBPool> db;
+            std::vector<OutboxRecord> records;
+            const auto claim_started = MailDeliveryTask::Clock::now();
+            try {
+                db = self->shard_router_->get_db_pool(shard);
+                if (db) records = self->repo_.claim_batch(*db, DEFAULT_BATCH_SIZE, kOutboxLeaseSeconds);
+            } catch (...) {
+                LOG_SMTP_ERROR("Outbound: claim failed shard={}", shard);
+            }
+            if (!records.empty()) {
+                self->on_claim_complete(shard, db, claim_started, std::move(records));
+                return;
+            }
         }
+        self->on_claim_complete(0, {}, {}, {});
     });
 }
 
 // ── 私有：claim 回调 ────────────────────────────────────────
-void OutboundServer::on_claim_complete(std::vector<OutboxRecord> records) {
+void OutboundServer::on_claim_complete(size_t shard, const std::shared_ptr<DBPool>& db,
+                                       MailDeliveryTask::Clock::time_point claim_started,
+                                       std::vector<OutboxRecord> records) {
     if (!running_.load()) return;
     int pulled = static_cast<int>(records.size());
     LOG_SMTP_INFO("Outbound: on_claim_complete pulled={}", pulled);
@@ -331,48 +382,45 @@ void OutboundServer::on_claim_complete(std::vector<OutboxRecord> records) {
         if (auto self = weak.lock()) self->retry_delay_sec_ = MIN_RETRY_DELAY_SEC;
     });
 
-    // 加载邮件并分发到 session
-    auto db = shard_router_->get_db_pool(0);
-    if (!db) {
-        is_pulling_.store(false);
-        return;
-    }
-
-    auto body_storage = shard_router_->get_storage(0);
     for (auto& rec : records) {
-        auto mail_ptr = repo_.load_mail(*db, rec.mail_id);
-        auto task = std::make_unique<MailDeliveryTask>();
-        task->body_storage = body_storage;
-        task->mail_id = rec.mail_id;
-        task->record_id = rec.id;
-        task->sender = rec.sender;
-        task->recipient = rec.recipient;
-        task->mail_ptr = std::move(mail_ptr);
-        task->attempt_count = rec.attempt_count;
-        task->max_attempts = rec.max_attempts;
-
-        // 2026-08-27: 内部 claim 路径的 attempts 计数。submit() 也 push 一次
-        // （外部入站用），这里是 DB outbox 拉取的入站用，两条路径互斥。
-        std::string domain = extract_domain(task->recipient);
-        if (auto m = m_metrics.lock()) {
-            m->inc_counter("protorelay_outbound_attempts_total",
-                           {{"domain", domain}}, 1);
-        }
-
-        // 直接路由到 session，不通过 public submit() 避免重复计数
-        int target_port = resolve_port(domain);
-        // target_host: static_routes 命中时是 IP/host（跳过 DNS），否则是 domain
-        std::string target_host = resolve_target_host(domain);
-        LOG_SMTP_INFO("Outbound: dispatching mail_id={} recipient={} target_host={} port={}",
-                      rec.mail_id, rec.recipient, target_host, target_port);
-        auto session = acquire_session(target_host, target_port);
-        if (session) {
-            // DNS 直投 → 解析 MX 注入会话 failover 池（同 public submit 路径）
-            if (target_host == domain) {
-                auto pool = resolve_mx_pool(domain);
-                if (!pool.empty()) session->set_mx_pool(std::move(pool));
+        OutboxLease lease{rec.id, shard, std::move(rec.lease_owner)};
+        try {
+            const auto domain = extract_domain(rec.recipient);
+            const auto target_port = resolve_port(domain);
+            const auto target_host = resolve_target_host(domain);
+            if (auto session = acquire_session(target_host, target_port, true)) {
+                auto task = std::make_unique<MailDeliveryTask>();
+                task->mail_id = rec.mail_id;
+                task->lease = lease;
+                task->sender = rec.sender;
+                task->recipient = rec.recipient;
+                task->mail_ptr = repo_.load_mail(*db, rec.mail_id);
+                if (task->mail_ptr) task->body_storage = outbox_body_storage(shard, task->mail_ptr->body_path);
+                task->attempt_count = rec.attempt_count;
+                task->max_attempts = rec.max_attempts;
+                task->created_at = claim_started;
+                task->ttl = std::chrono::seconds(kOutboxLeaseSeconds - 1); // SQL uses whole seconds.
+                if (target_host == domain) {
+                    auto pool = resolve_mx_pool(domain);
+                    if (!pool.empty()) session->set_mx_pool(std::move(pool));
+                }
+                if (auto m = m_metrics.lock())
+                    m->inc_counter("protorelay_outbound_attempts_total", {{"domain", domain}}, 1);
+                LOG_SMTP_INFO("Outbound: dispatching mail_id={} recipient={} target_host={} port={}",
+                              rec.mail_id, rec.recipient, target_host, target_port);
+                session->submit(std::move(task));
+                continue;
             }
-            session->submit(std::move(task));
+        } catch (...) {
+            LOG_SMTP_ERROR("Outbound: dispatch failed shard={} record_id={}", shard, rec.id);
+            on_delivery_complete(std::move(lease), {smtp::Outcome::TemporaryFailure, 0, "dispatch", "cannot dispatch outbox task"});
+            continue;
+        }
+        // No free MX slot. Do not charge an attempt for this unused reservation.
+        if (running_.load()) {
+            on_delivery_complete(std::move(lease), {smtp::Outcome::TemporaryFailure, 0, "queue", "all MX sessions busy"});
+        } else {
+            pending_count_.fetch_sub(1, std::memory_order_relaxed);
         }
     }
 
@@ -382,6 +430,7 @@ void OutboundServer::on_claim_complete(std::vector<OutboxRecord> records) {
         do_claim_batch();
     } else {
         is_pulling_.store(false);
+        try_pull(); // A delivery may have completed while the claim slot was held.
     }
 }
 
@@ -391,11 +440,20 @@ void OutboundServer::schedule_retry() {
     scheduler_executor_->post([weak] {
         auto self = weak.lock();
         if (!self || !self->running_.load()) return;
+        if (self->outbox_ready_.load()) {
+            self->retry_delay_sec_ = MIN_RETRY_DELAY_SEC;
+            self->pending_count_.fetch_add(DEFAULT_BATCH_SIZE, std::memory_order_relaxed);
+            self->do_claim_batch();
+            return;
+        }
         self->retry_delay_sec_ = std::min(self->retry_delay_sec_ * 2, MAX_RETRY_DELAY_SEC);
+        self->retry_waiting_ = true;
+        const auto generation = ++self->retry_generation_;
         self->retry_timer_->expires_after(std::chrono::seconds(self->retry_delay_sec_));
-        self->retry_timer_->async_wait([weak](const std::error_code& ec) {
+        self->retry_timer_->async_wait([weak, generation](const std::error_code& ec) {
             auto self = weak.lock();
-            if (ec || !self || !self->running_.load()) return;
+            if (ec || !self || !self->running_.load() || generation != self->retry_generation_) return;
+            self->retry_waiting_ = false;
             self->pending_count_.fetch_add(DEFAULT_BATCH_SIZE, std::memory_order_relaxed);
             self->do_claim_batch();
         });
@@ -417,13 +475,35 @@ void OutboundServer::schedule_evict() {
     });
 }
 
+std::shared_ptr<pr::storage::IStorageProvider> OutboundServer::outbox_body_storage(size_t shard, const std::string& locator) {
+    // Shards can share a DB pool. Explicit shard roots are local-file overrides;
+    // their persisted locators identify the exact mail directory without trying reads.
+    const auto parent = std::filesystem::path(locator).lexically_normal().parent_path();
+    const auto count = std::min(shard_storage_roots_.size(), shard_router_->shard_count());
+    std::optional<size_t> default_storage;
+    for (size_t i = 0; i < count; ++i) {
+        const auto& root = shard_storage_roots_[i];
+        if (root.empty()) {
+            default_storage = i;
+        } else if (parent == (std::filesystem::path(root) / "mail").lexically_normal()) {
+            return shard_router_->get_storage(i);
+        }
+    }
+    // Non-local locators use the shared/default provider. Routed providers share
+    // the same source registry, including for shards with a local override.
+    if (shard < count && !shard_storage_roots_[shard].empty() && default_storage)
+        return shard_router_->get_storage(*default_storage);
+    return shard_router_->get_storage(shard);
+}
+
 // ── 私有：session 池管理 ────────────────────────────────────
-OutboundServer::SessionPtr OutboundServer::acquire_session(const std::string& mx, int port) {
+OutboundServer::SessionPtr OutboundServer::acquire_session(const std::string& mx, int port, bool ready_only) {
     std::unique_lock<std::shared_mutex> lk(mutex_);
     if (!running_.load()) return {};
-    last_active_[mx] = std::chrono::steady_clock::now();
+    const auto endpoint = mx + '\0' + std::to_string(port);
+    last_active_[endpoint] = std::chrono::steady_clock::now();
 
-    auto it = mx_sessions_.find(mx);
+    auto it = mx_sessions_.find(endpoint);
     if (it != mx_sessions_.end()) {
         auto& sessions = it->second;
         sessions.erase(
@@ -437,18 +517,18 @@ OutboundServer::SessionPtr OutboundServer::acquire_session(const std::string& mx
             size_t qs = s->queue_size();
             if (qs < min_q) { min_q = qs; best = s; }
         }
-        if (best && min_q < 100) return best;
+        if (best && min_q < (ready_only ? 1 : 100)) return best;
 
         if (sessions.size() < static_cast<size_t>(max_sessions_per_mx_)) {
             auto new_s = create_session(mx, port);
             sessions.push_back(new_s);
             return new_s;
         }
-        return best;
+        return ready_only ? SessionPtr{} : best;
     }
 
     auto new_s = create_session(mx, port);
-    mx_sessions_[mx] = {new_s};
+    mx_sessions_[endpoint] = {new_s};
     return new_s;
 }
 

@@ -162,8 +162,19 @@ struct PrimaryOperation : std::enable_shared_from_this<PrimaryOperation> {
                 self->fail("Local segment locator is not committed");
                 return;
             }
-            self->result.source_shard = pool ? shard : source_shard(self->router, *self->request.message);
-            if (!pool && self->router) pool = self->router->get_db_pool(static_cast<size_t>(self->result.source_shard));
+            if (pool) self->result.source_shard = shard;
+            else {
+                const auto& message = *self->request.message;
+                const auto local_domain = lower(self->request.options.local_domain);
+                const bool has_outbox = std::any_of(message.to.begin(), message.to.end(), [&](const auto& recipient) {
+                    const auto recipient_domain = domain(recipient);
+                    return !recipient_domain.empty() && recipient_domain != local_domain;
+                });
+                // A cold outbox consumer must find the body on the same shard as its row.
+                self->result.source_shard = has_outbox && self->request.body_storage_shard
+                    ? static_cast<int>(*self->request.body_storage_shard) : source_shard(self->router, message);
+                if (self->router) pool = self->router->get_db_pool(static_cast<size_t>(self->result.source_shard));
+            }
             if (!pool) { self->finish(PersistenceDisposition::file_only); return; }
             self->database = std::make_shared<DatabaseOwner>(std::move(pool), self->request.trace.get());
             if (!self->database->valid()) { self->fail("Failed to get database connection"); return; }

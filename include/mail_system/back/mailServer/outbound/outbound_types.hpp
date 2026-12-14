@@ -3,9 +3,11 @@
 
 #include "mail_system/back/entities/mail.h"
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
-#include <string>
 #include <memory>
+#include <optional>
+#include <string>
 
 namespace pr::storage { class IStorageProvider; }
 
@@ -27,11 +29,17 @@ enum class SessionState {
 // ================================================================
 // 投递任务
 // ================================================================
+struct OutboxLease {
+    uint64_t record_id;
+    size_t source_shard;
+    std::string owner;
+};
+
 struct MailDeliveryTask {
     using Clock = std::chrono::steady_clock;
 
     uint64_t mail_id;
-    uint64_t record_id;
+    std::optional<OutboxLease> lease;
     std::string sender;
     std::string recipient;
     std::shared_ptr<struct mail> mail_ptr;

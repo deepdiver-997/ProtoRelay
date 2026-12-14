@@ -52,7 +52,7 @@ public:
 
     // ---- 公开接口 ----
     // A split key must be exclusive to this submission. Pass the actual write
-    // shard (which can differ from the metadata shard) for cleanup and handoff.
+    // shard for cleanup and placement of any durable outbox rows.
     SubmitOwnedMailResult submit_owned_mail(std::unique_ptr<mail> mail_data,
                                           std::optional<size_t> storage_shard = std::nullopt,
                                           std::shared_ptr<diagnostics::SmtpPipelineTrace> trace = {});
@@ -96,7 +96,7 @@ private:
 
     // ---- 清理 ----
     void cleanup_mail_files(const mail& mail_data, size_t storage_shard);
-    void cleanup_failed_metadata(const mail& mail_data, const std::shared_ptr<repository::IPersistenceRepository>& repository);
+    void cleanup_failed_metadata(const mail& mail_data, int shard, const std::shared_ptr<repository::IPersistenceRepository>& repository);
 
     // ---- 背压检查 ----
     bool should_reject_submission(const mail& mail_data, std::string& reason);

@@ -1,6 +1,7 @@
 #include "mail_system/back/smtp_client/client_session.h"
 #include "mail_system/back/common/logger.h"
 #include "mail_system/back/common/smtp_wire.h"
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 #include <atomic>
@@ -285,7 +286,18 @@ struct ClientSession::Impl : std::enable_shared_from_this<Impl> {
                      msg.recipients.size() <= 100 && msg.raw && !msg.raw->empty() && msg.timeout.count() > 0;
         for (const auto& rcpt : msg.recipients) valid = valid && atom(rcpt);
         if (!valid) { finish(op, Outcome::ProtocolError, 0, "invalid message envelope or payload"); return; }
-        deadline(op, msg.timeout);
+        auto timeout = msg.timeout;
+        if (msg.send_before) {
+            const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+                *msg.send_before - std::chrono::steady_clock::now());
+            if (remaining.count() <= 0) {
+                op->stage = "queue";
+                finish(op, Outcome::TemporaryFailure, 0, "send deadline expired before MAIL", true);
+                return;
+            }
+            timeout = std::min(timeout, remaining);
+        }
+        deadline(op, timeout);
         write(op, "mail", "MAIL FROM:<" + msg.sender + ">\r\n");
     }
     void quit(Complete cb) {

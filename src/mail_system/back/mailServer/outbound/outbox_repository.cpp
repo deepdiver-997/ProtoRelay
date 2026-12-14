@@ -1,13 +1,11 @@
 #include "mail_system/back/mailServer/outbound/outbox_repository.h"
 
 #include "mail_system/back/common/logger.h"
-#include "mail_system/back/db/db_pool.h"
-#include "mail_system/back/db/mysql_pool.h"
 #include "mail_system/back/db/sql_queries.h"
-#include <algorithm>
+#include <openssl/rand.h>
 #include <chrono>
-#include <sstream>
 #include <thread>
+#include <utility>
 
 namespace mail_system {
 namespace outbound {
@@ -16,6 +14,20 @@ namespace {
 constexpr int kDefaultMaxAttempts = 8;
 constexpr int kDeadlockRetryMaxAttempts = 3;
 constexpr int kDeadlockRetryBaseDelayMs = 40;
+constexpr std::size_t kExhaustedLeaseSweepLimit = 128;
+
+std::string make_lease_owner() {
+    unsigned char bytes[16];
+    if (RAND_bytes(bytes, sizeof(bytes)) != 1) return {};
+
+    constexpr char hex[] = "0123456789abcdef";
+    std::string owner(sizeof(bytes) * 2, '\0');
+    for (std::size_t i = 0; i < sizeof(bytes); ++i) {
+        owner[2 * i] = hex[bytes[i] >> 4];
+        owner[2 * i + 1] = hex[bytes[i] & 0x0f];
+    }
+    return owner;
+}
 
 bool is_deadlock_error(const std::string& error_message) {
     return error_message.find("Deadlock found") != std::string::npos ||
@@ -37,13 +49,34 @@ bool execute_with_deadlock_retry(IDBConnection* conn,
             return false;
 
         const int delay_ms = kDeadlockRetryBaseDelayMs * (1 << (attempt - 1));
-        LOG_OUTBOUND_WARN("OutboxRepository: deadlock on {}, outbox_id={}, retry={}/{}, delay_ms={}, error={}",
-                        operation_name, outbox_id, attempt, kDeadlockRetryMaxAttempts, delay_ms, error_message);
+        LOG_OUTBOUND_WARN("OutboxRepository: deadlock on {}, outbox_id={}, retry={}/{}, delay_ms={}",
+                          operation_name, outbox_id, attempt, kDeadlockRetryMaxAttempts, delay_ms);
         std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
     }
     return false;
 }
+
+OutboxWriteResult execute_single_row_update(IDBConnection* conn,
+                                            const std::string& sql,
+                                            const char* operation_name,
+                                            std::uint64_t outbox_id) {
+    if (!execute_with_deadlock_retry(conn, sql, operation_name, outbox_id)) {
+        LOG_OUTBOUND_ERROR("OutboxRepository: {} write failed, outbox_id={}", operation_name, outbox_id);
+        return OutboxWriteResult::error;
+    }
+
+    // ROW_COUNT() is connection-local; read it immediately on this same checkout.
+    auto result = conn->query(db::sql::build_select_row_count());
+    if (result && result->get_row_count() == 1) {
+        const auto affected = result->get_value(0, "affected");
+        if (affected == "1") return OutboxWriteResult::applied;
+        if (affected == "0") return OutboxWriteResult::stale;
+    }
+    LOG_OUTBOUND_ERROR("OutboxRepository: {} could not confirm affected rows, outbox_id={}",
+                       operation_name, outbox_id);
+    return OutboxWriteResult::error;
 }
+} // namespace
 
 // ---- enqueue_from_mail ----
 bool OutboxRepository::enqueue_from_mail(DBPool& db,
@@ -88,7 +121,6 @@ bool OutboxRepository::enqueue_from_mail(DBPool& db,
 
 // ---- claim_batch ----
 std::vector<OutboxRecord> OutboxRepository::claim_batch(DBPool& db,
-                                                        const std::string& worker_id,
                                                         std::size_t limit,
                                                         int lease_seconds) {
     std::vector<OutboxRecord> claimed;
@@ -98,33 +130,48 @@ std::vector<OutboxRecord> OutboxRepository::claim_batch(DBPool& db,
     auto* conn = connection->operator->();
     if (!conn || !conn->is_connected()) return claimed;
 
-    auto result = conn->query(db::sql::build_outbox_claim_select(static_cast<int>(limit)));
-    if (!result || result->get_row_count() == 0) return claimed;
+    // Final attempts may have delivered before the process lost the lease. Retire these
+    // rows without dispatching a delivery or DSN.
+    if (!execute_with_deadlock_retry(conn, db::sql::build_outbox_sweep_exhausted_leases(kExhaustedLeaseSweepLimit),
+                                    "sweep_exhausted_leases", 0)) {
+        LOG_OUTBOUND_ERROR("OutboxRepository: failed to sweep exhausted leases");
+        return claimed;
+    }
+
+    auto result = conn->query(db::sql::build_outbox_claim_select(limit));
+    if (!result) {
+        LOG_OUTBOUND_ERROR("OutboxRepository: failed to select claim candidates");
+        return claimed;
+    }
 
     const auto rows = result->get_all_rows();
+    claimed.reserve(rows.size());
     for (const auto& row : rows) {
-        if (row.find("id") == row.end() || row.find("mail_id") == row.end()) continue;
-
-        const auto outbox_id = static_cast<std::uint64_t>(std::stoull(row.at("id")));
-        std::string update_sql = db::sql::build_outbox_claim_update(outbox_id, worker_id, lease_seconds, conn);
-
-        if (!execute_with_deadlock_retry(conn, update_sql, "claim_batch", outbox_id)) continue;
-
-        auto row_count_result = conn->query(db::sql::build_select_row_count());
-        if (!row_count_result || row_count_result->get_row_count() == 0) continue;
-        auto affected_row = row_count_result->get_row(0);
-        if (affected_row.find("affected") == affected_row.end() ||
-            std::stoi(affected_row.at("affected")) <= 0) continue;
+        if (!row.count("id") || !row.count("mail_id") || !row.count("attempt_count") || !row.count("max_attempts"))
+            continue;
 
         OutboxRecord item;
-        item.id = outbox_id;
+        item.id = static_cast<std::uint64_t>(std::stoull(row.at("id")));
         item.mail_id = static_cast<std::uint64_t>(std::stoull(row.at("mail_id")));
         item.sender = row.count("sender") ? row.at("sender") : std::string{};
         item.recipient = row.count("recipient") ? row.at("recipient") : std::string{};
-        item.attempt_count = row.count("attempt_count") ? (std::stoi(row.at("attempt_count")) + 1) : 1;
-        item.max_attempts = row.count("max_attempts") ? std::stoi(row.at("max_attempts")) : kDefaultMaxAttempts;
         item.body_path = row.count("body_path") ? row.at("body_path") : std::string{};
-        claimed.push_back(std::move(item));
+        item.attempt_count = std::stoi(row.at("attempt_count"));
+        item.max_attempts = std::stoi(row.at("max_attempts"));
+        if (item.attempt_count >= item.max_attempts) continue;
+
+        item.lease_owner = make_lease_owner();
+        if (item.lease_owner.empty()) {
+            LOG_OUTBOUND_ERROR("OutboxRepository: could not generate a lease token");
+            break;
+        }
+
+        const auto update_sql = db::sql::build_outbox_claim_update(
+            item.id, item.attempt_count, item.lease_owner, lease_seconds, conn);
+        if (execute_single_row_update(conn, update_sql, "claim_batch", item.id) == OutboxWriteResult::applied) {
+            ++item.attempt_count;
+            claimed.push_back(std::move(item));
+        }
     }
     return claimed;
 }
@@ -185,75 +232,61 @@ std::unique_ptr<mail> OutboxRepository::load_mail(DBPool& db, std::uint64_t mail
     return loaded_mail;
 }
 
-// ---- release_local_reservations ----
-bool OutboxRepository::release_local_reservations(DBPool& db,
-                                                  const std::vector<std::uint64_t>& outbox_ids) {
-    if (outbox_ids.empty()) return true;
-
+// ---- defer_unstarted ----
+OutboxWriteResult OutboxRepository::defer_unstarted(DBPool& db,
+                                                   std::uint64_t outbox_id,
+                                                   const std::string& lease_owner,
+                                                   int delay_seconds) {
+    if (lease_owner.empty()) return OutboxWriteResult::stale;
     auto connection = db.acquire_connection();
     auto* conn = connection->operator->();
-    if (!conn || !conn->is_connected()) return false;
+    if (!conn || !conn->is_connected()) return OutboxWriteResult::error;
 
-    std::string sql = db::sql::build_outbox_release_reservations(outbox_ids);
-    return conn->execute(sql);
+    const auto sql = db::sql::build_outbox_defer_unstarted(outbox_id, lease_owner, delay_seconds, conn);
+    return execute_single_row_update(conn, sql, "defer_unstarted", outbox_id);
 }
 
 // ---- mark_sent ----
-bool OutboxRepository::mark_sent(DBPool& db,
-                                 std::uint64_t outbox_id,
-                                 const std::string& smtp_response) {
+OutboxWriteResult OutboxRepository::mark_sent(DBPool& db,
+                                             std::uint64_t outbox_id,
+                                             const std::string& lease_owner,
+                                             const std::string& smtp_response) {
+    if (lease_owner.empty()) return OutboxWriteResult::stale;
     auto connection = db.acquire_connection();
     auto* conn = connection->operator->();
-    if (!conn || !conn->is_connected()) return false;
+    if (!conn || !conn->is_connected()) return OutboxWriteResult::error;
 
-    std::string sql = db::sql::build_outbox_mark_sent(outbox_id, smtp_response, conn);
-    return execute_with_deadlock_retry(conn, sql, "mark_sent", outbox_id);
+    const auto sql = db::sql::build_outbox_mark_sent(outbox_id, lease_owner, smtp_response, conn);
+    return execute_single_row_update(conn, sql, "mark_sent", outbox_id);
 }
 
 // ---- mark_retry ----
-bool OutboxRepository::mark_retry(DBPool& db,
-                                  std::uint64_t outbox_id,
-                                  const std::string& error_message,
-                                  int retry_delay_seconds) {
+OutboxWriteResult OutboxRepository::mark_retry(DBPool& db,
+                                              std::uint64_t outbox_id,
+                                              const std::string& lease_owner,
+                                              const std::string& error_message,
+                                              int retry_delay_seconds) {
+    if (lease_owner.empty()) return OutboxWriteResult::stale;
     auto connection = db.acquire_connection();
     auto* conn = connection->operator->();
-    if (!conn || !conn->is_connected()) return false;
+    if (!conn || !conn->is_connected()) return OutboxWriteResult::error;
 
-    auto status = OutboxStatus::RETRY;
-    std::string check_sql = db::sql::build_outbox_select_attempts(outbox_id);
-    auto result = conn->query(check_sql);
-    if (result && result->get_row_count() > 0) {
-        auto row = result->get_row(0);
-        const int attempts = row.count("attempt_count") ? std::stoi(row.at("attempt_count")) : 0;
-        const int max_attempts = row.count("max_attempts") ? std::stoi(row.at("max_attempts")) : kDefaultMaxAttempts;
-        if (attempts >= max_attempts) status = OutboxStatus::DEAD;
-    }
-
-    std::string sql = db::sql::build_outbox_mark_retry_or_dead(outbox_id,
-        static_cast<int>(status), error_message, retry_delay_seconds, conn);
-    return execute_with_deadlock_retry(conn, sql, "mark_retry", outbox_id);
+    const auto sql = db::sql::build_outbox_mark_retry(outbox_id, lease_owner, error_message, retry_delay_seconds, conn);
+    return execute_single_row_update(conn, sql, "mark_retry", outbox_id);
 }
 
 // ---- mark_dead ----
-bool OutboxRepository::mark_dead(DBPool& db,
-                                 std::uint64_t outbox_id,
-                                 const std::string& error_message) {
+OutboxWriteResult OutboxRepository::mark_dead(DBPool& db,
+                                             std::uint64_t outbox_id,
+                                             const std::string& lease_owner,
+                                             const std::string& error_message) {
+    if (lease_owner.empty()) return OutboxWriteResult::stale;
     auto connection = db.acquire_connection();
     auto* conn = connection->operator->();
-    if (!conn || !conn->is_connected()) return false;
+    if (!conn || !conn->is_connected()) return OutboxWriteResult::error;
 
-    std::string sql = db::sql::build_outbox_mark_dead(outbox_id, error_message, conn);
-    return execute_with_deadlock_retry(conn, sql, "mark_dead", outbox_id);
-}
-
-// ---- requeue_expired_leases ----
-bool OutboxRepository::requeue_expired_leases(DBPool& db) {
-    auto connection = db.acquire_connection();
-    auto* conn = connection->operator->();
-    if (!conn || !conn->is_connected()) return false;
-
-    std::string sql = db::sql::build_outbox_requeue_expired_leases();
-    return execute_with_deadlock_retry(conn, sql, "requeue_expired_leases", 0);
+    const auto sql = db::sql::build_outbox_mark_dead(outbox_id, lease_owner, error_message, conn);
+    return execute_single_row_update(conn, sql, "mark_dead", outbox_id);
 }
 
 // ---- helpers ----
@@ -261,11 +294,6 @@ std::string OutboxRepository::extract_domain(const std::string& email) {
     const auto at_pos = email.find('@');
     if (at_pos == std::string::npos || at_pos + 1 >= email.size()) return {};
     return email.substr(at_pos + 1);
-}
-
-std::string OutboxRepository::escape_or_empty(IDBConnection* conn, const std::string& value) {
-    if (!conn) return value;
-    return conn->escape_string(value);
 }
 
 } // namespace outbound
