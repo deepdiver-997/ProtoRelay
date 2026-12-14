@@ -14,6 +14,9 @@
 #include "mail_system/back/algorithm/snow.h"
 #include "mail_system/back/algorithm/line_folder.h"
 #include "mail_system/back/persist_storage/persistent_queue.h"
+#include "mail_system/back/persist_storage/inbound_durable_spool.h"
+#include "mail_system/back/persist_storage/inbound_spool_body_budget.h"
+#include "mail_system/back/repository/inbound_spool_recipients.h"
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
 #include "mail_system/back/persist_storage/smtp_durable_spool.h"
 #endif
@@ -56,6 +59,7 @@ public:
         std::shared_ptr<TraditionalSmtpsFsm<ConnectionType>> fsm);
 
     ~SmtpsSession() {
+        if (inbound_spool_slot_) inbound_spool_budget_->release();
         this->session_authenticated_ = context_.is_authenticated;
     }
 
@@ -87,6 +91,22 @@ public:
     void create_mail_on_data_command();
     using SubmitComplete = std::function<void(SmtpSubmissionResult)>;
     void async_submit_mail(InboundAckMode ack_mode, std::chrono::milliseconds timeout, SubmitComplete complete);
+    void set_inbound_spool(std::shared_ptr<persist_storage::InboundDurableSpool> spool,
+                           std::shared_ptr<storage::IStorageProvider> writer,
+                           std::shared_ptr<persist_storage::InboundSpoolBodyBudget> budget) {
+        inbound_spool_ = std::move(spool);
+        inbound_spool_writer_ = std::move(writer);
+        inbound_spool_budget_ = std::move(budget);
+    }
+    bool reserve_inbound_spool_body() {
+        if (!inbound_spool_) return true;
+        if (inbound_spool_slot_ || !inbound_spool_allows_data()) return false;
+        inbound_spool_slot_ = inbound_spool_budget_ && inbound_spool_budget_->try_acquire();
+        return inbound_spool_slot_;
+    }
+    bool uses_inbound_spool() const { return static_cast<bool>(inbound_spool_); }
+    void pin_inbound_spool_recipient(std::string address, std::function<void(repository::InboundSpoolLookup)> complete);
+    bool inbound_spool_allows_data() const;
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     void set_durable_spool(std::shared_ptr<persist_storage::SmtpDurableSpool> spool) { durable_spool_ = std::move(spool); }
     bool uses_batched_durable_spool() const { return durable_spool_ && durable_spool_->batched(); }
@@ -154,6 +174,11 @@ private:
     algorithm::LineFolder body_line_folder_;
 
     std::shared_ptr<persist_storage::PersistentQueue> persistent_queue_;
+    std::shared_ptr<persist_storage::InboundDurableSpool> inbound_spool_;
+    std::shared_ptr<storage::IStorageProvider> inbound_spool_writer_;
+    std::shared_ptr<persist_storage::InboundSpoolBodyBudget> inbound_spool_budget_;
+    bool inbound_spool_slot_ = false;
+    std::vector<repository::InboundSpoolTarget> inbound_spool_targets_;
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     std::shared_ptr<persist_storage::SmtpDurableSpool> durable_spool_;
 #endif

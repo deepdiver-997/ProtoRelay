@@ -35,6 +35,11 @@ struct DBPoolConfig {
     unsigned int distributed_node_retry_interval = 5;
     std::vector<NodeConfig> nodes;
 
+    // Internal MySQL I/O timeout overrides for an explicitly configured service.
+    // Zero leaves the corresponding client-library default unchanged.
+    unsigned int read_timeout_seconds = 0;
+    unsigned int write_timeout_seconds = 0;
+
     void show() const {
         LOG_DATABASE_INFO("DBPoolConfig: achieve={} host={} user={} db={} port={}"
                           " initial_pool={} max_pool={} conn_timeout={} idle_timeout={}"

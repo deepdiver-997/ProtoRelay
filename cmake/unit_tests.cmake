@@ -224,6 +224,9 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
         set_tests_properties(smtp_durable_spool_test PROPERTIES TIMEOUT 45)
     endif()
 
+    pr_add_unit_test(inbound_durable_spool_test SRCS test/unit/inbound_durable_spool_test.cpp
+        LIBS protorelay_mail_core)
+
     add_executable(durable_publish_queue_test
         src/mail_system/back/persist_storage/durable_publish_queue.cpp test/unit/durable_publish_queue_test.cpp)
     target_include_directories(durable_publish_queue_test PRIVATE "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/test/unit")

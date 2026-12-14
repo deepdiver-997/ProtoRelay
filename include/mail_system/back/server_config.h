@@ -9,6 +9,7 @@
 #include "mail_system/back/mailServer/outbound/outbound_config.h"
 #include "mail_system/back/storage/storage_config.h"
 #include <nlohmann/json.hpp>
+#include <optional>
 #include <string>
 #include <cstdint>
 #include <stdexcept>
@@ -81,6 +82,7 @@ struct MailListenerConfig : public pr::ListenerConfig {
     std::string spf_mode   = "off";
     std::string dkim_mode  = "off";
     std::string dmarc_mode = "off";
+    bool inbound_spool = false;
 
     void show() const {
         LOG_SERVER_INFO("  [{}:{}] auth={} spf={} dkim={} dmarc={}",
@@ -95,11 +97,24 @@ struct MailListenerConfig : public pr::ListenerConfig {
         lc.port   = static_cast<uint16_t>(item.value("port", 0));
         lc.auth_policy = inbound_auth_policy_from_string(item.value("auth_policy", "off"));
         lc.advertise_starttls = item.value("advertise_starttls", true);
+        lc.inbound_spool = item.value("inbound_spool", false);
+        if (lc.inbound_spool) {
+            const auto type = item.value("type", std::string("tcp"));
+            if (!lc.port || item.value("port", 0) != lc.port || (type != "tcp" && type != "ssl") ||
+                item.value("auth_policy", "") != "off")
+                throw std::invalid_argument("inbound_spool listeners require TCP/TLS, a valid port and auth_policy=off");
+        }
         lc.spf_mode   = item.value("spf_mode", "off");
         lc.dkim_mode  = item.value("dkim_mode", "off");
         lc.dmarc_mode = item.value("dmarc_mode", "off");
         return lc;
     }
+};
+
+struct InboundSpoolConfig {
+    std::string journal_root;
+    std::string journal_uuid;
+    std::string write_source;
 };
 
 // ============================================================
@@ -163,6 +178,7 @@ struct ShardRouterConfig {
 struct ServerConfig : public pr::ServerConfig {
     // 扩展的监听器 (取代基类的 ListenerConfig)
     std::vector<MailListenerConfig> mail_listeners;
+    std::optional<InboundSpoolConfig> inbound_spool;
 
     bool use_database;
     pr::DBPoolConfig db_pool_config;
@@ -387,6 +403,15 @@ struct ServerConfig : public pr::ServerConfig {
                     listeners.push_back(lc);  // MailListenerConfig → pr::ListenerConfig slice
                 }
             }
+        }
+
+        inbound_spool.reset();
+        if (j.contains("inbound_spool")) {
+            const auto& spool = j.at("inbound_spool");
+            inbound_spool = InboundSpoolConfig{
+                resolve_path(filename, spool.at("journal_root").get<std::string>()),
+                spool.at("journal_uuid").get<std::string>(),
+                spool.at("write_source").get<std::string>()};
         }
 
         // 3. 加载邮件特有字段

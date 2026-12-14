@@ -24,6 +24,13 @@ const MailBodySource* RoutedMailBodyProvider::find_source(const RoutedMailBodyLo
     return &pos->second;
 }
 
+std::shared_ptr<RoutedMailBodyProvider> RoutedMailBodyProvider::with_inbound_spool_writer(const std::string& source) const {
+    if (has_active_smtp_writer()) return {};
+    const auto it = sources_->find(source);
+    if (it == sources_->end() || it->second.kind != MailBodySourceKind::local_file || !it->second.provider) return {};
+    return std::make_shared<RoutedMailBodyProvider>(legacy_, sources_, source);
+}
+
 bool RoutedMailBodyProvider::accepts_committed(std::string_view locator, std::uint64_t mail_id) const {
     RoutedMailBodyLocator parsed;
     return parse_routed_mail_body_locator(locator, parsed) && parsed.mail_id == mail_id && find_source(parsed);

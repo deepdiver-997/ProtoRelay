@@ -9,6 +9,7 @@
 #include "mail_system/back/entities/mail.h"
 #include "mail_system/back/persist_storage/persistent_queue.h"
 #include "mail_system/back/mailServer/outbound_server.h"
+#include <unordered_set>
 
 namespace mail_system {
 
@@ -21,6 +22,7 @@ public:
          std::shared_ptr<router::IShardRouter> shardRouter);
     virtual ~SmtpsServer() override;
     bool reload_config(const std::string& filename) override;
+    void refresh_metrics() override;
 
 protected:
     void stop(pr::ServerState state = pr::ServerState::Pausing) override;
@@ -34,7 +36,12 @@ protected:
 
 private:
     void log_inbound_ack_policy();
+    bool uses_inbound_spool(uint16_t port, const ListenerConfig& listener) const;
     bool m_smtpDbExperiment = false;
+    std::shared_ptr<persist_storage::InboundDurableSpool> m_inboundSpool;
+    std::shared_ptr<storage::IStorageProvider> m_inboundSpoolWriter;
+    std::shared_ptr<persist_storage::InboundSpoolBodyBudget> m_inboundSpoolBodyBudget;
+    std::unordered_set<uint16_t> m_inboundSpoolPorts;
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     std::shared_ptr<persist_storage::SmtpDurableSpool> m_durableSpool;
 #endif
