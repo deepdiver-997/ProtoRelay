@@ -1,6 +1,7 @@
 #include "mail_system/back/mailServer/mail_server_base.h"
 #include "framework/storage/local_file_storage_provider.h"
 #include "mail_system/back/bootstrap.h"
+#include "mail_system/back/common/inbound_spool_config.h"
 #include "mail_system/back/storage/routed_mail_body_provider.h"
 #include <algorithm>
 #include <stdexcept>
@@ -34,6 +35,11 @@ bool MailServerBase::reload_config(const std::string& filename) {
     Config replacement = *current;
     try {
         if (!replacement.loadFromFile(filename) || !validate_reload_structure(replacement)) return false;
+        if (current->inbound_spool || replacement.inbound_spool ||
+            has_inbound_spool_listener(*current) || has_inbound_spool_listener(replacement)) {
+            LOG_SERVER_WARN("Config reload rejected: inbound_spool is startup-only");
+            return false;
+        }
         if (replacement.inbound_ack_mode != current->inbound_ack_mode &&
             (inbound_ack_requires_queue(current->inbound_ack_mode) ||
              inbound_ack_requires_queue(replacement.inbound_ack_mode))) {

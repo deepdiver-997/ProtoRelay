@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+namespace pr { class DBPool; }
 namespace mail_system::diagnostics { class SmtpPipelineTrace; }
 namespace mail_system::router { class IShardRouter; }
 namespace mail_system::repository {
@@ -19,6 +20,19 @@ struct PersistenceOptions {
     std::string reserve_owner;
     int reserve_lease_seconds = 0;
 };
+struct InboundSpoolTarget {
+    std::string address;
+    uint64_t user_id = 0, mailbox_id = 0;
+    uint32_t uidvalidity = 0;
+};
+struct InboundSpoolReplay {
+    std::string journal_uuid;
+    uint64_t sequence = 0;
+    std::string record_digest;
+    std::vector<InboundSpoolTarget> targets;
+    // Called only after an authoritative receipt lookup misses.
+    std::function<bool()> verify_body;
+};
 struct PersistenceRequest {
     std::shared_ptr<const ::mail> message;
     PersistenceOptions options;
@@ -26,10 +40,12 @@ struct PersistenceRequest {
     std::function<bool()> retry_cancelled = {};
     std::shared_ptr<diagnostics::SmtpPipelineTrace> trace = {};
     std::optional<size_t> body_storage_shard = std::nullopt;
+    std::optional<InboundSpoolReplay> inbound_spool = std::nullopt;
 };
+enum class InboundSpoolDisposition { none, committed, deduplicated, conflict, retry };
 enum class PersistenceDisposition { failed, committed, file_only, deduplicated };
-// commit_uncertain: COMMIT was attempted, but a durable row for this exact
-// split-mail key could not be confirmed. The caller must not erase anything.
+// commit_uncertain: COMMIT was attempted, but durable evidence for this exact
+// split-mail key or inbound spool receipt could not be confirmed. Do not erase anything.
 enum class PersistenceTransaction { not_started, committed, rolled_back, rollback_failed, commit_uncertain };
 // The persistence boundary returns records, not mutable output pointers or an
 // OutboundServer dependency. Records are publishable only after commit.
@@ -52,6 +68,9 @@ struct PersistenceResult {
     std::optional<PersistenceDbFailure> db_failure = std::nullopt;
     // Batch transaction results may not use legacy ID-only compensation.
     bool batch_publication = false;
+    InboundSpoolDisposition inbound_spool = InboundSpoolDisposition::none;
+    // Result confirmed by matching an existing receipt rather than a COMMIT acknowledgment.
+    bool spool_replayed = false;
     bool success() const { return disposition != PersistenceDisposition::failed; }
 };
 struct RecipientPersistenceResult {
@@ -81,6 +100,14 @@ public:
     // Best effort metadata-only cleanup; the queue owns body/attachment files.
     virtual PersistenceEraseResult erase_metadata(const PersistenceEraseRequest&) = 0;
 };
-std::shared_ptr<IPersistenceRepository> make_sql_persistence_repository(std::shared_ptr<router::IShardRouter>,
-                                                                       bool async_mailbox = false);
+struct InboundSpoolWriterIdentity {
+    std::string schema_name;
+    std::string server_uuid;
+};
+// Throws on an unsupported writer or incompatible schema. Only return non-secret identity data.
+InboundSpoolWriterIdentity check_inbound_spool_database(pr::DBPool&, const std::string& expected_schema);
+
+std::shared_ptr<IPersistenceRepository> make_sql_persistence_repository(
+    std::shared_ptr<router::IShardRouter>, bool async_mailbox = false,
+    std::optional<InboundSpoolWriterIdentity> spool_writer = std::nullopt);
 } // namespace mail_system::repository

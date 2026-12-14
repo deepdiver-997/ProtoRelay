@@ -450,6 +450,29 @@ void dedup_and_file_only_are_distinct_successes() {
     repository->persist_async({}, [&](PersistenceResult result) { assert(!result.success()); ++calls; });
     assert(calls == 2);
 }
+void spool_never_accepts_file_only_or_mock_mysql() {
+    Fixture f;
+    f.mail->to = {"recipient@local.test"};
+    int verifies = 0;
+    f.request.inbound_spool = InboundSpoolReplay{std::string(32, 'a'), 1, std::string(64, 'b'),
+        {{f.mail->to.front(), 41, 7, 8}}, [&] { ++verifies; return true; }};
+    const InboundSpoolWriterIdentity claimed{"test", "00000000-0000-4000-8000-0123456789ab"};
+    int callbacks = 0;
+    for (const auto& repository : {make_sql_persistence_repository({}, false, claimed), f.repository,
+                                   make_sql_persistence_repository(f.router, false, claimed)}) {
+        repository->persist_async(f.request, [&](PersistenceResult result) {
+            ++callbacks;
+            assert(!result.success() && result.inbound_spool == InboundSpoolDisposition::retry);
+            assert(!result.spool_replayed && result.transaction == PersistenceTransaction::not_started);
+            assert(result.outbox_records.empty());
+        });
+        assert(repository->persist_recipient_copies(f.request, -1).empty());
+    }
+    bool rejected = false;
+    try { (void)check_inbound_spool_database(*f.pool, claimed.schema_name); }
+    catch (const std::runtime_error&) { rejected = true; }
+    assert(rejected && callbacks == 3 && verifies == 0 && f.pool->checkouts == 0 && !f.db->pending());
+}
 void sent_and_mapping_failures_rollback() {
     for (int failure = 0; failure != 3; ++failure) {
         Fixture f; f.mail->save_sent_copy = true; f.start(); f.metadata();
@@ -577,7 +600,8 @@ int main() {
     success_snapshots_and_commit_boundary(); reserved_rows_describe_the_legacy_database_values(); rollback_completion_and_connection_quarantine();
     inline_deadlock_retries_with_a_fresh_lease_and_attempt(); inline_retry_is_bounded_and_respects_cancellation();
     non_retryable_inline_failures_preserve_the_original_snapshot(); inline_deadlock_with_deferred_rollback_does_not_retry();
-    split_commit_failure_requires_a_fresh_exact_database_match(); dedup_and_file_only_are_distinct_successes(); sent_and_mapping_failures_rollback();
+    split_commit_failure_requires_a_fresh_exact_database_match(); dedup_and_file_only_are_distinct_successes();
+    spool_never_accepts_file_only_or_mock_mysql(); sent_and_mapping_failures_rollback();
     delayed_driver_and_mapping_exceptions_finish_once();
     async_inbox_holds_lease_and_blocks_continuation_until_callback();
     async_inbox_inline_deadlock_retries_without_deferred_evidence();

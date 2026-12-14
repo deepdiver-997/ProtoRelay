@@ -30,6 +30,7 @@ public:
     bool has_active_smtp_writer() const { return !smtp_write_source_.empty(); }
     const std::string& smtp_write_source() const { return smtp_write_source_; }
     std::shared_ptr<IStorageProvider> smtp_write_provider() const;
+    std::shared_ptr<RoutedMailBodyProvider> with_inbound_spool_writer(const std::string& source) const;
     bool accepts_committed(std::string_view locator, std::uint64_t mail_id) const;
     bool has_legacy_metadata_cache() const;
 

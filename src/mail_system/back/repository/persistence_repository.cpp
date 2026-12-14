@@ -1,6 +1,8 @@
 #include "mail_system/back/repository/persistence_repository.h"
 #include "mail_system/back/common/safe_parse.h"
 #include "mail_system/back/common/logger.h"
+#include "mail_system/back/db/mysql_pool.h"
+#include "mail_system/back/db/mysql_service.h"
 #include "mail_system/back/db/sql_queries.h"
 #include "mail_system/back/diagnostics/smtp_pipeline_trace.h"
 #include "mail_system/back/router/i_shard_router.h"
@@ -12,7 +14,9 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <memory>
+#include <set>
 #include <optional>
 #include <string>
 #include <stdexcept>
@@ -97,6 +101,431 @@ bool reopen_for_commit_check(pr::IDBConnection& connection) {
     connection.disconnect();
     return connection.connect();
 }
+using SpoolDisposition = InboundSpoolDisposition;
+constexpr auto kSpoolReceipt = "SELECT mail_id, record_digest, outcome FROM smtp_inbound_spool_receipts "
+                               "WHERE journal_uuid=? AND `sequence`=CAST(? AS UNSIGNED)";
+constexpr auto kInsertSpoolReceipt = "INSERT INTO smtp_inbound_spool_receipts "
+                                     "(journal_uuid, `sequence`, mail_id, record_digest, outcome) VALUES (?,?,?,?,?)";
+constexpr auto kSpoolDuplicateKey = 1062u;
+constexpr auto kSpoolUidLimit = std::numeric_limits<uint32_t>::max();
+constexpr auto kSpoolIdLimit = static_cast<uint64_t>(std::numeric_limits<int64_t>::max());
+
+bool hex_identity(const std::string& value, size_t length) {
+    return value.size() == length && std::all_of(value.begin(), value.end(), [](char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+    });
+}
+bool spool_db_id(uint64_t id) { return id && id <= kSpoolIdLimit; }
+
+bool spool_server_uuid(const std::string& value) {
+    if (value.size() != 36) return false;
+    bool nonzero = false;
+    for (size_t i = 0; i < value.size(); ++i) {
+        const auto c = value[i];
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return false;
+        } else {
+            if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'))) return false;
+            if (c != '0') nonzero = true;
+        }
+    }
+    return nonzero;
+}
+
+std::optional<InboundSpoolWriterIdentity> read_spool_writer(pr::IDBConnection& connection,
+                                                           const std::string& expected_schema) {
+    if (expected_schema.empty() || expected_schema.size() > 256 || expected_schema.find('\0') != std::string::npos ||
+        !connection.is_connected()) return std::nullopt;
+    const auto rows = connection.query("SELECT DATABASE() AS schema_name, @@GLOBAL.server_uuid AS server_uuid, "
+                                       "@@GLOBAL.read_only AS ro, @@GLOBAL.super_read_only AS sro, "
+                                       "@@GLOBAL.innodb_flush_log_at_trx_commit AS flush_on_commit, "
+                                       "@@GLOBAL.log_bin AS binlog, @@GLOBAL.sync_binlog AS sync_binlog", {});
+    if (!rows || rows->get_row_count() != 1 || rows->get_value(0, "ro") != "0" || rows->get_value(0, "sro") != "0" ||
+        rows->get_value(0, "flush_on_commit") != "1") return std::nullopt;
+    const auto binlog = rows->get_value(0, "binlog");
+    if (binlog != "0" && (binlog != "1" || rows->get_value(0, "sync_binlog") != "1")) return std::nullopt;
+    auto schema = rows->get_value(0, "schema_name");
+    auto uuid = rows->get_value(0, "server_uuid");
+    if (schema != expected_schema || !spool_server_uuid(uuid)) return std::nullopt;
+    return InboundSpoolWriterIdentity{std::move(schema), std::move(uuid)};
+}
+
+bool spool_receipt_columns_match(pr::IDBConnection& conn) {
+    // Match migration_smtp_inbound_spool_receipts.sql, not just the projection
+    // used for replay. A mismatched type, charset or default must fail startup.
+    const auto columns = conn.query(
+        "SELECT COLUMN_NAME AS name, DATA_TYPE AS data_type, COLUMN_TYPE AS column_type, "
+        "IS_NULLABLE AS nullable, CHARACTER_SET_NAME AS charset, COLLATION_NAME AS collation_name, "
+        "COLUMN_DEFAULT IS NULL AS default_is_null, LOWER(COLUMN_DEFAULT) AS default_value, EXTRA AS extra "
+        "FROM INFORMATION_SCHEMA.COLUMNS WHERE CAST(TABLE_SCHEMA AS BINARY)=CAST(DATABASE() AS BINARY) "
+        "AND CAST(TABLE_NAME AS BINARY)='smtp_inbound_spool_receipts' ORDER BY ORDINAL_POSITION", {});
+    static constexpr struct {
+        const char* name;
+        const char* type;
+        const char* full_type;
+        const char* display_width_type;
+        bool ascii;
+    } expected[]{
+        {"journal_uuid", "char", "char(32)", "", true},
+        {"sequence", "bigint", "bigint unsigned", "bigint(20) unsigned", false},
+        {"mail_id", "bigint", "bigint unsigned", "bigint(20) unsigned", false},
+        {"record_digest", "char", "char(64)", "", true},
+        {"outcome", "smallint", "smallint unsigned", "smallint(5) unsigned", false},
+        {"created_at", "timestamp", "timestamp", "", false},
+    };
+    if (!columns || columns->get_row_count() != sizeof(expected) / sizeof(expected[0])) return false;
+    for (size_t i = 0; i < columns->get_row_count(); ++i) {
+        const auto& spec = expected[i];
+        const auto type = columns->get_value(i, "column_type");
+        if (columns->get_value(i, "name") != spec.name || columns->get_value(i, "data_type") != spec.type ||
+            (type != spec.full_type && (!*spec.display_width_type || type != spec.display_width_type)) ||
+            columns->get_value(i, "nullable") != "NO" || columns->get_value(i, "charset") != (spec.ascii ? "ascii" : "") ||
+            columns->get_value(i, "collation_name") != (spec.ascii ? "ascii_bin" : "")) return false;
+        const auto extra = lower(columns->get_value(i, "extra"));
+        if (i == 5) {
+            const auto value = columns->get_value(i, "default_value");
+            if (columns->get_value(i, "default_is_null") != "0" ||
+                (value != "current_timestamp" && value != "current_timestamp()") ||
+                (!extra.empty() && extra != "default_generated")) return false;
+        } else if (columns->get_value(i, "default_is_null") != "1" || !extra.empty()) return false;
+    }
+    return true;
+}
+
+std::string compact_schema_sql(std::string sql) {
+    sql.erase(std::remove_if(sql.begin(), sql.end(), [](unsigned char c) { return c == '`' || std::isspace(c); }), sql.end());
+    return lower(std::move(sql));
+}
+
+void check_spool_schema(pr::IDBConnection& conn) {
+    const auto tables = conn.query(
+        "SELECT COUNT(*) AS n FROM INFORMATION_SCHEMA.TABLES "
+        "WHERE CAST(TABLE_SCHEMA AS BINARY)=CAST(DATABASE() AS BINARY) AND ENGINE='InnoDB' AND TABLE_TYPE='BASE TABLE' "
+        "AND CAST(TABLE_NAME AS BINARY) IN ('mails','mail_recipients','mailboxes','mail_mailbox','imap_mailbox_uid',"
+        "'imap_mailbox_state','imap_uid_schema','attachments','users','smtp_inbound_spool_receipts')", {});
+    if (!tables || tables->get_row_count() != 1 || tables->get_value(0, "n") != "10" || !spool_receipt_columns_match(conn))
+        throw std::runtime_error("Inbound spool requires transactional tables and the exact receipt column schema");
+
+    const auto key = conn.query(
+        "SELECT INDEX_NAME AS index_name, COLUMN_NAME AS name, SUB_PART IS NULL AS unprefixed "
+        "FROM INFORMATION_SCHEMA.STATISTICS WHERE CAST(TABLE_SCHEMA AS BINARY)=CAST(DATABASE() AS BINARY) "
+        "AND CAST(TABLE_NAME AS BINARY)='smtp_inbound_spool_receipts' AND NON_UNIQUE=0 ORDER BY SEQ_IN_INDEX", {});
+    const auto foreign_keys = conn.query(
+        "SELECT COUNT(*) AS n FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS "
+        "WHERE CAST(CONSTRAINT_SCHEMA AS BINARY)=CAST(DATABASE() AS BINARY) "
+        "AND CAST(TABLE_NAME AS BINARY)='smtp_inbound_spool_receipts'", {});
+    if (!key || key->get_row_count() != 2 || key->get_value(0, "name") != "journal_uuid" ||
+        key->get_value(1, "name") != "sequence" || key->get_value(0, "index_name") != "PRIMARY" ||
+        key->get_value(1, "index_name") != "PRIMARY" || key->get_value(0, "unprefixed") != "1" ||
+        key->get_value(1, "unprefixed") != "1" ||
+        !foreign_keys || foreign_keys->get_row_count() != 1 || foreign_keys->get_value(0, "n") != "0")
+        throw std::runtime_error("Inbound spool requires the canonical receipt key and no secondary unique or foreign keys");
+
+    const auto checks = conn.query(
+        "SELECT c.CHECK_CLAUSE AS check_expression, t.ENFORCED AS enforced FROM INFORMATION_SCHEMA.TABLE_CONSTRAINTS t "
+        "JOIN INFORMATION_SCHEMA.CHECK_CONSTRAINTS c ON CAST(c.CONSTRAINT_SCHEMA AS BINARY)=CAST(t.CONSTRAINT_SCHEMA AS BINARY) "
+        "AND CAST(c.CONSTRAINT_NAME AS BINARY)=CAST(t.CONSTRAINT_NAME AS BINARY) WHERE t.CONSTRAINT_TYPE='CHECK' "
+        "AND CAST(t.TABLE_SCHEMA AS BINARY)=CAST(DATABASE() AS BINARY) "
+        "AND CAST(t.TABLE_NAME AS BINARY)='smtp_inbound_spool_receipts'", {});
+    if (!checks || checks->get_row_count() != 1 || checks->get_value(0, "enforced") != "YES")
+        throw std::runtime_error("Inbound spool requires the single enforced receipt CHECK constraint");
+    const auto clause = compact_schema_sql(checks->get_value(0, "check_expression"));
+    // Accept the migration spelling and MySQL's parenthesized rendering.
+    if (clause != "sequence>0andmail_id>0andoutcomein(1,2)" && clause != "(sequence>0andmail_id>0andoutcomein(1,2))" &&
+        clause != "(sequence>0)and(mail_id>0)and(outcomein(1,2))" && clause != "((sequence>0)and(mail_id>0)and(outcomein(1,2)))")
+        throw std::runtime_error("Inbound spool receipt CHECK constraint differs from the migration");
+
+    const auto triggers = conn.query(
+        "SELECT TRIGGER_NAME AS name, EVENT_OBJECT_TABLE AS table_name, ACTION_TIMING AS timing, "
+        "EVENT_MANIPULATION AS event_name, ACTION_STATEMENT AS body "
+        "FROM INFORMATION_SCHEMA.TRIGGERS WHERE CAST(TRIGGER_SCHEMA AS BINARY)=CAST(DATABASE() AS BINARY) "
+        "AND (CAST(TRIGGER_NAME AS BINARY) IN ('after_mailbox_insert_imap_uid32','after_mail_mailbox_insert_imap_uid32') "
+        "OR CAST(EVENT_OBJECT_TABLE AS BINARY)='smtp_inbound_spool_receipts')", {});
+    bool mailbox_trigger = false, link_trigger = false;
+    if (triggers && triggers->get_row_count() == 2) {
+        for (size_t i = 0; i < triggers->get_row_count(); ++i) {
+            if (triggers->get_value(i, "timing") != "AFTER" || triggers->get_value(i, "event_name") != "INSERT") continue;
+            const auto name = triggers->get_value(i, "name"), table = triggers->get_value(i, "table_name");
+            const auto body = compact_schema_sql(triggers->get_value(i, "body"));
+            // Catch missing/wrong-version/no-op triggers, not arbitrary DBA-written trigger semantics.
+            mailbox_trigger |= name == "after_mailbox_insert_imap_uid32" && table == "mailboxes" &&
+                body.find("insertintoimap_mailbox_state(mailbox_id,uidvalidity,uidnext)values(") != std::string::npos &&
+                body.find("updateimap_uid_schemasetnext_uidvalidity=") != std::string::npos;
+            link_trigger |= name == "after_mail_mailbox_insert_imap_uid32" && table == "mail_mailbox" &&
+                body.find("insertintoimap_mailbox_uid(mail_mailbox_id,mailbox_id,uid)values(") != std::string::npos &&
+                body.find("updateimap_mailbox_statesetuidnext=") != std::string::npos;
+        }
+    }
+    if (!mailbox_trigger || !link_trigger)
+        throw std::runtime_error("Inbound spool requires the IMAP UID32 AFTER INSERT triggers and no receipt triggers");
+    const auto uid = conn.query("SELECT ready FROM imap_uid_schema WHERE id=1", {});
+    if (!uid || uid->get_row_count() != 1 || uid->get_value(0, "ready") != "1")
+        throw std::runtime_error("Inbound spool requires the ready IMAP UID32 schema");
+}
+
+// This function sees only the immutable receipt table. A positive comparison
+// does not need the body, user, mail, mailbox or UID rows to still exist.
+SpoolDisposition match_spool_receipt(const std::shared_ptr<pr::IDBResult>& rows, uint64_t expected_mail_id,
+                                     const std::string& digest) {
+    if (!rows) return SpoolDisposition::retry;
+    if (!rows->get_row_count()) return SpoolDisposition::none;
+    uint64_t id = 0;
+    if (rows->get_row_count() != 1 || !parse_uint(rows->get_value(0, "mail_id"), id) || id != expected_mail_id ||
+        rows->get_value(0, "record_digest") != digest) return SpoolDisposition::conflict;
+    const auto outcome = rows->get_value(0, "outcome");
+    if (outcome == "1") return SpoolDisposition::committed;
+    if (outcome == "2") return SpoolDisposition::deduplicated;
+    return SpoolDisposition::conflict;
+}
+
+bool valid_spool_payload(const PersistenceRequest& request) {
+    const auto& message = *request.message;
+    const auto& replay = *request.inbound_spool;
+    const auto& targets = replay.targets;
+    auto has_nul = [](const std::string& text) { return text.find('\0') != std::string::npos; };
+    if (request.body_storage_shard.value_or(0) != 0 || message.save_sent_copy || targets.empty() ||
+        targets.size() > 256 || targets.size() != message.to.size() || targets.size() != message.ids.size() ||
+        message.from.size() > 255 || has_nul(message.from) || message.source_message_id.size() > 255 ||
+        has_nul(message.source_message_id) || message.subject.size() > 16 * 1024 || message.body_path.empty() ||
+        message.body_path.size() > 512 || has_nul(message.body_path) || storage::is_pending_local_segment_key(message.body_path) ||
+        message.send_time <= 0 || message.attachments.size() > 1024 ||
+        request.options.local_domain.empty() || request.options.local_domain.size() > 255) return false;
+    std::set<uint64_t> ids, users, mailboxes;
+    const auto local_domain = lower(request.options.local_domain);
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const auto& target = targets[i];
+        if (message.to[i].size() > 255 || message.to[i] != target.address || target.address.empty() ||
+            target.address.size() > 255 || target.address.front() == '@' || has_nul(target.address) ||
+            domain(target.address) != local_domain ||
+            !spool_db_id(target.user_id) || !spool_db_id(target.mailbox_id) || !target.uidvalidity ||
+            !spool_db_id(message.ids[i]) || !ids.insert(message.ids[i]).second ||
+            !users.insert(target.user_id).second || !mailboxes.insert(target.mailbox_id).second) return false;
+    }
+    return std::all_of(message.attachments.begin(), message.attachments.end(), [&](const auto& attachment) {
+        return attachment.filename.size() <= 1024 && attachment.filepath.size() <= 255 && !has_nul(attachment.filepath) &&
+               attachment.mime_type.size() <= 1024 && attachment.file_size <= kSpoolIdLimit;
+    });
+}
+
+// The engine calls this synchronous, MySQL-only operation on its replay worker.
+// All writes use one lease and one transaction; the normal async path below is unchanged.
+PersistenceResult persist_spooled_inbound(const PersistenceRequest& request,
+                                          const std::shared_ptr<router::IShardRouter>& router,
+                                          const std::optional<InboundSpoolWriterIdentity>& writer) {
+    PersistenceResult result;
+    std::shared_ptr<DatabaseOwner> database;
+    pr::IDBConnection* conn = nullptr;
+    bool transaction = false;
+    auto rollback = [&] {
+        if (!transaction) return;
+        transaction = false;
+        bool ok = false;
+        try { if (conn->is_connected()) ok = conn->rollback(); } catch (...) {}
+        if (!ok) disconnect(database);
+        result.transaction = ok ? PersistenceTransaction::rolled_back : PersistenceTransaction::rollback_failed;
+    };
+    auto failed = [&](SpoolDisposition disposition, const char* error) {
+        rollback();
+        result.inbound_spool = disposition;
+        result.error = error;
+        return std::move(result);
+    };
+    auto confirmed = [&](SpoolDisposition outcome, bool replayed) {
+        result.inbound_spool = outcome;
+        result.spool_replayed = replayed;
+        result.disposition = outcome == SpoolDisposition::committed ? PersistenceDisposition::committed
+                                                                     : PersistenceDisposition::deduplicated;
+        result.transaction = PersistenceTransaction::committed;
+        result.db_failure.reset();
+        return std::move(result);
+    };
+    auto stopped = [&] { return failed(SpoolDisposition::retry, "Inbound spool publication stopped before commit"); };
+    try {
+        if (retry_cancelled(request)) return stopped();
+        if (!writer || writer->schema_name.empty() || !spool_server_uuid(writer->server_uuid))
+            return failed(SpoolDisposition::retry, "Inbound spool requires a verified MySQL writer identity");
+        auto pool = router && router->shard_count() == 1 ? router->get_db_pool(0) : nullptr;
+        if (!std::dynamic_pointer_cast<MySQLPool>(pool) || !MySQLService::prepare_worker_thread())
+            return failed(SpoolDisposition::retry, "Inbound spool requires a single MySQL writer shard");
+        database = std::make_shared<DatabaseOwner>(std::move(pool), request.trace.get());
+        if (!database->valid() || !dynamic_cast<MySQLConnection*>(database->connection()))
+            return failed(SpoolDisposition::retry, "Inbound spool database unavailable");
+        conn = database->connection();
+        auto db_retry = [&](const char* stage) {
+            result.db_failure = capture_db_failure(*conn, stage);
+            const auto& sqlstate = result.db_failure->error.sqlstate;
+            const bool permanent = sqlstate.compare(0, 2, "22") == 0 || sqlstate.compare(0, 2, "42") == 0;
+            if (permanent)
+                LOG_PERSISTENT_QUEUE_WARN("Inbound spool publication blocked stage={} errno={} sqlstate={}",
+                                          stage, result.db_failure->error.native_code, sqlstate);
+            return failed(permanent ? SpoolDisposition::conflict : SpoolDisposition::retry,
+                          "Inbound spool database operation failed");
+        };
+        auto same_writer = [&] {
+            const auto actual = read_spool_writer(*conn, writer->schema_name);
+            return actual && actual->server_uuid == writer->server_uuid;
+        };
+        if (request.trace) request.trace->mark(SmtpStage::begin);
+        transaction = true; // Even a throwing begin can have reached the server.
+        if (!conn->begin_transaction()) return db_retry("begin_inbound_spool");
+        if (!same_writer()) return db_retry("verify_inbound_spool_writer");
+        const auto& replay = *request.inbound_spool;
+        if (!request.message || !spool_db_id(request.message->id) || !replay.sequence ||
+            !hex_identity(replay.journal_uuid, 32) || replay.journal_uuid.find_first_not_of('0') == std::string::npos ||
+            !hex_identity(replay.record_digest, 64))
+            return failed(SpoolDisposition::conflict, "Invalid inbound spool receipt identity");
+        const auto& message = *request.message;
+        const auto mail_id = std::to_string(message.id);
+        const std::vector<std::string> key{replay.journal_uuid, std::to_string(replay.sequence)};
+        auto receipt = [&](bool lock) {
+            return match_spool_receipt(conn->query(lock ? std::string(kSpoolReceipt) + " FOR UPDATE" : kSpoolReceipt, key),
+                                       message.id, replay.record_digest);
+        };
+        auto receipt_success = [](SpoolDisposition outcome) {
+            return outcome == SpoolDisposition::committed || outcome == SpoolDisposition::deduplicated;
+        };
+        const auto prior = receipt(true);
+        if (prior == SpoolDisposition::retry) return db_retry("read_inbound_spool_receipt");
+        if (prior == SpoolDisposition::conflict)
+            return failed(prior, "Inbound spool receipt conflicts with record");
+        if (receipt_success(prior)) {
+            rollback(); // End the read-only locking transaction, not the confirmed publication.
+            return confirmed(prior, true);
+        }
+
+        if (!valid_spool_payload(request))
+            return failed(SpoolDisposition::conflict, "Invalid inbound spool message or target metadata");
+        if (!replay.verify_body || !replay.verify_body())
+            return failed(SpoolDisposition::retry, "Inbound spool body verification failed");
+
+        const auto gate = conn->query("SELECT ready FROM imap_uid_schema WHERE id=1 LOCK IN SHARE MODE", {});
+        if (!gate) return db_retry("read_inbound_spool_uid_gate");
+        if (gate->get_row_count() != 1 || gate->get_value(0, "ready") != "1")
+            return failed(SpoolDisposition::retry, "Inbound spool IMAP UID schema is not ready");
+        // Stable lock order for records whose recipient lists overlap. Keep
+        // the row locks through the receipt/UID commit, never re-resolve aliases.
+        const auto& targets = replay.targets;
+        std::vector<size_t> order;
+        order.reserve(targets.size());
+        for (size_t i = 0; i < targets.size(); ++i) order.push_back(i);
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return targets[a].mailbox_id < targets[b].mailbox_id; });
+        std::vector<uint32_t> uidnext(targets.size());
+        for (auto i : order) {
+            if (retry_cancelled(request)) return stopped();
+            const auto& target = targets[i];
+            const auto rows = conn->query(
+                "SELECT u.mail_address, s.uidvalidity, s.uidnext "
+                "FROM mailboxes b JOIN users u ON u.id=b.user_id JOIN imap_mailbox_state s ON s.mailbox_id=b.id "
+                "WHERE b.id=CAST(? AS UNSIGNED) AND u.id=CAST(? AS UNSIGNED) "
+                "AND b.box_type=1 AND b.is_system=1 AND u.status=1 FOR UPDATE",
+                {std::to_string(target.mailbox_id), std::to_string(target.user_id)});
+            if (!rows) return db_retry("lock_inbound_spool_target");
+            if (rows->get_row_count() != 1 || rows->get_value(0, "mail_address") != target.address ||
+                parse_imap_nz_number(rows->get_value(0, "uidvalidity")) != target.uidvalidity ||
+                !(uidnext[i] = parse_imap_nz_number(rows->get_value(0, "uidnext"))))
+                return failed(SpoolDisposition::conflict, "Inbound spool pinned target changed");
+        }
+
+        // The receipt miss does not prove there is no equivalent live delivery.
+        // Preserve the all-recipient rule, but neither a case/accent-equivalent
+        // Message-ID nor a stale recipient row without its pinned inbox UID can
+        // justify discarding an accepted record. The first ID predicate can use
+        // the existing collation index; the binary predicate is authoritative.
+        bool deduplicated = !message.source_message_id.empty();
+        if (deduplicated) {
+            for (auto i : order) {
+                if (retry_cancelled(request)) return stopped();
+                const auto& target = targets[i];
+                const auto matches = conn->query(
+                    "SELECT 1 FROM mail_recipients r JOIN mails m ON m.id=r.mail_id "
+                    "JOIN mail_mailbox l ON l.mail_id=r.mail_id "
+                    "JOIN imap_mailbox_uid u ON u.mail_mailbox_id=l.id AND u.mailbox_id=l.mailbox_id "
+                    "WHERE r.sender=? AND r.recipient=? AND r.source_message_id=? "
+                    "AND CAST(r.source_message_id AS BINARY)=CAST(? AS BINARY) "
+                    "AND l.mailbox_id=CAST(? AS UNSIGNED) AND l.user_id=CAST(? AS UNSIGNED) AND l.is_deleted=0 "
+                    "AND u.uid>0 AND u.uid<CAST(? AS UNSIGNED) LIMIT 1 LOCK IN SHARE MODE",
+                    {message.from, target.address, message.source_message_id, message.source_message_id,
+                     std::to_string(target.mailbox_id), std::to_string(target.user_id), std::to_string(uidnext[i])});
+                if (!matches) return db_retry("deduplicate_inbound_spool");
+                if (!matches->get_row_count()) { deduplicated = false; break; }
+            }
+        }
+        if (!deduplicated) {
+            if (std::find(uidnext.begin(), uidnext.end(), kSpoolUidLimit) != uidnext.end())
+                return failed(SpoolDisposition::conflict, "Inbound spool pinned mailbox has exhausted UIDs");
+            if (!conn->execute("INSERT INTO mails (id, subject, body_path, send_time) VALUES (?,?,?,FROM_UNIXTIME(?))",
+                               {mail_id, db::sql::clip_subject_for_db(message.subject), message.body_path, std::to_string(message.send_time)}))
+                return db_retry("insert_inbound_spool_mail");
+            for (auto i : order) {
+                if (retry_cancelled(request)) return stopped();
+                const auto& target = targets[i];
+                const auto mailbox = std::to_string(target.mailbox_id), user = std::to_string(target.user_id);
+                if (!conn->execute("INSERT INTO mail_recipients (id, mail_id, sender, recipient, status, source_message_id) "
+                                   "VALUES (?,?,?,?,1,?)", {std::to_string(message.ids[i]), mail_id, message.from,
+                                                            target.address, message.source_message_id}))
+                    return db_retry("insert_inbound_spool_recipient");
+                if (!conn->execute("INSERT INTO mail_mailbox (mail_id, mailbox_id, user_id) VALUES (?,?,?)", {mail_id, mailbox, user}))
+                    return db_retry("insert_inbound_spool_mailbox");
+                // Check our own writes before recording success. Missing UID
+                // triggers must never allow a receipt without UID publication.
+                const auto published = conn->query(
+                    "SELECT m.uid, s.uidnext, s.uidvalidity FROM mail_mailbox l "
+                    "JOIN imap_mailbox_uid m ON m.mail_mailbox_id=l.id AND m.mailbox_id=l.mailbox_id "
+                    "JOIN imap_mailbox_state s ON s.mailbox_id=l.mailbox_id "
+                    "WHERE l.mail_id=CAST(? AS UNSIGNED) AND l.mailbox_id=CAST(? AS UNSIGNED) "
+                    "AND l.user_id=CAST(? AS UNSIGNED) AND l.is_deleted=0", {mail_id, mailbox, user});
+                if (!published) return db_retry("verify_inbound_spool_uid");
+                if (published->get_row_count() != 1 ||
+                    parse_imap_nz_number(published->get_value(0, "uid")) != uidnext[i] ||
+                    parse_imap_nz_number(published->get_value(0, "uidnext")) != uidnext[i] + 1 ||
+                    parse_imap_nz_number(published->get_value(0, "uidvalidity")) != target.uidvalidity)
+                    return failed(SpoolDisposition::retry, "Inbound spool IMAP UID publication could not be verified");
+            }
+            for (const auto& attachment : message.attachments) {
+                if (retry_cancelled(request)) return stopped();
+                if (!conn->execute("INSERT INTO attachments (mail_id, filename, filepath, file_size, mime_type) VALUES (?,?,?,?,?)",
+                                   {mail_id, db::sql::clip_filename_for_db(attachment.filename), attachment.filepath,
+                                    std::to_string(attachment.file_size), db::sql::clip_mime_type_for_db(attachment.mime_type)}))
+                    return db_retry("insert_inbound_spool_attachment");
+            }
+        }
+        const auto outcome = deduplicated ? SpoolDisposition::deduplicated : SpoolDisposition::committed;
+        // A uniqueness race or uncertain COMMIT can only be resolved by an
+        // exact receipt re-read on a fresh connection to the same writer.
+        auto reread = [&] {
+            try {
+                if (reopen_for_commit_check(*conn) && same_writer()) {
+                    const auto observed = receipt(false);
+                    if (receipt_success(observed)) return confirmed(observed, true);
+                    if (observed == SpoolDisposition::conflict)
+                        return failed(observed, "Inbound spool receipt conflicts with record");
+                }
+            } catch (...) { disconnect(database); }
+            return failed(SpoolDisposition::retry, "Inbound spool receipt could not be confirmed");
+        };
+        if (retry_cancelled(request)) return stopped();
+        if (!conn->execute(kInsertSpoolReceipt, {key[0], key[1], mail_id, replay.record_digest, deduplicated ? "2" : "1"})) {
+            result.db_failure = capture_db_failure(*conn, "insert_inbound_spool_receipt");
+            if (result.db_failure && result.db_failure->error.native_code == kSpoolDuplicateKey) {
+                rollback();
+                return reread();
+            }
+            return failed(SpoolDisposition::retry, "Inbound spool receipt insert failed");
+        }
+        if (retry_cancelled(request)) return stopped();
+        if (request.trace) request.trace->mark(SmtpStage::db_commit_start);
+        try {
+            if (conn->commit()) { transaction = false; return confirmed(outcome, false); }
+            result.db_failure = capture_db_failure(*conn, kCommitStage);
+        } catch (...) {}
+        transaction = false; // Never issue rollback/read on the uncertain session.
+        result.transaction = PersistenceTransaction::commit_uncertain;
+        return reread();
+    } catch (...) {
+        return failed(SpoolDisposition::retry, "Inbound spool persistence failed");
+    }
+}
+
 struct PrimaryOperation : std::enable_shared_from_this<PrimaryOperation> {
     std::shared_ptr<router::IShardRouter> router;
     PersistenceRequest request;
@@ -399,10 +828,17 @@ struct PrimaryOperation : std::enable_shared_from_this<PrimaryOperation> {
 class SqlPersistenceRepository final : public IPersistenceRepository {
     std::shared_ptr<router::IShardRouter> router_;
     const bool async_mailbox_;
+    const std::optional<InboundSpoolWriterIdentity> spool_writer_;
 public:
-    SqlPersistenceRepository(std::shared_ptr<router::IShardRouter> router, bool async_mailbox)
-        : router_(std::move(router)), async_mailbox_(async_mailbox) {}
+    SqlPersistenceRepository(std::shared_ptr<router::IShardRouter> router, bool async_mailbox,
+                             std::optional<InboundSpoolWriterIdentity> spool_writer)
+        : router_(std::move(router)), async_mailbox_(async_mailbox), spool_writer_(std::move(spool_writer)) {}
     void persist_async(PersistenceRequest request, Complete complete) override {
+        if (request.inbound_spool) {
+            auto result = persist_spooled_inbound(request, router_, spool_writer_);
+            if (complete) complete(std::move(result));
+            return;
+        }
         std::shared_ptr<pr::DBPool> retry_pool;
         int retry_shard = 0;
         for (bool allow_retry = true;; allow_retry = false) {
@@ -435,7 +871,7 @@ public:
     }
     std::vector<RecipientPersistenceResult> persist_recipient_copies(const PersistenceRequest& request, int sender_shard) override {
         std::vector<RecipientPersistenceResult> results;
-        if (!request.message || !router_) return results;
+        if (request.inbound_spool || !request.message || !router_) return results;
         const auto& message = *request.message;
         for (size_t i = 0; i < message.to.size(); ++i) {
             const auto& recipient = message.to[i];
@@ -525,8 +961,21 @@ public:
     }
 };
 } // namespace
-std::shared_ptr<IPersistenceRepository> make_sql_persistence_repository(std::shared_ptr<router::IShardRouter> router,
-                                                                      bool async_mailbox) {
-    return std::make_shared<SqlPersistenceRepository>(std::move(router), async_mailbox);
+InboundSpoolWriterIdentity check_inbound_spool_database(pr::DBPool& pool, const std::string& expected_schema) {
+    if (!dynamic_cast<MySQLPool*>(&pool) || !MySQLService::prepare_worker_thread())
+        throw std::runtime_error("Inbound spool requires a live MySQL writer");
+    const auto lease = pool.acquire_connection();
+    auto* conn = lease ? dynamic_cast<MySQLConnection*>(lease->operator->()) : nullptr;
+    if (!conn) throw std::runtime_error("Inbound spool requires a live MySQL writer");
+    auto writer = read_spool_writer(*conn, expected_schema);
+    if (!writer) throw std::runtime_error("Inbound spool could not verify a writable, durable MySQL writer");
+    check_spool_schema(*conn);
+    return std::move(*writer);
+}
+
+std::shared_ptr<IPersistenceRepository> make_sql_persistence_repository(
+    std::shared_ptr<router::IShardRouter> router, bool async_mailbox,
+    std::optional<InboundSpoolWriterIdentity> spool_writer) {
+    return std::make_shared<SqlPersistenceRepository>(std::move(router), async_mailbox, std::move(spool_writer));
 }
 } // namespace mail_system::repository

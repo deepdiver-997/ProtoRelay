@@ -1,5 +1,6 @@
 #include "mail_system/back/db/mysql_service.h"
 #include "mail_system/back/common/logger.h"
+#include "framework/db/db_pool_config.h"
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -192,8 +193,11 @@ std::string MySQLResult::get_value(size_t row_index, const std::string& column_n
 
 // MySQLConnection实现
 
-MySQLConnection::MySQLConnection()
-    : m_mysql(nullptr), m_port(3306), m_connected(false) {
+MySQLConnection::MySQLConnection() : MySQLConnection(0, 0) {}
+
+MySQLConnection::MySQLConnection(unsigned int read_timeout_seconds, unsigned int write_timeout_seconds)
+    : m_mysql(nullptr), m_port(3306), m_read_timeout_seconds(read_timeout_seconds),
+      m_write_timeout_seconds(write_timeout_seconds), m_connected(false) {
     LOG_DATABASE_DEBUG("MySQLConnection constructor called");
     init_mysql();
 }
@@ -216,6 +220,18 @@ void MySQLConnection::init_mysql() {
     // 设置连接超时
     int timeout = 5;
     mysql_options(m_mysql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
+}
+
+bool MySQLConnection::apply_io_timeouts() {
+    const auto apply = [this](enum mysql_option option, const char* name, unsigned int seconds) {
+        if (seconds == 0 || mysql_options(m_mysql, option, &seconds) == 0) return true;
+        capture_connection_error();
+        LOG_DATABASE_ERROR("Failed to set {}: errno={} sqlstate={}",
+                           name, mysql_errno(m_mysql), mysql_sqlstate(m_mysql));
+        return false;
+    };
+    return apply(MYSQL_OPT_READ_TIMEOUT, "MYSQL_OPT_READ_TIMEOUT", m_read_timeout_seconds) &&
+           apply(MYSQL_OPT_WRITE_TIMEOUT, "MYSQL_OPT_WRITE_TIMEOUT", m_write_timeout_seconds);
 }
 
 void MySQLConnection::set_connection_params(
@@ -266,6 +282,7 @@ bool MySQLConnection::connect_locked() {
         LOG_DATABASE_DEBUG("MySQL not initialized, calling init_mysql()");
         init_mysql();
     }
+    if (!apply_io_timeouts()) return false;
 
     LOG_DATABASE_DEBUG("Attempting to connect to MySQL server: Host={}, Port={}, User={}, Database={}",
                       m_host, m_port, m_user, m_database);
@@ -303,6 +320,7 @@ bool MySQLConnection::connect_locked() {
             m_mysql = nullptr;
         }
         init_mysql();
+        if (!apply_io_timeouts()) return false;
 
         // 不指定数据库连接
         if (observed_connect(
@@ -417,7 +435,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
     MYSQL_STMT* stmt = mysql_stmt_init(m_mysql);
     if (!stmt) {
         capture_connection_error();
-        LOG_DB_QUERY_ERROR("MySQL stmt init error: {}", mysql_error(m_mysql));
+        LOG_DB_QUERY_ERROR("MySQL stmt init failed: errno={} sqlstate={}", mysql_errno(m_mysql), mysql_sqlstate(m_mysql));
         return nullptr;
     }
 
@@ -429,7 +447,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
 
     if (mysql_call(MySqlOp::prepare, mysql_stmt_prepare, stmt, sql.c_str(), sql.length()) != 0) {
         capture_statement_error(stmt);
-        LOG_DB_QUERY_ERROR("MySQL stmt prepare error: {}", mysql_stmt_error(stmt));
+        LOG_DB_QUERY_ERROR("MySQL stmt prepare failed: errno={} sqlstate={}", mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt));
         if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
         return nullptr;
     }
@@ -463,7 +481,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
 
         if (mysql_stmt_bind_param(stmt, binds.data()) != 0) {
             capture_statement_error(stmt);
-            LOG_DB_QUERY_ERROR("MySQL stmt bind param error: {}", mysql_stmt_error(stmt));
+            LOG_DB_QUERY_ERROR("MySQL stmt bind param failed: errno={} sqlstate={}", mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt));
             return nullptr;
         }
     }
@@ -477,7 +495,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
     }
     if (mysql_call(MySqlOp::prepared_query, mysql_stmt_execute, stmt) != 0) {
         capture_statement_error(stmt);
-        LOG_DB_QUERY_ERROR("MySQL stmt execute error: {}", mysql_stmt_error(stmt));
+        LOG_DB_QUERY_ERROR("MySQL stmt execute failed: errno={} sqlstate={}", mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt));
         if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
         return nullptr;
     }
@@ -490,7 +508,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
                 return nullptr;  // 没有结果集
             }
             capture_statement_error(stmt);
-            LOG_DB_QUERY_ERROR("MySQL stmt result metadata error: {}", mysql_stmt_error(stmt));
+            LOG_DB_QUERY_ERROR("MySQL stmt result metadata failed: errno={} sqlstate={}", mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt));
             return nullptr;
         }
 
@@ -505,7 +523,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
         // 存储结果并获取行数
         if (mysql_stmt_store_result(stmt) != 0) {
             capture_statement_error(stmt);
-            LOG_DB_QUERY_ERROR("MySQL stmt store result error: {}", mysql_stmt_error(stmt));
+            LOG_DB_QUERY_ERROR("MySQL stmt store result failed: errno={} sqlstate={}", mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt));
             if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
             mysql_free_result(meta);
             return nullptr;
@@ -532,7 +550,7 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
 
         if (mysql_stmt_bind_result(stmt, result_binds.data()) != 0) {
             capture_statement_error(stmt);
-            LOG_DB_QUERY_ERROR("MySQL stmt bind result error: {}", mysql_stmt_error(stmt));
+            LOG_DB_QUERY_ERROR("MySQL stmt bind result failed: errno={} sqlstate={}", mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt));
             mysql_free_result(meta);
             return nullptr;
         }
@@ -567,8 +585,8 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
                             // fetch_column 失败若被吞掉，row_data 会拿到
                             // "截断旧数据 + NUL 填充"的假值，必须报错
                             LOG_DB_QUERY_ERROR(
-                                "MySQL stmt_fetch_column failed: col={} msg='{}'",
-                                i, mysql_stmt_error(stmt));
+                                "MySQL stmt_fetch_column failed: col={} errno={} sqlstate={}",
+                                i, mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt));
                             mysql_free_result(meta);
                             return nullptr;
                         }
@@ -581,10 +599,8 @@ std::shared_ptr<IDBResult> MySQLConnection::query(const std::string& sql, const 
 
         if (fetch_rc != MYSQL_NO_DATA) {
             capture_statement_error(stmt);
-            // mysql_stmt_error 对部分状态（如 DATA_TRUNCATED）返回空串，
-            // 必须带上 rc 数值才有诊断价值（101=DATA_TRUNCATED）
-            LOG_DB_QUERY_ERROR("MySQL stmt fetch error: rc={} msg='{}'",
-                               fetch_rc, mysql_stmt_error(stmt));
+            LOG_DB_QUERY_ERROR("MySQL stmt fetch failed: rc={} errno={} sqlstate={}",
+                               fetch_rc, mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt));
             mysql_free_result(meta);
             return nullptr;
         }
@@ -654,7 +670,7 @@ bool MySQLConnection::execute(const std::string& sql, const std::vector<std::str
     MYSQL_STMT* stmt = mysql_stmt_init(m_mysql);
     if (!stmt) {
         capture_connection_error();
-        LOG_DB_QUERY_ERROR("MySQL stmt init error: {}", mysql_error(m_mysql));
+        LOG_DB_QUERY_ERROR("MySQL stmt init failed: errno={} sqlstate={}", mysql_errno(m_mysql), mysql_sqlstate(m_mysql));
         return false;
     }
 
@@ -664,10 +680,10 @@ bool MySQLConnection::execute(const std::string& sql, const std::vector<std::str
         ~StmtGuard() { if (s) mysql_stmt_close(s); }
     } guard{stmt};
 
-    LOG_DB_QUERY_DEBUG("Preparing statement: {}", sql);
+    LOG_DB_QUERY_DEBUG("Preparing statement: SQL length={}", sql.size());
     if (mysql_call(MySqlOp::prepare, mysql_stmt_prepare, stmt, sql.c_str(), sql.length()) != 0) {
         capture_statement_error(stmt);
-        LOG_DB_QUERY_ERROR("MySQL stmt prepare error: {}", mysql_stmt_error(stmt));
+        LOG_DB_QUERY_ERROR("MySQL stmt prepare failed: errno={} sqlstate={}", mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt));
         if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
         return false;
     }
@@ -692,34 +708,29 @@ bool MySQLConnection::execute(const std::string& sql, const std::vector<std::str
         int_values.resize(param_count, 0);
         param_copies = params;  // 复制一份，确保执行期间缓冲区有效
 
-        LOG_DB_QUERY_DEBUG("Binding {} parameters:", param_count);
+        // Prepared values can include credentials, message data and receipt keys.
+        LOG_DB_QUERY_DEBUG("Binding {} parameters", param_count);
         for (size_t i = 0; i < param_count; ++i) {
             ParamType type = (i < types.size()) ? types[i] : ParamType::String;
-            LOG_DB_QUERY_DEBUG("  Param[{}]: type={}, value=[{}], length={}",
-                             i, type == ParamType::Int ? "Int" : "String",
-                             params[i], params[i].length());
-
             if (type == ParamType::Int) {
                 int_values[i] = std::stoi(params[i]);
                 binds[i].buffer_type = MYSQL_TYPE_LONG;
                 binds[i].buffer = &int_values[i];
                 binds[i].buffer_length = sizeof(int_values[i]);
                 binds[i].length = nullptr; // not needed for fixed-size
-                LOG_DB_QUERY_DEBUG("    -> bound as int: {}", int_values[i]);
             } else {
                 binds[i].buffer_type = MYSQL_TYPE_STRING;
                 binds[i].buffer = (void*)param_copies[i].c_str();
                 binds[i].buffer_length = param_copies[i].length();
                 binds[i].length = &lengths[i];
                 lengths[i] = param_copies[i].length();
-                LOG_DB_QUERY_DEBUG("    -> bound as string: [{}]", param_copies[i]);
             }
             binds[i].is_null = (bool*)&nulls[i];
         }
 
         if (mysql_stmt_bind_param(stmt, binds.data()) != 0) {
             capture_statement_error(stmt);
-            LOG_DB_QUERY_ERROR("MySQL stmt bind param error: {}", mysql_stmt_error(stmt));
+            LOG_DB_QUERY_ERROR("MySQL stmt bind param failed: errno={} sqlstate={}", mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt));
             return false;
         }
     }
@@ -733,7 +744,7 @@ bool MySQLConnection::execute(const std::string& sql, const std::vector<std::str
     }
     if (mysql_call(MySqlOp::prepared_execute, mysql_stmt_execute, stmt) != 0) {
         capture_statement_error(stmt);
-        LOG_DB_QUERY_ERROR("MySQL stmt execute error: {}", mysql_stmt_error(stmt));
+        LOG_DB_QUERY_ERROR("MySQL stmt execute failed: errno={} sqlstate={}", mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt));
         if (is_connection_fatal(mysql_errno(m_mysql))) m_connected = false;
         return false;
     }
@@ -789,6 +800,10 @@ std::string MySQLConnection::escape_string(const std::string& str) const {
 
 MySQLService::MySQLService() = default;
 
+MySQLService::MySQLService(const pr::DBPoolConfig& config)
+    : m_read_timeout_seconds(config.read_timeout_seconds),
+      m_write_timeout_seconds(config.write_timeout_seconds) {}
+
 MySQLService::~MySQLService() = default;
 
 std::shared_ptr<IDBConnection> MySQLService::create_connection(
@@ -799,7 +814,7 @@ std::shared_ptr<IDBConnection> MySQLService::create_connection(
     unsigned int port
 ) {
     LOG_DATABASE_DEBUG("MySQLService::create_connection() called.");
-    auto connection = std::make_shared<MySQLConnection>();
+    auto connection = std::make_shared<MySQLConnection>(m_read_timeout_seconds, m_write_timeout_seconds);
     connection->set_connection_params(host, user, password, database, port);
     return connection;
 }

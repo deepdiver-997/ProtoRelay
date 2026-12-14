@@ -12,6 +12,7 @@
 #include "mail_system/back/db/distributed_mysql_pool.h"
 #include "mail_system/back/db/mysql_service.h"
 #include "mail_system/back/db/null_db_pool.h"
+#include "mail_system/back/common/inbound_spool_config.h"
 #include "mail_system/back/common/smtp_db_experiment.h"
 #include "mail_system/back/common/smtp_durable_experiment.h"
 #ifdef HAVE_SQLITE3
@@ -294,9 +295,13 @@ std::shared_ptr<const storage::MailBodySources> build_body_sources(
 
 Assembled assemble(const ServerConfig& config, const Options& opts) {
     const auto db_experiment = read_smtp_db_experiment(config);
-    (void)read_smtp_durable_experiment(config);
+    const auto durable_experiment = read_smtp_durable_experiment(config);
     const auto& routing = config.storage.body_routing;
     const auto write_source = opts.enable_routed_smtp_writes && routing ? routing->smtp_write_source : std::string{};
+    if (opts.enable_routed_smtp_writes) validate_inbound_spool_config(config);
+    const bool spool_writer = opts.enable_routed_smtp_writes && config.inbound_spool.has_value();
+    if (spool_writer && (durable_experiment || !db_experiment.mode.empty()))
+        throw std::invalid_argument("Production inbound_spool cannot share an SMTP process with experimental modes");
     validate_body_routing(config, write_source);
     if (!write_source.empty() && !db_experiment.mode.empty())
         throw std::invalid_argument("Routed SMTP writes are incompatible with SMTP DB experiments");
@@ -383,7 +388,13 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
                     out.io_pool->thread_count(), out.worker_pool->thread_count());
 
     // ---- 2. 主 DB 池 ----
-    auto main_db_pool = build_main_db_pool(config, out.io_pool);
+    auto main_db_pool = [&] {
+        if (!spool_writer) return build_main_db_pool(config, out.io_pool);
+        auto bounded = config;
+        bounded.db_pool_config.read_timeout_seconds = 10;
+        bounded.db_pool_config.write_timeout_seconds = 10;
+        return build_main_db_pool(bounded, out.io_pool);
+    }();
     if (!db_experiment.mode.empty() && !main_db_pool)
         throw std::runtime_error("SMTP DB experiment requires the real configured database pool");
     if (!segment.root.empty() && !main_db_pool)
@@ -465,7 +476,8 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
 
     // Share one source registry across all shard wrappers. Their untagged keys
     // still resolve against their original providers, including local overrides.
-    const auto sources = routing ? build_body_sources(*routing, write_source, out) : nullptr;
+    const auto sources = routing ? build_body_sources(*routing,
+        spool_writer ? config.inbound_spool->write_source : write_source, out) : nullptr;
     const auto attach_routing = [&](std::shared_ptr<pr::storage::IStorageProvider> legacy)
         -> std::shared_ptr<pr::storage::IStorageProvider> {
         if (!sources) return legacy;
@@ -552,7 +564,7 @@ static std::shared_ptr<pr::DBPool> build_main_db_pool(const ServerConfig& config
                 return DistributedMySQLPoolFactory::get_instance().create_pool(
                     config.db_pool_config, std::make_shared<MySQLService>());
             return MySQLPoolFactory::get_instance().create_pool(
-                config.db_pool_config, std::make_shared<MySQLService>());
+                config.db_pool_config, std::make_shared<MySQLService>(config.db_pool_config));
         } catch (const std::exception& e) {
             LOG_SERVER_ERROR("Failed to create MySQL pool: {}", e.what());
             return nullptr;

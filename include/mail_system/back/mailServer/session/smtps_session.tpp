@@ -231,8 +231,16 @@ void SmtpsSession<ConnectionType>::append_body_data(const char* data, size_t siz
 
     // 首次失败已通过 handle_write_failure 标记 CANCELLED / 提交清理任务；
     // 之后每个 chunk 都只是丢弃，避免重复提交 delete_task 刷爆工作线程池。
-    if (body_writer_->failed()) {
-        return;
+    if (body_writer_->failed() || (inbound_spool_ && context_.body_limit_exceeded)) return;
+    if (inbound_spool_) {
+        const auto limit = persist_storage::InboundSpoolBodyBudget::max_body_bytes;
+        const auto written = body_writer_->bytes_total();
+        if (written > limit || size > limit - written) {
+            context_.body_limit_exceeded = true;
+            context_.abort_reason = "552 5.3.4 Message exceeds inbound spool size limit";
+            body_writer_->abort();
+            return;
+        }
     }
 
     storage::IoError error;
@@ -245,6 +253,59 @@ void SmtpsSession<ConnectionType>::append_body_data(const char* data, size_t siz
                           error.message);
         handle_write_failure();
     }
+}
+
+template <typename ConnectionType>
+void SmtpsSession<ConnectionType>::pin_inbound_spool_recipient(
+    std::string address, std::function<void(repository::InboundSpoolLookup)> complete) {
+    using Lookup = repository::InboundSpoolLookup;
+    auto self = std::static_pointer_cast<SmtpsSession>(this->shared_from_this());
+    auto server = get_server();
+    auto db = server->m_shardRouter->get_db_pool(0);
+    auto executor = this->get_connection().executor();
+    const auto domain = server->m_domain;
+    auto notify = std::make_shared<std::function<void(Lookup)>>(std::move(complete));
+    try {
+        server->m_workerThreadPool->post([self, db = std::move(db), executor, domain,
+                                          address = std::move(address), notify] {
+            repository::InboundSpoolRecipients result;
+            try {
+                if (db) result = repository::resolve_inbound_spool_recipients(*db, address, domain);
+            } catch (...) {} // An exception is not an unknown user.
+            executor->post([self, result = std::move(result), notify]() mutable {
+                if (self->is_closed()) return;
+                if (result.status == Lookup::found) {
+                    auto next = self->inbound_spool_targets_;
+                    for (auto& target : result.targets) {
+                        const auto existing = std::find_if(next.begin(), next.end(), [&](const auto& pin) {
+                            return pin.address == target.address || pin.mailbox_id == target.mailbox_id;
+                        });
+                        if (existing == next.end()) next.push_back(std::move(target));
+                        else if (existing->address != target.address || existing->user_id != target.user_id ||
+                                 existing->mailbox_id != target.mailbox_id || existing->uidvalidity != target.uidvalidity) {
+                            (*notify)(Lookup::unavailable);
+                            return;
+                        }
+                    }
+                    if (next.size() > repository::inbound_spool_max_recipients) {
+                        (*notify)(Lookup::too_many);
+                        return;
+                    }
+                    self->context_.recipient_addresses.clear();
+                    for (const auto& target : next) self->context_.recipient_addresses.push_back(target.address);
+                    self->inbound_spool_targets_ = std::move(next);
+                }
+                (*notify)(result.status);
+            });
+        });
+    } catch (...) { (*notify)(Lookup::unavailable); }
+}
+
+template <typename ConnectionType>
+bool SmtpsSession<ConnectionType>::inbound_spool_allows_data() const {
+    return !inbound_spool_ || (inbound_spool_writer_ && !context_.is_authenticated &&
+        !inbound_spool_targets_.empty() && inbound_spool_targets_.size() == context_.recipient_addresses.size() &&
+        inbound_spool_->can_admit());
 }
 
 template <typename ConnectionType>
@@ -270,8 +331,8 @@ void SmtpsSession<ConnectionType>::create_mail_on_data_command() {
     this->get_mail()->subject = "(无主题)";
     this->get_mail()->persist_status = persist_storage::PersistStatus::PENDING;
 
-    body_storage_shard_ = static_cast<std::size_t>(context_.shard_index);
-    body_provider_ = get_server()->m_shardRouter->get_storage(body_storage_shard_);
+    body_storage_shard_ = inbound_spool_ ? 0 : static_cast<std::size_t>(context_.shard_index);
+    body_provider_ = inbound_spool_ ? inbound_spool_writer_ : get_server()->m_shardRouter->get_storage(body_storage_shard_);
     const auto cfg = std::atomic_load(&get_server()->m_config);
     // The open key belongs to the writer; mail_->body_path stays empty until commit.
     body_writer_ = storage::MailBodyWriter::open_smtp(body_provider_, mail_->id, cfg->mail_storage_path);
@@ -322,6 +383,43 @@ void SmtpsSession<ConnectionType>::async_submit_mail(
         if (cancel) cancel->store(true, std::memory_order_release);
         complete({outcome, mail_id, std::move(error)});
     };
+    if (inbound_spool_) {
+        if (std::exchange(inbound_spool_slot_, false)) inbound_spool_budget_->release();
+        if (!inbound_spool_allows_data() || mail_->save_sent_copy) {
+            finish(Outcome::refused, "inbound spool cannot admit this transaction");
+            return;
+        }
+        auto executor = this->get_connection().executor();
+        auto timer = executor->make_timer();
+        auto notified = std::make_shared<bool>(false); // Only touched on the session executor.
+        auto notify = [finish, timer, notified](Outcome outcome, std::string error = {}) {
+            if (std::exchange(*notified, true)) return;
+            try { timer->cancel(); } catch (...) {}
+            finish(outcome, std::move(error));
+        };
+        // Transfer before a callback can arrive. Only an explicit false return
+        // proves no stage record took ownership; a timeout/exception does not.
+        auto message = std::shared_ptr<mail>(get_mail_ptr());
+        try {
+            if (!inbound_spool_->try_stage(message, inbound_spool_targets_, [executor, notify](bool durable) {
+                    executor->post([notify, durable] {
+                        if (durable) notify(Outcome::journaled);
+                        else notify(Outcome::unknown, "inbound spool append not confirmed");
+                    });
+                })) {
+                cleanup_mail_files(message.get());
+                notify(Outcome::refused, "inbound spool admission rejected");
+                return;
+            }
+            timer->expires_after(timeout);
+            timer->async_wait([notify](const std::error_code& error) {
+                if (!error) notify(Outcome::unknown, "inbound spool acknowledgement timed out");
+            });
+        } catch (...) {
+            notify(Outcome::unknown, "inbound spool acknowledgement not confirmed");
+        }
+        return;
+    }
     if (inbound_ack_requires_queue(ack_mode) && !persistent_queue_) {
         finish(Outcome::refused, "SMTP ACK policy requires an ordinary persistence queue");
         return;
@@ -535,6 +633,7 @@ void SmtpsSession<ConnectionType>::reset_mail_state() {
     if (body_writer_) body_writer_->abort();
     body_writer_.reset();
     body_provider_.reset();
+    if (std::exchange(inbound_spool_slot_, false)) inbound_spool_budget_->release();
     body_storage_shard_ = 0;
     body_requires_provider_ = body_requires_confirmed_publication_ = body_skip_unneeded_read_ = false;
     pipeline_trace_.reset();
@@ -545,6 +644,7 @@ void SmtpsSession<ConnectionType>::reset_mail_state() {
     auto& c = context_;
     c.sender_address.clear();
     c.recipient_addresses.clear();
+    inbound_spool_targets_.clear();
     c.mail_data.clear();
     c.header_buffer.clear();
     c.header_parsed = false;

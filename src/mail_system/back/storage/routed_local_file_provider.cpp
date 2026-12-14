@@ -139,21 +139,27 @@ public:
         }
         const auto name = resolve(key, error);
         if (name.empty()) return false;
-        // Explicit only after a confirmed admission failure. Unfinished streams
-        // otherwise clean up themselves using the inode they exclusively opened.
+        // The owner calls this after a proven no-append rejection or a matching
+        // dedup receipt. Sync even after ENOENT to reconcile an earlier unlink
+        // whose directory sync failed before a journal checkpoint.
         struct stat st {};
-        if (::fstatat(directory_, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
-            if (errno == ENOENT) return true;
+        if (::fstatat(directory_, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+            if (!S_ISREG(st.st_mode)) {
+                error = IoError::permanent("routed local object is not a regular file", EINVAL);
+                return false;
+            }
+            if (::unlinkat(directory_, name.c_str(), 0) != 0 && errno != ENOENT) {
+                error = IoError::from_errno("cannot remove routed local object", name);
+                return false;
+            }
+        } else if (errno != ENOENT) {
             error = IoError::from_errno("cannot stat routed local object for removal", name);
             return false;
         }
-        if (!S_ISREG(st.st_mode)) {
-            error = IoError::permanent("routed local object is not a regular file", EINVAL);
-            return false;
-        }
-        if (::unlinkat(directory_, name.c_str(), 0) == 0 || errno == ENOENT) return true;
-        error = IoError::from_errno("cannot remove routed local object", name);
-        return false;
+        int result;
+        do { result = ::fsync(directory_); } while (result < 0 && errno == EINTR);
+        if (result != 0) error = IoError::from_errno("cannot sync routed local object removal", name);
+        return result == 0;
     }
 
     std::unique_ptr<pr::IDownloadStream> open_download(const std::string& key, IoError& error) override {

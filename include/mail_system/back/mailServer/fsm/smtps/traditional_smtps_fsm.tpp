@@ -292,13 +292,16 @@ template <typename ConnectionType>
 void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_auth(
     std::shared_ptr<pr::SessionBase<ConnectionType>> session)
 {
-    const auto args = static_cast<SmtpsSession<ConnectionType>*>(session.get())->take_auth_input();
+    auto* smtp = static_cast<SmtpsSession<ConnectionType>*>(session.get());
+    const auto args = smtp->take_auth_input();
+    if (smtp->uses_inbound_spool()
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
-    if (static_cast<SmtpsSession<ConnectionType>*>(session.get())->uses_batched_durable_spool()) {
+        || smtp->uses_batched_durable_spool()
+#endif
+    ) {
         engine_.reply_then_settle(session, "502 AUTH disabled for this listener", SmtpsState::WAIT_AUTH);
         return;
     }
-#endif
     auto* ctx = static_cast<SmtpsContext*>(session->get_context());
     if (ctx->is_authenticated) {
         engine_.reply_then_settle(session, "503 5.5.1 Already authenticated", SmtpsState::WAIT_AUTH);
@@ -421,8 +424,10 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_mail_from(
             auto cfg = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
             const std::string envelope_sender = session->get_last_command_args().substr(
                 addr_start + 1, addr_end - addr_start - 1);
-            if (cfg->reject_unauthenticated_local_sender && !ctx->is_authenticated &&
-                !ip_in_trusted_networks(session->get_client_ip(), cfg->trusted_relay_networks) &&
+            const auto* smtp = static_cast<SmtpsSession<ConnectionType>*>(session.get());
+            const bool trusted_relay = !smtp->uses_inbound_spool() &&
+                ip_in_trusted_networks(session->get_client_ip(), cfg->trusted_relay_networks);
+            if (cfg->reject_unauthenticated_local_sender && !ctx->is_authenticated && !trusted_relay &&
                 AccountPolicy::envelope_sender_is_local(envelope_sender, cfg->system_domain)) {
                 LOG_SMTP_INFO("MAIL FROM local domain sender rejected: {} (from {})",
                               envelope_sender, session->get_client_ip());
@@ -572,8 +577,26 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_rcpt_to_rcpt_to(
     }
 
     auto* ctx = static_cast<SmtpsContext*>(session->get_context());
-#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     auto* smtp = static_cast<SmtpsSession<ConnectionType>*>(session.get());
+    if (smtp->uses_inbound_spool()) {
+        auto cfg = std::atomic_load(&smtp->get_server()->m_config);
+        if (ctx->is_authenticated || !AccountPolicy::recipient_allowed(recipient, cfg->system_domain, false)) {
+            engine_.reply_then_settle(session, "550 5.7.1 Relay access denied", SmtpsState::WAIT_RCPT_TO);
+            return;
+        }
+        auto transition = std::make_shared<typename Engine::Transition>(
+            engine_.begin_transition(session, SmtpsState::WAIT_RCPT_TO));
+        smtp->pin_inbound_spool_recipient(std::move(recipient), [transition](repository::InboundSpoolLookup result) {
+            using Lookup = repository::InboundSpoolLookup;
+            const char* reply = "451 4.3.0 Recipient lookup temporarily unavailable";
+            if (result == Lookup::found) reply = "250 Ok";
+            else if (result == Lookup::unknown) reply = "550 5.1.1 User unknown";
+            else if (result == Lookup::too_many) reply = "452 4.5.3 Too many recipients";
+            transition->finish(SmtpsState::WAIT_RCPT_TO, reply);
+        });
+        return;
+    }
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     if (smtp->uses_batched_durable_spool() &&
         (!ctx->recipient_addresses.empty() || !smtp->durable_spool_recipient_allowed(recipient))) {
         engine_.reply_then_settle(session, "550 5.7.1 Only one pinned local recipient is allowed",
@@ -681,15 +704,17 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_data_data(
     std::shared_ptr<pr::SessionBase<ConnectionType>> session)
 {
     auto* smtp_session = dynamic_cast<SmtpsSession<ConnectionType>*>(session.get());
+    if (smtp_session && (!smtp_session->reserve_inbound_spool_body()
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
-    if (smtp_session && !smtp_session->durable_spool_allows_data()) {
+        || !smtp_session->durable_spool_allows_data()
+#endif
+    )) {
         auto transition = engine_.begin_transition(session, std::nullopt);
         transition.finish_closing();
         session->do_async_write("451 Requested action aborted: durable spool admission rejected\r\n",
             [](auto s, const std::error_code&) { s->close(); });
         return;
     }
-#endif
     if (smtp_session) smtp_session->create_mail_on_data_command();
 
     // shape A 收口：354 + 落 IN_MESSAGE + 续读，不 drain（旧的"写回调里
@@ -1030,8 +1055,9 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
         inbound::InboundVerifier::extract_from_header_value(ctx->header_buffer);
 
     // 规则 2：未认证非受信会话，From 头域名等于本域
-    if (cfg->reject_unauthenticated_local_sender && !ctx->is_authenticated &&
-        !ip_in_trusted_networks(session->get_client_ip(), cfg->trusted_relay_networks) &&
+    const bool trusted_relay = !smtp_session->uses_inbound_spool() &&
+        ip_in_trusted_networks(session->get_client_ip(), cfg->trusted_relay_networks);
+    if (cfg->reject_unauthenticated_local_sender && !ctx->is_authenticated && !trusted_relay &&
         AccountPolicy::from_header_is_local(from_value, cfg->system_domain)) {
         LOG_SMTP_INFO("DATA_END From header local domain rejected: {} (from {})",
                       from_value, session->get_client_ip());

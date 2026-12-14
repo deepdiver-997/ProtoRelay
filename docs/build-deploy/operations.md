@@ -132,6 +132,14 @@ docker cp relay-build:/build/imapsServer artifacts/linux-release/release/
 
 `storage.local.commit_mode: inline / offload` 只决定在哪个执行线程完成本地正文提交，不改变确认条件。普通本地文件提交同步文件，但不额外同步父目录；整机断电时不能把 `250` 当成所有存储层都已耐久的保证。实验 spool 仍不是生产模式，内存入队也不是它的别名。有库且要求发布后再确认时，优先选择 `after_db_publish`；切换前单独演练数据库压力及超时重投。`451` 不证明一个已经开始的数据库事务最终没有提交。
 
+### 主站本地入站 spool（默认关闭）
+
+- 只在明确选定的本地域 SMTP 监听器设置 `inbound_spool: true`，且该监听器显式 `auth_policy: off`。同进程的其他监听器保留各自的认证和普通 ACK 路径；不把 `after_durable_spool` 写成全局 `inbound_ack_mode`。该入口不接受 AUTH 或外域中继，多个本地收件人共同受理。回 `250` 前确认正文和 journal，SQL 发布可以在之后完成。
+- 顶层 `inbound_spool` 配置包含 `journal_root`、`journal_uuid`、`write_source`。在独立的已挂载目录预先写 `.protorelay-inbound-spool-id`，内容是与配置一致、唯一且非零的 32 位小写十六进制 UUID；不要复制该标记到替换卷来绕开缺失状态。`write_source` 选择 `storage.body_routing.sources` 中具有正确 `.protorelay-store-id` 的 `local_file`，不设置全局 `smtp_write_source`。确认 SMTP/IMAP 的读源配置一致，旧正文仍可读。
+- **启用 spool 和只升级二进制是两件事。** 启用前，在唯一的 MySQL 写库审核并应用 `config/sql/migration_smtp_inbound_spool_receipts.sql`。应用账号必须能检查 UID32 触发器并读写回执和邮件事务涉及的表。确认 UID32 健康，`innodb_flush_log_at_trx_commit=1`，启用 binlog 时 `sync_binlog=1`。回执证明原事务，不随正常 EXPUNGE 删除；原 writer 身份不匹配或未确认的回执不得推进检查点。当前候选的完整 MIME 附件验收不替代 Webmail 独立附件下载验收。
+- 切换、关闭或回退前，先从入口停收，等正在收信和提交的会话完成，保持兼容进程继续发布。核对 `protorelay_inbound_spool_pending`、`_staged`、`_inflight`、`_uploads` 为 0，`_drained` 为 1，且没有 `_blocked` 告警。这里的后缀都接在 `protorelay_inbound_spool` 后。若有未确认的记录，不能靠重启或切回内存 ACK 跳过；先保留日志、回执和正文源，恢复原写库或核对该停滞记录。关闭进程本身不证明已排空。旧二进制无法识别引用时不能回退到它。
+- 局部故障可触发临时拒收，而不是改投或提前确认：单封正文上限 10 MiB，并限制同时写入及可用空间。独立清理仍在 SQL 或备份中被引用的正文前必须有另外的引用核对；回收 journal 段不删除已发布邮件。进程强杀和同步故障测试不等于物理掉电验收。
+
 ## 原子替换、冒烟与回滚
 
 1. **暂存。** 两站分别核对成品 `sha256sum -c`、`ldd` 和 `--version`，备份当前可执行文件并

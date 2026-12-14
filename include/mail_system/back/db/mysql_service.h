@@ -6,6 +6,8 @@
 #include <mutex>
 #include <optional>
 
+namespace pr { struct DBPoolConfig; }
+
 namespace mail_system {
 
 // MySQL查询结果实现
@@ -41,6 +43,7 @@ class MySQLConnection : public IDBConnection {
 public:
     enum class ParamType { String, Int };
     MySQLConnection();
+    MySQLConnection(unsigned int read_timeout_seconds, unsigned int write_timeout_seconds);
     ~MySQLConnection() override;
 
     // 设置连接参数
@@ -76,11 +79,14 @@ private:
     std::string m_password;
     std::string m_database;
     unsigned int m_port;
+    const unsigned int m_read_timeout_seconds;
+    const unsigned int m_write_timeout_seconds;
     bool m_connected;
     mutable std::mutex m_mutex;
     std::optional<pr::DBErrorSnapshot> m_last_error_snapshot;
 
     void init_mysql();
+    bool apply_io_timeouts();
     bool connect_locked();
     void capture_error(unsigned int native_code, const char* sqlstate);
     void capture_connection_error();
@@ -91,6 +97,7 @@ private:
 class MySQLService : public DBService {
 public:
     MySQLService();
+    explicit MySQLService(const pr::DBPoolConfig& config);
     ~MySQLService() override;
 
     // DBService接口实现
@@ -113,6 +120,8 @@ public:
     static MySQLService& get_instance();
 
 private:
+    const unsigned int m_read_timeout_seconds = 0;
+    const unsigned int m_write_timeout_seconds = 0;
     static std::unique_ptr<MySQLService> s_instance;
     static std::mutex s_mutex;
 
