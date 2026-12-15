@@ -1,0 +1,23 @@
+{
+  "config_version": 2,
+  "protocol": "pop3",
+  "transport": {
+    "log_file": "logs/pop3Server.log",
+    "log_level": "INFO",
+    "log_to_console": true,
+    "log_to_file": true,
+    "maxConnections": 2000,
+    "intrusion_detection_enabled": true,
+    "intrusion_ban_threshold": 0,
+    "metrics": {
+      "enabled": false
+    }
+  },
+  "listeners": [
+    {
+      "type": "tcp",
+      "port": 110
+    }
+  ],
+  "resources_file": "pop3Config.resources.example.json"
+}

@@ -34,6 +34,9 @@ import tempfile
 import time
 from typing import NamedTuple
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from mail_config_fixture import resources_config, server_config, write_server_config
+
 # Reuse the worktree assignment and its existing private MySQL fixture without
 # leaving Python caches in the checkout.
 sys.dont_write_bytecode = True
@@ -245,36 +248,39 @@ class Case:
         port = self.probe.ports[protocol]
         check_port(port)
         name = f'{protocol}-{phase}'
-        conf = {
-            'address': LOOPBACK, 'system_name': name, 'system_domain': DOMAIN,
-            'listeners': [{'type': 'tcp', 'port': port, 'auth_policy': 'on' if require_auth else 'off',
-                           'advertise_starttls': tls_files is not None}],
-            'use_database': True, 'db_config_file': str(self.probe.db_config),
-            'io_thread_count': 2, 'worker_thread_count': 4, 'snowflake_worker_id': 2 if is_smtp else 20,
-            'snowflake_datacenter_id': 0, 'perf_mode': is_smtp, 'metrics_enabled': False,
-            'inbound_ack_mode': ack_mode, 'inbound_persist_wait_timeout_ms': 20000,
-            'inbound_mime_parse_limit_bytes': 0, 'persist_min_available_memory_mb': 0,
-            'external_delivery_enabled': False, 'trusted_relay_networks': [], 'inbound_auth_policy': 'off',
-            'inbound_spf_mode': 'off', 'inbound_dkim_mode': 'off', 'inbound_dmarc_mode': 'off',
-            'dnsbl_enabled': False, 'intrusion_detection_enabled': False,
-            'log_level': 'info', 'log_to_console': True, 'log_to_file': False,
-            'storage': {'provider': 'local',
-                        'local': {'mail_path': str(self.root / 'mail'),
-                                  'attachment_path': str(self.root / 'attachments'), 'commit_mode': 'offload'}},
-        }
+        listener = {'type': 'tcp', 'port': port}
+        transport = dict(address=LOOPBACK, io_thread_count=2, worker_thread_count=4,
+                         metrics={'enabled': False}, intrusion_detection_enabled=False,
+                         log_level='info', log_to_console=True, log_to_file=False)
+        options = None
+        if is_smtp:
+            listener.update(auth_policy='on' if require_auth else 'off',
+                            advertise_starttls=tls_files is not None)
+            options = dict(inbound_ack_mode=ack_mode, inbound_persist_wait_timeout_ms=20000,
+                           inbound_mime_parse_limit_bytes=0, persist_min_available_memory_mb=0,
+                           external_delivery_enabled=False, trusted_relay_networks=[], inbound_auth_policy='off',
+                           inbound_spf_mode='off', inbound_dkim_mode='off', inbound_dmarc_mode='off',
+                           dnsbl_enabled=False)
         if tls_files is not None:
             cert, key = tls_files
             require(all(path.resolve(strict=True).parent == self.root.resolve() for path in (cert, key)),
                     'fixture TLS material must be in the private case directory')
-            conf.update(certFile=str(cert), keyFile=str(key))
+            transport.update(certFile=str(cert), keyFile=str(key))
+        storage = {'provider': 'local', 'local': {'mail_path': str(self.root / 'mail'),
+                   'attachment_path': str(self.root / 'attachments'), 'commit_mode': 'offload'}}
         if body_routing is not None:
-            # Keep the legacy single-file reader, but never enable a legacy segment writer.
-            conf['storage']['body_routing'] = body_routing
+            storage['body_routing'] = {'sources': body_routing['sources']}
+            if is_smtp and 'smtp_write_source' in body_routing:
+                options['storage_writer'] = {'body_routing': {'smtp_write_source': body_routing['smtp_write_source']}}
         elif not legacy_smtp:
-            conf['storage']['local_segment'] = {
-                'root': str(self.root / 'segments'), 'write_smtp': is_smtp,
-                'max_batch_records': 1, 'max_segment_bytes': 64 << 20, 'batch_wait_ms': 2,
-            }
+            storage['local_segment'] = {'root': str(self.root / 'segments')}
+            if is_smtp:
+                options['storage_writer'] = {'local_segment': dict(write_smtp=True, max_batch_records=1,
+                                                                  max_segment_bytes=64 << 20, batch_wait_ms=2)}
+        resources = resources_config(system_name=name, system_domain=DOMAIN, use_database=True,
+                                     db_config_file=str(self.probe.db_config), storage=storage)
+        conf = server_config(protocol, [listener], transport=transport, options=options, perf_mode=is_smtp,
+                             snowflake_worker_id=2 if is_smtp else 20, snowflake_datacenter_id=0)
         env = dict(self.probe.env)
         if spool:
             journal = self.journal
@@ -294,7 +300,7 @@ class Case:
             if hold is not None:
                 env[DURABLE_ENV + 'HOLD'] = hold
         config = self.root / f'{name}.json'
-        config.write_text(json.dumps(conf))
+        write_server_config(config, conf, resources)
         log = self.root / f'{name}.log'
         binary_name, greeting_prefix = {'smtp': ('smtpsServer', b'220 '), 'imap': ('imapsServer', b'* OK'),
                                         'pop3': ('pop3Server', b'+OK ')}[protocol]

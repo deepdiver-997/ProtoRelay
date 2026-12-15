@@ -15,7 +15,7 @@
 #include "mail_system/back/mailServer/fsm/imaps/traditional_imaps_fsm.tpp"
 #include "mail_system/back/mailServer/session/imaps_session.tpp"
 #include "framework/session_base.tpp"
-#include "framework/server_config.h"
+#include "mail_system/back/server_config.h"
 #include "framework/thread_pool/io_thread_pool.h"
 #include "framework/thread_pool/worker_thread_pool.h"
 #include "mail_system/back/router/static_shard_router.h"
@@ -40,12 +40,12 @@ using namespace mail_system;
 
 // ========== 测试夹具 ==========
 
-struct TestServer : MailServerBase {
-    TestServer(const ServerConfig& c,
+struct TestServer : TypedMailServerBase<ImapConfig> {
+    TestServer(const ImapConfig& c,
                std::shared_ptr<pr::ThreadPoolBase> io,
                std::shared_ptr<pr::ThreadPoolBase> w,
                std::shared_ptr<router::IShardRouter> r)
-        : MailServerBase(c, io, w, std::move(r)) {}
+        : TypedMailServerBase<ImapConfig>(c, io, w, std::move(r)) {}
     void start() override {}
     bool should_reject_connection(std::string&, const std::string&) const override { return false; }
 };
@@ -56,7 +56,7 @@ struct FsmTestFixture {
     std::shared_ptr<router::StaticShardRouter> router;
     std::shared_ptr<TestServer> server;
     std::shared_ptr<TraditionalImapsFsm<MockConnection>> fsm;
-    ServerConfig cfg;
+    ImapConfig cfg;
 
     FsmTestFixture() {
         Logger::get_instance().init("imaps_fsm_test.log", 0, 1, pr::LogLevel::off, false, false);
@@ -513,7 +513,7 @@ TEST(fetch_full_path_with_storage) {
         std::vector<std::shared_ptr<DBPool>>{db},
         std::vector<std::shared_ptr<st::IStorageProvider>>{storage});
 
-    ServerConfig cfg2;
+    ImapConfig cfg2;
     cfg2.perf_mode = true; cfg2.apply_perf_mode();
     cfg2.use_database = false; cfg2.system_domain = "test.local";
     cfg2.storage.local.mail_path = test_support::temp_path("imaps_fsm_test_mail2");
@@ -588,7 +588,7 @@ TEST(fetch_body_part_number) {
         std::vector<std::shared_ptr<DBPool>>{db},
         std::vector<std::shared_ptr<st::IStorageProvider>>{storage});
 
-    ServerConfig cfg2;
+    ImapConfig cfg2;
     cfg2.perf_mode = true; cfg2.apply_perf_mode();
     cfg2.use_database = false; cfg2.system_domain = "test.local";
     cfg2.storage.local.mail_path = test_support::temp_path("imaps_fsm_test_mail3");
@@ -721,7 +721,7 @@ TEST(fetch_many_mails_no_stack_overflow) {
         std::vector<std::shared_ptr<DBPool>>{db},
         std::vector<std::shared_ptr<st::IStorageProvider>>{storage});
 
-    ServerConfig cfg2;
+    ImapConfig cfg2;
     cfg2.perf_mode = true; cfg2.apply_perf_mode();
     cfg2.use_database = false; cfg2.system_domain = "test.local";
     cfg2.storage.local.mail_path = test_support::temp_path("imaps_fetch_many");
@@ -1937,7 +1937,7 @@ TEST(stats_flight_dedup_concurrent) {
         0,
         std::vector<std::shared_ptr<DBPool>>{db},
         std::vector<std::shared_ptr<storage::IStorageProvider>>{});
-    ServerConfig cfg3;
+    ImapConfig cfg3;
     cfg3.perf_mode = true; cfg3.apply_perf_mode();
     cfg3.use_database = false; cfg3.system_domain = "test.local";
     cfg3.storage.local.mail_path = test_support::temp_path("imaps_flight_test_mail");
@@ -1998,7 +1998,7 @@ TEST(stats_flight_concurrent_threads) {
         0,
         std::vector<std::shared_ptr<DBPool>>{db},
         std::vector<std::shared_ptr<storage::IStorageProvider>>{});
-    ServerConfig cfg4;
+    ImapConfig cfg4;
     cfg4.perf_mode = true; cfg4.apply_perf_mode();
     cfg4.use_database = false; cfg4.system_domain = "test.local";
     cfg4.storage.local.mail_path = test_support::temp_path("imaps_flight_test_mail2");
@@ -2101,7 +2101,7 @@ TEST(fetch_rfc822_sections) {
         0,
         std::vector<std::shared_ptr<DBPool>>{db},
         std::vector<std::shared_ptr<st::IStorageProvider>>{storage});
-    ServerConfig cfg2;
+    ImapConfig cfg2;
     cfg2.perf_mode = true; cfg2.apply_perf_mode();
     cfg2.use_database = false; cfg2.system_domain = "test.local";
     cfg2.storage.local.mail_path = test_support::temp_path("imaps_rfc822_test");
@@ -2220,7 +2220,7 @@ TEST(search_header_criteria) {
         0,
         std::vector<std::shared_ptr<DBPool>>{db},
         std::vector<std::shared_ptr<st::IStorageProvider>>{storage});
-    ServerConfig cfg2;
+    ImapConfig cfg2;
     cfg2.perf_mode = true; cfg2.apply_perf_mode();
     cfg2.use_database = false; cfg2.system_domain = "test.local";
     cfg2.storage.local.mail_path = test_support::temp_path("imaps_search_test");
@@ -2387,7 +2387,7 @@ TEST(append_db_fail_no_orphan) {
         0,
         std::vector<std::shared_ptr<DBPool>>{db},
         std::vector<std::shared_ptr<st::IStorageProvider>>{storage});
-    ServerConfig cfg2;
+    ImapConfig cfg2;
     cfg2.perf_mode = true; cfg2.apply_perf_mode();
     cfg2.use_database = false; cfg2.system_domain = "test.local";
     cfg2.storage.local.mail_path = test_support::temp_path("imaps_append_fail/mail");
@@ -2461,7 +2461,7 @@ TEST(append_fail_then_select_responds) {
         0,
         std::vector<std::shared_ptr<DBPool>>{db},
         std::vector<std::shared_ptr<st::IStorageProvider>>{storage});
-    ServerConfig cfg2;
+    ImapConfig cfg2;
     cfg2.perf_mode = true; cfg2.apply_perf_mode();
     cfg2.use_database = false; cfg2.system_domain = "test.local";
     cfg2.storage.local.mail_path = test_support::temp_path("imaps_append_sel/mail");
@@ -2541,7 +2541,7 @@ TEST(append_success_then_select_responds) {
         std::vector<std::pair<std::string, int>>{}, 0,
         std::vector<std::shared_ptr<DBPool>>{db},
         std::vector<std::shared_ptr<st::IStorageProvider>>{storage});
-    ServerConfig cfg2;
+    ImapConfig cfg2;
     cfg2.perf_mode = true; cfg2.apply_perf_mode();
     cfg2.use_database = false; cfg2.system_domain = "test.local";
     cfg2.storage.local.mail_path = test_support::temp_path("imaps_append_ok/mail");
@@ -2720,7 +2720,7 @@ TEST(search_subject_shorthand_criteria) {
         0,
         std::vector<std::shared_ptr<DBPool>>{db},
         std::vector<std::shared_ptr<st::IStorageProvider>>{storage});
-    ServerConfig cfg2;
+    ImapConfig cfg2;
     cfg2.perf_mode = true; cfg2.apply_perf_mode();
     cfg2.use_database = false; cfg2.system_domain = "test.local";
     cfg2.storage.local.mail_path = test_support::temp_path("imaps_search_subject");

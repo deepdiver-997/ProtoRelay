@@ -7,17 +7,18 @@
 //       默认 port=8081  doc_root=./build-webmail
 // 装配同 mail_server_combined：bootstrap::assemble 按配置建 DB/存储/路由。
 // ──────────────────────────────────────────────────────────────────
-#include "mail_system/back/bootstrap.h"
+#include "startup_config.h"
 #include "mail_system/back/webmail/webmail_server.h"
 #include "mail_system/back/common/logger.h"
 
+#include <charconv>
 #include <csignal>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <memory>
 #include <stdexcept>
-#include <nlohmann/json.hpp>
+#include <string_view>
+#include <vector>
 
 using namespace mail_system;
 
@@ -25,15 +26,36 @@ static sigset_t g_sigset;
 static std::unique_ptr<webmail::WebmailServer> g_server;
 
 int main(int argc, char* argv[]) {
-    if (argc > 1 && (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h")) {
-        std::cout << "Usage: webmailServer [config_json] [port] [doc_root]\n"
-                     "Defaults: config/webmailConfig.json, 8081, ./build-webmail\n"
-                     "Config: webmail_node_id (0..1023, default 1); use a distinct Snowflake node ID per writer.\nShared DB sessions and direct durable submission require use_database=true.\n";
-        return 0;
+    bool check_config = false;
+    std::vector<std::string_view> positional;
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg(argv[i]);
+        if (arg == "--help" || arg == "-h") {
+            std::cout << "Usage: webmailServer [--check-config] [config_json] [port] [doc_root]\n"
+                         "Defaults: config/webmailConfig.json, 8081, ./build-webmail\n"
+                         "--check-config validates the specified file without starting services.\n"
+                         "Use a distinct webmail.webmail_node_id (0..1023, default 1) per writer.\n"
+                         "Shared DB sessions and direct durable submission require use_database=true in resources.\n";
+            return 0;
+        }
+        if (arg == "--check-config") check_config = true;
+        else if ((!arg.empty() && arg.front() == '-') || positional.size() == 3) {
+            std::cerr << "Invalid Webmail arguments; see --help\n";
+            return 2;
+        } else positional.push_back(arg);
     }
-    std::string config_path = argc > 1 ? argv[1] : "config/webmailConfig.json";
-    int port = argc > 2 ? std::atoi(argv[2]) : 8081;
-    std::string doc_root = argc > 3 ? argv[3] : "./build-webmail";
+    const std::string config_path(positional.empty() ? "config/webmailConfig.json" : positional[0]);
+    const std::string doc_root(positional.size() < 3 ? "./build-webmail" : positional[2]);
+    unsigned port = 0;
+    if (positional.size() >= 2) {
+        const auto arg = positional[1];
+        const auto end = arg.data() + arg.size();
+        const auto parsed = std::from_chars(arg.data(), end, port);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || port > 65535) {
+            std::cerr << "Invalid Webmail port; expected 0..65535\n";
+            return 2;
+        }
+    }
 
     sigemptyset(&g_sigset);
     sigaddset(&g_sigset, SIGINT);
@@ -43,36 +65,27 @@ int main(int argc, char* argv[]) {
     bootstrap::ShutdownScope shutdown;
     shutdown.add_server(g_server);
     try {
-        ServerConfig config;
-        uint16_t submission_node_id = 1;
-        if (std::filesystem::exists(config_path) && config.loadFromFile(config_path)) {
-            LOG_SERVER_INFO("Loaded webmail config: {}", config_path);
-            // webmail 专属装配配置留在入口，不扩散进 framework/ServerConfig。
-            std::ifstream input(config_path);
-            auto web_config = nlohmann::json::parse(input);
-            if (web_config.contains("webmail_node_id")) {
-                const auto& value = web_config["webmail_node_id"];
-                if (!value.is_number_integer() || value < 0 || value > 1023)
-                    throw std::invalid_argument("webmail_node_id must be an integer in 0..1023");
-                submission_node_id = value.get<uint16_t>();
-            }
-        } else {
-            LOG_SERVER_WARN("Config {} not loadable — minimal in-memory config (DB off)",
-                            config_path);
-            config.address = "0.0.0.0";
+        WebmailConfig config;
+        const bool minimal = !check_config && positional.empty() && !std::filesystem::exists(config_path);
+        if (minimal) {
+            LOG_SERVER_WARN("Config {} not found — minimal in-memory config (DB off)", config_path);
             config.maxConnections = 10000;
-            config.use_database = false;
-            // pr::ServerBase 初始化总会装配本地存储，给非空路径避免 create_directories("")
-            config.storage.provider = "local";
             config.storage.local.mail_path = "config/storage/mail";
             config.storage.local.attachment_path = "config/storage/attachments";
+        } else {
+            config = cli::load_startup_config<WebmailConfig>(config_path);
         }
-        // webmail 监听端口：命令行显式给 > 配置 listeners > 默认 8081
         if (port > 0 || config.listeners.empty()) {
-            if (port <= 0) port = 8081;
+            if (port == 0) port = 8081;
             config.listeners.clear();
             config.listeners.emplace_back(pr::ListenerType::TCP, static_cast<uint16_t>(port));
         }
+        if (check_config) {
+            std::cout << "Config OK: " << config_path << '\n';
+            return 0;
+        }
+        if (port == 0) port = config.listeners.front().port;
+        cli::initialize_startup_logging(config);
 
         std::cout << "Starting webmail API server on :" << port
                   << "  doc_root=" << doc_root << "\n";
@@ -82,7 +95,9 @@ int main(int argc, char* argv[]) {
 
         g_server = std::make_unique<webmail::WebmailServer>(
             config, doc_root, res.io_pool, res.worker_pool, res.shard_router,
-            nullptr, nullptr, nullptr, submission_node_id);
+            nullptr, nullptr, nullptr, config.webmail_node_id);
+        // A CLI port override is not represented in the file and cannot be reloaded.
+        if (!minimal && positional.size() < 2) g_server->set_config_file_path(config_path);
         g_server->start();
 
         LOG_SERVER_INFO("webmail API ready. try: curl http://localhost:{}/api/health", port);

@@ -13,7 +13,6 @@ SMTP E2E 全流程测试。
 """
 
 import argparse
-import json
 import os
 import signal
 import smtplib
@@ -23,6 +22,10 @@ import subprocess
 import sys
 import time
 import base64
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mail_config_fixture import read_server_config, write_server_config, read_json
 
 
 class TestResult:
@@ -51,11 +54,6 @@ class TestResult:
         print(f"\n{'='*50}")
         print(f"  Passed: {self.passed}  Failed: {self.failed}  Skipped: {self.skipped}")
         return self.failed == 0
-
-
-def load_config(path):
-    with open(path) as f:
-        return json.load(f)
 
 
 def start_server(server_bin, cwd):
@@ -105,38 +103,20 @@ def main():
     # ---- 创建临时配置 (可调节，不污染原始配置) ----
     import tempfile
     tmpdir = tempfile.mkdtemp(prefix='smtp_e2e_')
-    cfg = load_config(config_path)
-    cfg['perf_mode'] = False                     # 启用安全检查
-    cfg['inbound_spf_mode'] = 'off'              # SPF 需真实 DNS，测试环境关
-    cfg['inbound_dkim_mode'] = 'off'
-    cfg['inbound_dmarc_mode'] = 'off'
-    cfg['log_file'] = os.path.join(tmpdir, 'server.log')
-    cfg['metrics_enabled'] = False
-    # 每日发信配额：设小值，验证认证账号 MAIL FROM 超限 550（Test 5）
-    cfg['smtp_daily_send_limit'] = 2
-    # 外部投递开关：关闭，验证认证客户端 RCPT 外部域 550（Test 5b）
-    cfg['external_delivery_enabled'] = False
-    # db_config 路径需要是绝对路径 (配置在 tmpdir, db_config 在原项目)。
-    # smtpsConfig.json 里是裸文件名 "db_config.json"（相对 config/ 目录），
-    # 直接 join(proj_root, ...) 会拼成不存在的 v8/db_config.json →
-    # 服务器连不上库（Null pool）。补 config/ 前缀。
-    db_file = cfg.get('db_config_file', 'config/db_config.json')
-    if not os.path.exists(os.path.join(proj_root, db_file)):
-        db_file = os.path.join('config', os.path.basename(db_file))
-    cfg['db_config_file'] = os.path.join(proj_root, db_file)
-    cert_file = cfg.get('certFile', ''); cfg['certFile'] = os.path.join(proj_root, cert_file) if cert_file and not os.path.isabs(cert_file) else cert_file
-    key_file = cfg.get('keyFile', ''); cfg['keyFile'] = os.path.join(proj_root, key_file) if key_file and not os.path.isabs(key_file) else key_file
-    # 存储路径指向临时目录
+    cfg, resources = read_server_config(config_path)
+    cfg['perf_mode'] = False  # 启用安全检查；DNS 验证在测试环境关闭。
+    cfg['transport'].update(log_file=os.path.join(tmpdir, 'server.log'), metrics={'enabled': False})
+    smtp = cfg['smtp']
+    smtp.update(inbound_spf_mode='off', inbound_dkim_mode='off', inbound_dmarc_mode='off',
+                smtp_daily_send_limit=2, external_delivery_enabled=False)
     mail_dir = os.path.join(tmpdir, 'mail')
     attach_dir = os.path.join(tmpdir, 'attachments')
     os.makedirs(mail_dir, exist_ok=True)
     os.makedirs(attach_dir, exist_ok=True)
-    cfg['storage'] = {'provider': 'local', 'local': {
+    resources['storage'] = {'provider': 'local', 'local': {
         'mail_path': mail_dir, 'attachment_path': attach_dir}}
-
     tmp_config = os.path.join(tmpdir, 'config.json')
-    with open(tmp_config, 'w') as f:
-        json.dump(cfg, f)
+    write_server_config(tmp_config, cfg, resources)
 
     host = args.host
     r = TestResult()
@@ -220,7 +200,7 @@ def main():
         # ================================================================
         # Test 4: smtplib E2E 投递 + 验证持久化
         # ================================================================
-        db_cfg = _load_db_config(proj_root, cfg)
+        db_cfg = _load_db_config(resources)
         if perf_mode:
             r.skip("smtplib auth+send on port 587", "perf_mode skips AUTH advertisement")
         elif db_cfg:
@@ -237,9 +217,9 @@ def main():
         # ================================================================
         if db_cfg and not perf_mode:
             r.test("external delivery disabled: RCPT external 550, internal 250", lambda:
-                _ext_delivery_test(host, port_submission, cfg, db_cfg))
+                _ext_delivery_test(host, port_submission, smtp, db_cfg))
             r.test("daily send quota: within-limit 250, over-limit 550", lambda:
-                _quota_test(host, port_submission, cfg, db_cfg))
+                _quota_test(host, port_submission, smtp, db_cfg))
         else:
             r.skip("daily send quota", "no DB config (or perf_mode)")
 
@@ -355,16 +335,10 @@ def _ssl_cmd(host, port, cmd, expect):
     ss.close()
     assert resp.startswith(expect), f"cmd={cmd}, expected={expect}, got: {resp[:80]}"
 
-def _load_db_config(proj_root, cfg):
-    db_file = cfg.get('db_config_file', 'config/db_config.json')
-    path = os.path.join(proj_root, db_file)
-    if not os.path.exists(path):
-        # try config/ subdir
-        path = os.path.join(proj_root, 'config', os.path.basename(db_file))
-    if os.path.exists(path):
-        with open(path) as f:
-            return json.load(f)
-    return None
+def _load_db_config(resources):
+    path = resources.get('db_config_file')
+    return read_json(path) if path and os.path.exists(path) else None
+
 
 def _verify_mail_on_disk(mail_dir):
     """验证 mail 目录下是否有新写入的邮件文件"""

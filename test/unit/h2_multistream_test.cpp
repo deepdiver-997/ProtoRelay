@@ -16,7 +16,7 @@
 // 极小且重试一次）。服务随进程收尾，不落任何常驻服务。
 #undef NDEBUG
 #include "test_temp_dir.h"
-#include "framework/server_config.h"
+#include "framework/server_config_base.h"
 #include "framework/thread_pool/io_thread_pool.h"
 #include "framework/thread_pool/worker_thread_pool.h"
 #include "framework/http/h2/h2_server.h"

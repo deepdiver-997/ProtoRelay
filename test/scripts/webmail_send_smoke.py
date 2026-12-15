@@ -10,6 +10,7 @@ import http.cookiejar
 import hashlib
 import json
 from pathlib import Path
+import sys
 import secrets
 import socket
 import smtplib
@@ -21,6 +22,9 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from email import policy
 from email.parser import BytesParser
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mail_config_fixture import resources_config, server_config, write_server_config
 
 
 def check_mime(build_dir, temp):
@@ -116,26 +120,24 @@ def check_local_e2e(build_dir, db_config_path, temp):
                                (address, hashed, "webmail smoke"))
             for address in addresses[1:]:
                 cursor.execute("INSERT INTO mail_aliases (alias_address,target_address,is_active) VALUES (%s,%s,1)", (alias,address))
-        common = {
-            "address": "127.0.0.1", "system_domain": "webmail.test", "use_database": True,
-            "db_config_file": str(db_config_path), "io_thread_count": 2, "worker_thread_count": 2,
-            "perf_mode": True, "metrics_enabled": False, "log_level": "warn",
-            "log_to_console": True, "log_to_file": False, "intrusion_detection_enabled": False,
-            "storage": {"provider": "local", "local": {
-                "mail_path": str(temp / "mail"), "attachment_path": str(temp / "attachments")}},
-        }
-        smtp_config = {**common, "listeners": [{"type": "tcp", "port": smtp_port, "auth_policy": "on", "advertise_starttls": False}],
-                       "smtp_daily_send_limit": 1, "external_delivery_enabled": False,
-                       "persist_min_available_memory_mb": 0, "inbound_ack_mode": "after_persist"}
-        web_config = {**common, "listeners": [{"type": "tcp", "port": port}], "webmail_node_id": 1,
-                      "smtp_daily_send_limit": 1, "external_delivery_enabled": False,
-                      "persist_min_available_memory_mb": 0}
-        for name, config in (("smtp", smtp_config), ("web", web_config)):
-            (temp / f"{name}.json").write_text(json.dumps(config))
+        transport = dict(address="127.0.0.1", io_thread_count=2, worker_thread_count=2,
+                         metrics={"enabled": False}, log_level="warn", log_to_console=True,
+                         log_to_file=False, intrusion_detection_enabled=False)
+        resources = resources_config(system_domain="webmail.test", use_database=True,
+                                     db_config_file=str(db_config_path), storage={"provider": "local", "local": {
+                                         "mail_path": str(temp / "mail"), "attachment_path": str(temp / "attachments")}})
+        submission = dict(smtp_daily_send_limit=1, external_delivery_enabled=False, persist_min_available_memory_mb=0)
+        smtp_config = server_config("smtp", [dict(type="tcp", port=smtp_port, auth_policy="on", advertise_starttls=False)],
+                                    transport=transport, perf_mode=True,
+                                    options=dict(submission, inbound_ack_mode="after_persist"))
+        write_server_config(temp / "smtp.json", smtp_config, resources, resources_path=temp / "resources.json")
+        for name, node, listen_port in (("web", 1, port), ("web-second", 2, second_port)):
+            web_config = server_config("webmail", [dict(type="tcp", port=listen_port)], transport=transport,
+                                       perf_mode=True, options=dict(submission, webmail_node_id=node))
+            write_server_config(temp / f"{name}.json", web_config, resources, resources_path=temp / "resources.json")
         commands = [[str(build_dir / "smtpsServer"), str(temp / "smtp.json")],
-                    [str(build_dir / "webmailServer"), str(temp / "web.json"), str(port), str(temp / "public")]]
-        (temp / "web-second.json").write_text(json.dumps({**web_config, "webmail_node_id": 2}))
-        commands.append([str(build_dir / "webmailServer"), str(temp / "web-second.json"), str(second_port), str(temp / "public")])
+                    [str(build_dir / "webmailServer"), str(temp / "web.json"), str(port), str(temp / "public")],
+                    [str(build_dir / "webmailServer"), str(temp / "web-second.json"), str(second_port), str(temp / "public")]]
         (temp / "public").mkdir()
         for index, command in enumerate(commands):
             log = (temp / f"server-{index}.log").open("w+")

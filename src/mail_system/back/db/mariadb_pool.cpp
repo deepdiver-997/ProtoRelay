@@ -8,6 +8,15 @@ std::shared_ptr<DBService> make_mariadb_service(pr::net::ReadinessWaiterFactory 
     return std::make_shared<MariaDBService>(std::move(waiters));
 }
 
+std::shared_ptr<DBService> make_mariadb_service(const pr::DBPoolConfig& config,
+                                               pr::net::ReadinessWaiterFactory waiters) {
+    return std::make_shared<MariaDBService>(config, std::move(waiters));
+}
+
+bool is_mariadb_connection(const IDBConnection& connection) noexcept {
+    return dynamic_cast<const MariaDBConnection*>(&connection) != nullptr;
+}
+
 std::unique_ptr<MariaDBPoolFactory> MariaDBPoolFactory::s_instance = nullptr;
 std::mutex MariaDBPoolFactory::s_mutex;
 

@@ -1,11 +1,12 @@
 #include "mail_system/back/db/mariadb_service.h"
+#include "framework/db/db_pool_config.h"
 #include "mail_system/back/common/logger.h"
 #include <chrono>
 #include <cerrno>
 #include <cstring>
 #include <dlfcn.h>
+#include <exception>
 #include <fcntl.h>
-#include <stdexcept>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -21,6 +22,9 @@ static bool is_connection_fatal(unsigned int err) {
         case 2005:  // CR_UNKNOWN_HOST
         case 2006:  // CR_SERVER_GONE_ERROR
         case 2013:  // CR_SERVER_LOST（查询期间连接丢失）
+        case 2014:  // CR_COMMANDS_OUT_OF_SYNC
+        case 2026:  // CR_SSL_CONNECTION_ERROR
+        case 2027:  // CR_MALFORMED_PACKET
         case 2055:  // CR_SERVER_LOST_EXTENDED
             return true;
         default:
@@ -106,7 +110,7 @@ bool MariaDbDriver::ensure_loaded() {
     ok &= sym(&mysql_num_rows,                "mysql_num_rows");
     ok &= sym(&mysql_free_result,             "mysql_free_result");
     ok &= sym(&mysql_errno,                   "mysql_errno");
-    ok &= sym(&mysql_error,                   "mysql_error");
+    ok &= sym(&mysql_sqlstate,                "mysql_sqlstate");
     ok &= sym(&mysql_stmt_init,               "mysql_stmt_init");
     ok &= sym(&mysql_stmt_prepare,            "mysql_stmt_prepare");
     ok &= sym(&mysql_stmt_bind_param,         "mysql_stmt_bind_param");
@@ -120,7 +124,8 @@ bool MariaDbDriver::ensure_loaded() {
     ok &= sym(&mysql_stmt_fetch_column,       "mysql_stmt_fetch_column");
     ok &= sym(&mysql_stmt_close,              "mysql_stmt_close");
     ok &= sym(&mysql_stmt_free_result,        "mysql_stmt_free_result");
-    ok &= sym(&mysql_stmt_error,              "mysql_stmt_error");
+    ok &= sym(&mysql_stmt_errno,              "mysql_stmt_errno");
+    ok &= sym(&mysql_stmt_sqlstate,           "mysql_stmt_sqlstate");
     ok &= sym(&mysql_stmt_affected_rows,      "mysql_stmt_affected_rows");
     ok &= sym(&mysql_real_escape_string,      "mysql_real_escape_string");
     if (!ok) {
@@ -140,8 +145,8 @@ bool MariaDbDriver::ensure_loaded() {
     sym_optional(&mysql_get_timeout_value_ms, "mysql_get_timeout_value_ms");
 
     loaded_ = true;
-    LOG_DATABASE_INFO("MariaDbDriver: libmariadb loaded ({} symbol(s) bound, nonblocking={}, text_nonblocking={})",
-                      40, has_nonblocking(), has_nonblocking_transaction());
+    LOG_DATABASE_INFO("MariaDbDriver: libmariadb loaded (nonblocking={}, text_nonblocking={})",
+                      has_nonblocking(), has_nonblocking_transaction());
     return true;
 }
 
@@ -236,34 +241,100 @@ std::string MariaDbResult::get_value(size_t row_index, const std::string& column
 // ====================================================================
 
 MariaDBConnection::MariaDBConnection(std::shared_ptr<pr::net::IReadinessWaiter> waiter)
+    : MariaDBConnection(std::move(waiter), 5, 0, 0) {}
+
+MariaDBConnection::MariaDBConnection(std::shared_ptr<pr::net::IReadinessWaiter> waiter,
+                                     unsigned int connect_timeout_seconds,
+                                     unsigned int read_timeout_seconds,
+                                     unsigned int write_timeout_seconds)
     : m_readinessWaiter(waiter ? std::move(waiter) : pr::net::make_poll_readiness_waiter()),
-      m_mysql(nullptr), m_port(3306), m_connected(false) {
-}
+      m_mysql(nullptr), m_port(3306), m_connect_timeout_seconds(connect_timeout_seconds),
+      m_read_timeout_seconds(read_timeout_seconds), m_write_timeout_seconds(write_timeout_seconds),
+      m_connected(false) {}
 
 MariaDBConnection::~MariaDBConnection() {
     disconnect();
 }
 
-bool MariaDBConnection::ensure_driver() {
-    return MariaDbDriver::instance().ensure_loaded();
+void MariaDBConnection::clear_error() {
+    m_last_error_snapshot.reset();
+    m_last_error_operation = nullptr;
 }
 
-void MariaDBConnection::init_mysql() {
+void MariaDBConnection::invalidate_session() {
+    m_connected = false;
+    if (m_transaction != TransactionState::Idle) m_transaction = TransactionState::Lost;
+}
+
+void MariaDBConnection::capture_error(const char* operation, unsigned int native_code,
+                                      const char* sqlstate) {
+    m_last_error_operation = operation;
+    // Keep only the native number and a valid SQLSTATE. Server messages can echo
+    // SQL text or bound values (for example, a duplicate key value).
+    std::string state = sqlstate ? sqlstate : "";
+    if (state.size() != 5 || state.find_first_not_of("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ") != std::string::npos)
+        state.clear();
+    if (is_connection_fatal(native_code) || state.compare(0, 2, "08") == 0) {
+        invalidate_session();
+    } else if (m_transaction == TransactionState::Active &&
+               (native_code == 1205 || native_code == 1213 || state == "40001")) {
+        // A deadlock or configured lock timeout may have rolled back the server
+        // transaction already. Do not let subsequent statements autocommit.
+        m_transaction = TransactionState::NeedsRollback;
+    }
+    LOG_DB_QUERY_ERROR("MariaDB {} failed: errno={} sqlstate={}", operation, native_code, state);
+    if (native_code != 0) {
+        m_last_error_snapshot = pr::DBErrorSnapshot{pr::DBErrorBackend::mysql, native_code, std::move(state)};
+    }
+}
+
+void MariaDBConnection::capture_connection_error(const char* operation) {
+    auto& D = MariaDbDriver::instance();
+    capture_error(operation, D.mysql_errno(m_mysql), D.mysql_sqlstate(m_mysql));
+}
+
+void MariaDBConnection::capture_statement_error(const char* operation, MYSQL_STMT* stmt) {
+    auto& D = MariaDbDriver::instance();
+    const auto code = D.mysql_stmt_errno(stmt);
+    if (code != 0) {
+        capture_error(operation, code, D.mysql_stmt_sqlstate(stmt));
+        // Some Connector/C failures also report a broken transport on the
+        // connection handle. Keep the statement diagnostic for the caller.
+        if (is_connection_fatal(D.mysql_errno(m_mysql))) invalidate_session();
+    } else {
+        capture_connection_error(operation);
+    }
+}
+
+bool MariaDBConnection::init_mysql() {
     auto& D = MariaDbDriver::instance();
     m_mysql = D.mysql_init(nullptr);
     if (!m_mysql) {
-        throw std::runtime_error("Failed to initialize MariaDB connection");
+        capture_error("connection initialization", 0, nullptr);
+        return false;
     }
-    int timeout = 5;
-    D.mysql_options(m_mysql, MYSQL_OPT_CONNECT_TIMEOUT, &timeout);
-    // 启用非阻塞模式（必须：非阻塞 *_start/*_cont 依赖此选项，缺了会空指针崩溃）。
-    // 阻塞调用与阻塞/非阻塞调用可自由混用，仅要求一条在途 op 必须先跑完。
-    D.mysql_options(m_mysql, MYSQL_OPT_NONBLOCK, nullptr);
+    const auto set_option = [&](enum mysql_option option, const char* name, const void* value) {
+        if (D.mysql_options(m_mysql, option, value) == 0) return true;
+        capture_connection_error(name);
+        return false;
+    };
+    const auto set_timeout = [&](enum mysql_option option, const char* name, unsigned int seconds) {
+        return seconds == 0 || set_option(option, name, &seconds);
+    };
+    const my_bool reconnect = 0;
+    return set_timeout(MYSQL_OPT_CONNECT_TIMEOUT, "MYSQL_OPT_CONNECT_TIMEOUT", m_connect_timeout_seconds) &&
+           set_timeout(MYSQL_OPT_READ_TIMEOUT, "MYSQL_OPT_READ_TIMEOUT", m_read_timeout_seconds) &&
+           set_timeout(MYSQL_OPT_WRITE_TIMEOUT, "MYSQL_OPT_WRITE_TIMEOUT", m_write_timeout_seconds) &&
+           set_option(MYSQL_OPT_RECONNECT, "MYSQL_OPT_RECONNECT", &reconnect) &&
+           // The optional *_start/*_cont paths need Connector/C coroutine support.
+           (!(D.has_nonblocking() || D.has_nonblocking_transaction()) ||
+            set_option(MYSQL_OPT_NONBLOCK, "MYSQL_OPT_NONBLOCK", nullptr));
 }
 
 void MariaDBConnection::set_connection_params(
     const std::string& host, const std::string& user, const std::string& password,
     const std::string& database, unsigned int port) {
+    std::lock_guard<std::mutex> lock(m_mutex);
     m_host = host;
     m_user = user;
     m_password = password;
@@ -272,113 +343,111 @@ void MariaDBConnection::set_connection_params(
 }
 
 bool MariaDBConnection::connect() {
-    std::unique_lock<std::mutex> lock(m_mutex);
+    std::lock_guard<std::mutex> lock(m_mutex);
+    clear_error();
+    return connect_locked();
+}
 
-    if (m_connected) {
-        LOG_DATABASE_DEBUG("MariaDB already connected to {}:{}", m_host, m_port);
-        return true;
-    }
-    if (!ensure_driver()) {
-        LOG_DATABASE_ERROR("MariaDB driver not loaded: {}", MariaDbDriver::instance().error());
+bool MariaDBConnection::connect_locked() {
+    if (m_transaction == TransactionState::NeedsRollback || m_transaction == TransactionState::Lost) {
+        capture_error("connection blocked by failed transaction", 0, nullptr);
         return false;
     }
+    if (m_connected && m_mysql) return true;
+    if (m_transaction != TransactionState::Idle) return false;
 
     auto& D = MariaDbDriver::instance();
-    if (!m_mysql) {
-        init_mysql();
+    if (!D.ensure_loaded()) {
+        capture_error("driver load", 0, nullptr);
+        return false;
     }
-
-    LOG_DATABASE_DEBUG("MariaDB connecting: Host={}, Port={}, User={}, Database={}",
-                       m_host, m_port, m_user, m_database);
-
-    if (D.mysql_real_connect(m_mysql, m_host.c_str(), m_user.c_str(), m_password.c_str(),
-                             m_database.c_str(), m_port, nullptr, 0) != nullptr) {
+    // Rebuild the handle and invalidate cached statements after a dead session.
+    close_mysql();
+    if (!init_mysql()) {
+        close_mysql();
+        return false;
+    }
+    if (!D.mysql_real_connect(m_mysql, m_host.c_str(), m_user.c_str(), m_password.c_str(),
+                              m_database.c_str(), m_port, nullptr, 0)) {
+        capture_connection_error("connect");
+    } else if (D.mysql_set_character_set(m_mysql, "utf8mb4") != 0) {
+        capture_connection_error("set character set");
+    } else {
         m_connected = true;
-        D.mysql_set_character_set(m_mysql, "utf8mb4");
         LOG_DATABASE_DEBUG("MariaDB connected successfully");
         return true;
     }
-
-    LOG_DATABASE_ERROR("MariaDB connection error: {} (errno: {})",
-                       D.mysql_error(m_mysql), D.mysql_errno(m_mysql));
+    close_mysql();
     return false;
+}
+
+void MariaDBConnection::close_mysql() {
+    clear_stmt_cache();
+    if (m_mysql) MariaDbDriver::instance().mysql_close(m_mysql);
+    m_mysql = nullptr;
+    m_connected = false;
 }
 
 void MariaDBConnection::disconnect() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    // 先清缓存 stmt：它们绑定连接，连接关了句柄作废，必须关掉防泄漏
-    clear_stmt_cache();
-    if (m_mysql && MariaDbDriver::instance().mysql_close) {
-        MariaDbDriver::instance().mysql_close(m_mysql);
-        m_mysql = nullptr;
-    }
-    m_connected = false;
+    close_mysql();
+    m_transaction = TransactionState::Idle;
+    clear_error();
 }
 
 bool MariaDBConnection::is_connected() const {
     std::lock_guard<std::mutex> lock(m_mutex);
-    return m_connected && m_mysql;
+    return m_connected && m_mysql && m_transaction != TransactionState::Lost;
+}
+
+bool MariaDBConnection::ensure_statement_session(bool allow_connect) {
+    if (m_transaction == TransactionState::NeedsRollback || m_transaction == TransactionState::Lost) {
+        capture_error("statement blocked by failed transaction", 0, nullptr);
+        return false;
+    }
+    if (m_connected && m_mysql) return true;
+    if (allow_connect) return connect_locked();
+    capture_error("statement requires an open session", 0, nullptr);
+    return false;
+}
+
+bool MariaDBConnection::execute_text(const char* sql, const char* operation, bool retry_select_db) {
+    auto& D = MariaDbDriver::instance();
+    if (D.mysql_query(m_mysql, sql) == 0) return true;
+    if (retry_select_db && D.mysql_errno(m_mysql) == 1046 && !m_database.empty()) {
+        LOG_DB_QUERY_WARN("MariaDB: no database selected; retrying after selecting the configured database");
+        if (D.mysql_select_db(m_mysql, m_database.c_str()) == 0 && D.mysql_query(m_mysql, sql) == 0)
+            return true;
+    }
+    capture_connection_error(operation);
+    return false;
 }
 
 std::shared_ptr<IDBResult> MariaDBConnection::query(const std::string& sql) {
-    LOG_DB_QUERY_DEBUG("MariaDBConnection::query() called");
-    std::unique_lock<std::mutex> lock(m_mutex);
-
-    if (!m_connected || !m_mysql) {
-        lock.unlock();
-        if (!connect()) return nullptr;
-        lock.lock();
-    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    clear_error();
+    if (!ensure_statement_session(true) || !execute_text(sql.c_str(), "text query", true)) return nullptr;
 
     auto& D = MariaDbDriver::instance();
-    if (D.mysql_query(m_mysql, sql.c_str()) != 0) {
-        const auto err = D.mysql_errno(m_mysql);
-        if (err == 1046 && !m_database.empty()) {
-            LOG_DB_QUERY_WARN("No database selected, trying USE {} and retry query", m_database);
-            if (D.mysql_select_db(m_mysql, m_database.c_str()) == 0 &&
-                D.mysql_query(m_mysql, sql.c_str()) == 0) {
-                LOG_DB_QUERY_DEBUG("Retry query succeeded after selecting database {}", m_database);
-            } else {
-                LOG_DB_QUERY_ERROR("MariaDB query error: {} (errno: {})",
-                                   D.mysql_error(m_mysql), D.mysql_errno(m_mysql));
-                if (is_connection_fatal(D.mysql_errno(m_mysql))) m_connected = false;
-                return nullptr;
-            }
-        } else {
-            LOG_DB_QUERY_ERROR("MariaDB query error: {} (errno: {})",
-                               D.mysql_error(m_mysql), D.mysql_errno(m_mysql));
-            if (is_connection_fatal(err)) m_connected = false;
-            return nullptr;
-        }
-    }
-
     MYSQL_RES* result = D.mysql_store_result(m_mysql);
     if (!result) {
-        if (D.mysql_field_count(m_mysql) == 0) {
-            LOG_DB_QUERY_DEBUG("No result set (INSERT, UPDATE, DELETE, etc.)");
-            return nullptr;
-        }
-        LOG_DB_QUERY_ERROR("MariaDB store result error: {}", D.mysql_error(m_mysql));
+        if (D.mysql_field_count(m_mysql) != 0 || D.mysql_errno(m_mysql) != 0)
+            capture_connection_error("text store result");
         return nullptr;
     }
-
     return std::make_shared<MariaDbResult>(result);
 }
 
 std::shared_ptr<IDBResult> MariaDBConnection::query(
     const std::string& sql, const std::vector<std::string>& params) {
-    std::unique_lock<std::mutex> lock(m_mutex);
-
-    if (!m_connected || !m_mysql) {
-        lock.unlock();
-        if (!connect()) return nullptr;
-        lock.lock();
-    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    clear_error();
+    if (!ensure_statement_session(true)) return nullptr;
 
     auto& D = MariaDbDriver::instance();
     MYSQL_STMT* stmt = D.mysql_stmt_init(m_mysql);
     if (!stmt) {
-        LOG_DB_QUERY_ERROR("MariaDB stmt init error: {}", D.mysql_error(m_mysql));
+        capture_connection_error("stmt init");
         return nullptr;
     }
     struct StmtGuard {
@@ -387,7 +456,7 @@ std::shared_ptr<IDBResult> MariaDBConnection::query(
     } guard{D, stmt};
 
     if (D.mysql_stmt_prepare(stmt, sql.c_str(), sql.length()) != 0) {
-        LOG_DB_QUERY_ERROR("MariaDB stmt prepare error: {}", D.mysql_stmt_error(stmt));
+        capture_statement_error("stmt prepare", stmt);
         return nullptr;
     }
 
@@ -413,137 +482,32 @@ std::shared_ptr<IDBResult> MariaDBConnection::query(
         }
 
         if (D.mysql_stmt_bind_param(stmt, binds.data()) != 0) {
-            LOG_DB_QUERY_ERROR("MariaDB stmt bind param error: {}", D.mysql_stmt_error(stmt));
+            capture_statement_error("stmt bind param", stmt);
             return nullptr;
         }
     }
 
-    {
-        // store_result 时预计算 max_length → 缓冲按真实上限一次分配
-        const unsigned char update_max_length = 1;   // STMT_ATTR_UPDATE_MAX_LENGTH
-        D.mysql_stmt_attr_set(stmt, (enum enum_stmt_attr_type)0,
-                              &update_max_length);
-    }
-    if (D.mysql_stmt_execute(stmt) != 0) {
-        LOG_DB_QUERY_ERROR("MariaDB stmt execute error: {}", D.mysql_stmt_error(stmt));
+    const my_bool update_max_length = 1;
+    if (D.mysql_stmt_attr_set(stmt, STMT_ATTR_UPDATE_MAX_LENGTH, &update_max_length) != 0) {
+        capture_statement_error("stmt set result attribute", stmt);
         return nullptr;
     }
-
-    {
-        MYSQL_RES* meta = D.mysql_stmt_result_metadata(stmt);
-        if (!meta) {
-            if (D.mysql_stmt_field_count(stmt) == 0) return nullptr;
-            LOG_DB_QUERY_ERROR("MariaDB stmt result metadata error: {}", D.mysql_stmt_error(stmt));
-            return nullptr;
-        }
-
-        // store_result 必须先于缓冲分配：STMT_ATTR_UPDATE_MAX_LENGTH 让它
-        // 计算每列真实 max_length；此前先读 max_length 再 store，读到的永远
-        // 是 0 → 缓冲恒 256 字节 → 长列必进截断重取（09-06 NUL 填充假值）
-        if (D.mysql_stmt_store_result(stmt) != 0) {
-            LOG_DB_QUERY_ERROR("MariaDB stmt store result error: {}", D.mysql_stmt_error(stmt));
-            D.mysql_free_result(meta);
-            return nullptr;
-        }
-
-        size_t num_fields = D.mysql_num_fields(meta);
-        std::vector<std::string> colNames;
-        MYSQL_FIELD* fields = D.mysql_fetch_fields(meta);
-        for (size_t i = 0; i < num_fields; ++i) {
-            colNames.push_back(fields[i].name);
-        }
-
-        std::vector<std::vector<std::string>> rows;
-        std::vector<MYSQL_BIND> result_binds(num_fields);
-        std::vector<std::vector<char>> buffers(num_fields);
-        std::vector<unsigned long> result_lengths(num_fields);
-        std::vector<char> result_nulls(num_fields);
-
-        for (size_t i = 0; i < num_fields; ++i) {
-            buffers[i].resize(fields[i].max_length > 0 ? fields[i].max_length : 256);
-            memset(&result_binds[i], 0, sizeof(MYSQL_BIND));
-            result_binds[i].buffer_type = MYSQL_TYPE_STRING;
-            result_binds[i].buffer = buffers[i].data();
-            result_binds[i].buffer_length = buffers[i].size();
-            result_binds[i].length = &result_lengths[i];
-            result_binds[i].is_null = &result_nulls[i];
-        }
-
-        if (D.mysql_stmt_bind_result(stmt, result_binds.data()) != 0) {
-            LOG_DB_QUERY_ERROR("MariaDB stmt bind result error: {}", D.mysql_stmt_error(stmt));
-            D.mysql_free_result(meta);
-            return nullptr;
-        }
-
-        int fetch_rc;
-        // 同 mysql_service：MYSQL_DATA_TRUNCATED = 行可用（部分列超缓冲，循环内重取），
-        // 不得当作错误中止整个结果集（2026-09-05 test3 收件箱事故）
-        while ((fetch_rc = D.mysql_stmt_fetch(stmt)) == 0 || fetch_rc == MYSQL_DATA_TRUNCATED) {
-            std::vector<std::string> row_data(num_fields);
-            for (size_t i = 0; i < num_fields; ++i) {
-                if (result_nulls[i]) {
-                    row_data[i] = "";
-                } else {
-                    if (result_lengths[i] > buffers[i].size()) {
-                        buffers[i].resize(result_lengths[i]);
-                        result_binds[i].buffer = buffers[i].data();
-                        result_binds[i].buffer_length = buffers[i].size();
-                        // 顺序有讲究：先 fetch_column 用【本地】bind 取全量
-                        //（fetch_column 只认传入的 bind，与 stmt 内部副本无关），
-                        // 再 bind_result 整体重绑同步内部副本供后续行使用。
-                        // 若先 rebind：MariaDB 的 bind_result 会重置取数游标，
-                        // 随后的 fetch_column 静默不拷贝（返回 0 但内容全 NUL，
-                        // 实测 09-06）。反过来 mysql_service（libmysqlclient）
-                        // 两种顺序都行。
-                        D.mysql_stmt_fetch_column(stmt, &result_binds[i],
-                                                  (unsigned int)i, 0);
-                        D.mysql_stmt_bind_result(stmt, result_binds.data());
-                    }
-                    row_data[i] = std::string(buffers[i].data(), result_lengths[i]);
-                }
-            }
-            rows.push_back(std::move(row_data));
-        }
-
-        if (fetch_rc != MYSQL_NO_DATA) {
-            // mysql_stmt_error 对部分状态返回空串，带上 rc 数值才有诊断价值
-            LOG_DB_QUERY_ERROR("MariaDB stmt fetch error: rc={} msg='{}'",
-                               fetch_rc, D.mysql_stmt_error(stmt));
-            D.mysql_free_result(meta);
-            return nullptr;
-        }
-
-        D.mysql_free_result(meta);
-        return std::make_shared<MariaDbResult>(
-            std::move(colNames), std::move(rows), rows.size(), num_fields);
+    if (D.mysql_stmt_execute(stmt) != 0) {
+        capture_statement_error("stmt execute", stmt);
+        return nullptr;
     }
+    if (D.mysql_stmt_field_count(stmt) == 0) return nullptr;
+    if (D.mysql_stmt_store_result(stmt) != 0) {
+        capture_statement_error("stmt store result", stmt);
+        return nullptr;
+    }
+    return read_stmt_rows(stmt);
 }
 
 bool MariaDBConnection::execute(const std::string& sql) {
-    std::unique_lock<std::mutex> lock(m_mutex);
-
-    if (!m_connected || !m_mysql) {
-        lock.unlock();
-        if (!connect()) return false;
-        lock.lock();
-    }
-
-    auto& D = MariaDbDriver::instance();
-    if (D.mysql_query(m_mysql, sql.c_str()) != 0) {
-        const auto err = D.mysql_errno(m_mysql);
-        if (err == 1046 && !m_database.empty()) {
-            LOG_DB_QUERY_WARN("No database selected, trying USE {} and retry execute", m_database);
-            if (D.mysql_select_db(m_mysql, m_database.c_str()) == 0 &&
-                D.mysql_query(m_mysql, sql.c_str()) == 0) {
-                return true;
-            }
-        }
-        LOG_DB_QUERY_ERROR("MariaDB execute error: {} (errno: {})",
-                           D.mysql_error(m_mysql), D.mysql_errno(m_mysql));
-        if (is_connection_fatal(D.mysql_errno(m_mysql))) m_connected = false;
-        return false;
-    }
-    return true;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    clear_error();
+    return ensure_statement_session(true) && execute_text(sql.c_str(), "text execute", true);
 }
 
 bool MariaDBConnection::execute(const std::string& sql, const std::vector<std::string>& params) {
@@ -553,18 +517,14 @@ bool MariaDBConnection::execute(const std::string& sql, const std::vector<std::s
 
 bool MariaDBConnection::execute(const std::string& sql, const std::vector<std::string>& params,
                                 const std::vector<ParamType>& types) {
-    std::unique_lock<std::mutex> lock(m_mutex);
-
-    if (!m_connected || !m_mysql) {
-        lock.unlock();
-        if (!connect()) return false;
-        lock.lock();
-    }
+    std::lock_guard<std::mutex> lock(m_mutex);
+    clear_error();
+    if (!ensure_statement_session(true)) return false;
 
     auto& D = MariaDbDriver::instance();
     MYSQL_STMT* stmt = D.mysql_stmt_init(m_mysql);
     if (!stmt) {
-        LOG_DB_QUERY_ERROR("MariaDB stmt init error: {}", D.mysql_error(m_mysql));
+        capture_connection_error("stmt init");
         return false;
     }
     struct StmtGuard {
@@ -573,7 +533,7 @@ bool MariaDBConnection::execute(const std::string& sql, const std::vector<std::s
     } guard{D, stmt};
 
     if (D.mysql_stmt_prepare(stmt, sql.c_str(), sql.length()) != 0) {
-        LOG_DB_QUERY_ERROR("MariaDB stmt prepare error: {}", D.mysql_stmt_error(stmt));
+        capture_statement_error("stmt prepare", stmt);
         return false;
     }
 
@@ -610,18 +570,21 @@ bool MariaDBConnection::execute(const std::string& sql, const std::vector<std::s
         }
 
         if (D.mysql_stmt_bind_param(stmt, binds.data()) != 0) {
-            LOG_DB_QUERY_ERROR("MariaDB stmt bind param error: {}", D.mysql_stmt_error(stmt));
+            capture_statement_error("stmt bind param", stmt);
             return false;
         }
     }
 
     {
         // store_result 时预计算 max_length → 缓冲按真实上限一次分配
-        const unsigned char update_max_length = 1;   // STMT_ATTR_UPDATE_MAX_LENGTH
-        D.mysql_stmt_attr_set(stmt, (enum enum_stmt_attr_type)0, &update_max_length);
+        const my_bool update_max_length = 1;
+        if (D.mysql_stmt_attr_set(stmt, STMT_ATTR_UPDATE_MAX_LENGTH, &update_max_length) != 0) {
+            capture_statement_error("stmt set result attribute", stmt);
+            return false;
+        }
     }
     if (D.mysql_stmt_execute(stmt) != 0) {
-        LOG_DB_QUERY_ERROR("MariaDB stmt execute error: {}", D.mysql_stmt_error(stmt));
+        capture_statement_error("stmt execute", stmt);
         return false;
     }
 
@@ -630,16 +593,68 @@ bool MariaDBConnection::execute(const std::string& sql, const std::vector<std::s
     return true;
 }
 
-bool MariaDBConnection::begin_transaction() { return execute("START TRANSACTION"); }
-bool MariaDBConnection::commit() { return execute("COMMIT"); }
-bool MariaDBConnection::rollback() { return execute("ROLLBACK"); }
+const char* MariaDBConnection::transaction_sql(TransactionCommand command) {
+    switch (command) {
+        case TransactionCommand::Begin: return "START TRANSACTION";
+        case TransactionCommand::Commit: return "COMMIT";
+        case TransactionCommand::Rollback: return "ROLLBACK";
+    }
+    return "";
+}
+
+bool MariaDBConnection::transaction_allowed(TransactionCommand command, bool allow_connect) {
+    if (m_transaction == TransactionState::Lost ||
+        (m_transaction == TransactionState::NeedsRollback && command != TransactionCommand::Rollback) ||
+        (m_transaction == TransactionState::Active && command == TransactionCommand::Begin)) {
+        capture_error("transaction command rejected in current transaction state", 0, nullptr);
+        return false;
+    }
+    if (m_connected && m_mysql) return true;
+    // COMMIT/ROLLBACK must never open a connection, even on an idle object.
+    if (command == TransactionCommand::Begin && allow_connect) return connect_locked();
+    capture_error("transaction command requires an open session", 0, nullptr);
+    return false;
+}
+
+void MariaDBConnection::transaction_finished(TransactionCommand command, bool ok) {
+    // An unacknowledged control command might have been executed by the server.
+    // In particular, a new connection cannot resolve an ambiguous COMMIT.
+    if (!ok) {
+        invalidate_session();
+        return;
+    }
+    m_transaction = command == TransactionCommand::Begin ? TransactionState::Active : TransactionState::Idle;
+}
+
+bool MariaDBConnection::run_transaction(TransactionCommand command) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    clear_error();
+    if (!transaction_allowed(command, true)) return false;
+    m_transaction = TransactionState::Lost; // until this physical session acknowledges the command
+    const char* sql = transaction_sql(command);
+    const bool ok = execute_text(sql, sql, false);
+    transaction_finished(command, ok);
+    return ok;
+}
+
+bool MariaDBConnection::begin_transaction() { return run_transaction(TransactionCommand::Begin); }
+bool MariaDBConnection::commit() { return run_transaction(TransactionCommand::Commit); }
+bool MariaDBConnection::rollback() { return run_transaction(TransactionCommand::Rollback); }
 
 std::string MariaDBConnection::get_last_error() const {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (m_mysql && MariaDbDriver::instance().mysql_error) {
-        return MariaDbDriver::instance().mysql_error(m_mysql);
+    if (!m_last_error_operation) return m_mysql ? "" : "MariaDB connection not initialized";
+    auto message = std::string("MariaDB ") + m_last_error_operation + " failed";
+    if (m_last_error_snapshot) {
+        message += " (errno=" + std::to_string(m_last_error_snapshot->native_code) +
+                   " sqlstate=" + m_last_error_snapshot->sqlstate + ")";
     }
-    return "MariaDB connection not initialized";
+    return message;
+}
+
+std::optional<pr::DBErrorSnapshot> MariaDBConnection::last_error_snapshot() const {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_last_error_snapshot;
 }
 
 std::string MariaDBConnection::escape_string(const std::string& str) const {
@@ -660,8 +675,11 @@ std::string MariaDBConnection::escape_string(const std::string& str) const {
 // ====================================================================
 bool MariaDBConnection::ping() {
     std::lock_guard<std::mutex> lock(m_mutex);
-    if (!m_connected || !m_mysql) return false;
-    return MariaDbDriver::instance().mysql_ping(m_mysql) == 0;
+    clear_error();
+    if (!m_connected || !m_mysql || m_transaction == TransactionState::Lost) return false;
+    if (MariaDbDriver::instance().mysql_ping(m_mysql) == 0) return true;
+    capture_connection_error("ping");
+    return false;
 }
 
 // ====================================================================
@@ -714,7 +732,7 @@ struct MariaDBConnection::AsyncStmtOp : std::enable_shared_from_this<AsyncStmtOp
     MariaDBConnection* conn;                    // 非拥有（owner 保活）
     std::shared_ptr<MariaDBConnection> owner;   // 保活到 op 结束
     bool want_result = false;                   // true=query false=execute
-    bool text_transaction = false;             // fixed transaction commands return only OK/error
+    std::optional<TransactionCommand> transaction; // fixed transaction commands return only OK/error
     std::string sql;
     std::vector<std::string> params;
 
@@ -780,18 +798,19 @@ MariaDBConnection::AsyncStmtOp::~AsyncStmtOp() {
     stmt = nullptr;
 }
 
-// store 完成后逐行读进内存（纯内存，不碰网络）；失败返回 nullptr。
-// 与同步 query() 的结果读取完全一致（列缓冲 + 截断重拉 + NULL 处理）。
-static std::shared_ptr<IDBResult> read_stmt_rows(MYSQL_STMT* stmt, MariaDbDriver& D) {
-    MYSQL_RES* meta = D.mysql_stmt_result_metadata(stmt);
+// Both paths buffer the result before reading rows. UPDATE_MAX_LENGTH lets
+// the connector size most columns without a truncation/refetch round trip.
+std::shared_ptr<IDBResult> MariaDBConnection::read_stmt_rows(MYSQL_STMT* stmt) {
+    auto& D = MariaDbDriver::instance();
+    std::unique_ptr<MYSQL_RES, decltype(D.mysql_free_result)> meta(D.mysql_stmt_result_metadata(stmt),
+                                                                 D.mysql_free_result);
     if (!meta) {
-        LOG_DB_QUERY_ERROR("MariaDB async: stmt result metadata error: {}",
-                           D.mysql_stmt_error(stmt));
+        capture_statement_error("stmt result metadata", stmt);
         return nullptr;
     }
-    size_t num_fields = D.mysql_num_fields(meta);
+    size_t num_fields = D.mysql_num_fields(meta.get());
     std::vector<std::string> colNames;
-    MYSQL_FIELD* fields = D.mysql_fetch_fields(meta);
+    MYSQL_FIELD* fields = D.mysql_fetch_fields(meta.get());
     for (size_t i = 0; i < num_fields; ++i) colNames.push_back(fields[i].name);
 
     std::vector<std::vector<std::string>> rows;
@@ -811,9 +830,7 @@ static std::shared_ptr<IDBResult> read_stmt_rows(MYSQL_STMT* stmt, MariaDbDriver
     }
 
     if (D.mysql_stmt_bind_result(stmt, rbinds.data()) != 0) {
-        LOG_DB_QUERY_ERROR("MariaDB async: stmt bind result error: {}",
-                           D.mysql_stmt_error(stmt));
-        D.mysql_free_result(meta);
+        capture_statement_error("stmt bind result", stmt);
         return nullptr;
     }
 
@@ -829,15 +846,15 @@ static std::shared_ptr<IDBResult> read_stmt_rows(MYSQL_STMT* stmt, MariaDbDriver
                     buffers[i].resize(rlens[i]);
                     rbinds[i].buffer = buffers[i].data();
                     rbinds[i].buffer_length = buffers[i].size();
-                    // bind 数组在 bind_result 时已拷贝进 stmt 内部，resize 释放
-                    // 旧缓冲后必须整体重绑，否则下一行 stmt_fetch 写悬垂指针
-                    //（同 mysql_service.cpp 的 heap-use-after-free 修复）
-                    D.mysql_stmt_bind_result(stmt, rbinds.data());
-                    if (D.mysql_stmt_fetch_column(stmt, &rbinds[i], (unsigned int)i, 0) != 0) {
-                        LOG_DB_QUERY_ERROR(
-                            "MariaDB async stmt_fetch_column failed: col={} msg='{}'",
-                            i, D.mysql_stmt_error(stmt));
-                        D.mysql_free_result(meta);
+                    // Fetch using the local bind first: Connector/C can reset
+                    // the current-row cursor on rebind. Then refresh its copy
+                    // of the bind array before fetching the next row.
+                    if (D.mysql_stmt_fetch_column(stmt, &rbinds[i], static_cast<unsigned int>(i), 0) != 0) {
+                        capture_statement_error("stmt fetch column", stmt);
+                        return nullptr;
+                    }
+                    if (D.mysql_stmt_bind_result(stmt, rbinds.data()) != 0) {
+                        capture_statement_error("stmt rebind result", stmt);
                         return nullptr;
                     }
                 }
@@ -848,39 +865,32 @@ static std::shared_ptr<IDBResult> read_stmt_rows(MYSQL_STMT* stmt, MariaDbDriver
     }
 
     if (fetch_rc != MYSQL_NO_DATA) {
-        // mysql_stmt_error 对部分状态返回空串，带上 rc 数值才有诊断价值
-        LOG_DB_QUERY_ERROR("MariaDB async: stmt fetch error: rc={} msg='{}'",
-                           fetch_rc, D.mysql_stmt_error(stmt));
-        D.mysql_free_result(meta);
+        capture_statement_error("stmt fetch", stmt);
         return nullptr;
     }
-    D.mysql_free_result(meta);
-    return std::make_shared<MariaDbResult>(
-        std::move(colNames), std::move(rows), rows.size(), num_fields);
+    const auto row_count = rows.size();
+    return std::make_shared<MariaDbResult>(std::move(colNames), std::move(rows), row_count, num_fields);
 }
 
 // 推进一步。调用方保证锁内/锁外语义：本函数自己锁 conn->m_mutex，返回时锁已释放。
 MariaDBConnection::AsyncStmtOp::StepResult MariaDBConnection::AsyncStmtOp::step() {
     std::lock_guard<std::mutex> lk(conn->m_mutex);
     auto& D = MariaDbDriver::instance();
-    if (!conn->m_mysql) return {Step::Fail, 0};
+    if (!conn->m_mysql || !conn->m_connected) return {Step::Fail, 0};
 
-    // MySQL does not support preparing every transaction command (e.g. START
-    // TRANSACTION returns ER_UNSUPPORTED_PS). These fixed commands use COM_QUERY
-    // and only need its OK/error response; DML still uses the prepared path below.
-    if (text_transaction) {
-        if (!conn->m_connected) return {Step::Fail, 0};
+    // The fixed transaction commands use COM_QUERY and only need its OK/error
+    // response. DML still uses the prepared path below.
+    if (transaction) {
+        if (!execute_started) conn->m_transaction = TransactionState::Lost;
         int ret = 0;
         const int mask = execute_started
             ? D.mysql_real_query_cont(&ret, conn->m_mysql, last_wait)
             : D.mysql_real_query_start(&ret, conn->m_mysql, sql.data(), static_cast<unsigned long>(sql.size()));
         execute_started = true;
         if (mask) return {Step::Wait, mask};
+        conn->transaction_finished(*transaction, ret == 0);
         if (ret != 0) {
-            const auto err = D.mysql_errno(conn->m_mysql);
-            if (is_connection_fatal(err)) conn->m_connected = false;
-            LOG_DB_QUERY_ERROR("MariaDB async transaction {} failed: {} (errno: {})", sql,
-                               D.mysql_error(conn->m_mysql), err);
+            conn->capture_connection_error(transaction_sql(*transaction));
             return {Step::Fail, 0};
         }
         exec_ok = true;
@@ -896,8 +906,7 @@ MariaDBConnection::AsyncStmtOp::StepResult MariaDBConnection::AsyncStmtOp::step(
         } else {
             stmt = D.mysql_stmt_init(conn->m_mysql);
             if (!stmt) {
-                LOG_DB_QUERY_ERROR("MariaDB async: stmt init error: {}",
-                                   D.mysql_error(conn->m_mysql));
+                conn->capture_connection_error("async stmt init");
                 return {Step::Fail, 0};
             }
         }
@@ -915,9 +924,7 @@ MariaDBConnection::AsyncStmtOp::StepResult MariaDBConnection::AsyncStmtOp::step(
         }
         if (rc) { last_wait = rc; return {Step::Wait, rc}; }
         if (ret != 0) {
-            LOG_DB_QUERY_ERROR("MariaDB async: prepare error: {} (sql={})",
-                               D.mysql_stmt_error(stmt), sql);
-            if (is_connection_fatal(D.mysql_errno(conn->m_mysql))) conn->m_connected = false;
+            conn->capture_statement_error("async stmt prepare", stmt);
             if (stmt && !stmt_is_cached) { D.mysql_stmt_close(stmt); stmt = nullptr; }
             return {Step::Fail, 0};
         }
@@ -944,8 +951,8 @@ MariaDBConnection::AsyncStmtOp::StepResult MariaDBConnection::AsyncStmtOp::step(
                 binds[i].is_null = &bind_nulls[i];
             }
             if (D.mysql_stmt_bind_param(stmt, binds.data()) != 0) {
-                LOG_DB_QUERY_ERROR("MariaDB async: bind param error: {}",
-                                   D.mysql_stmt_error(stmt));
+                conn->capture_statement_error("async stmt bind param", stmt);
+                invalidate_cached();
                 return {Step::Fail, 0};
             }
         }
@@ -958,9 +965,12 @@ MariaDBConnection::AsyncStmtOp::StepResult MariaDBConnection::AsyncStmtOp::step(
         if (!execute_started) {
             // STMT_ATTR_UPDATE_MAX_LENGTH：store 完成后 max_length 为真实列长，
             // read_stmt_rows 的缓冲一次到位，正常路径不进截断重取分支
-            const unsigned char update_max_length = 1;
-            D.mysql_stmt_attr_set(stmt, (enum enum_stmt_attr_type)0,
-                                  &update_max_length);
+            const my_bool update_max_length = 1;
+            if (D.mysql_stmt_attr_set(stmt, STMT_ATTR_UPDATE_MAX_LENGTH, &update_max_length) != 0) {
+                conn->capture_statement_error("async stmt set result attribute", stmt);
+                invalidate_cached();
+                return {Step::Fail, 0};
+            }
             rc = D.mysql_stmt_execute_start(&ret, stmt);
             execute_started = true;
         } else {
@@ -968,8 +978,7 @@ MariaDBConnection::AsyncStmtOp::StepResult MariaDBConnection::AsyncStmtOp::step(
         }
         if (rc) { last_wait = rc; return {Step::Wait, rc}; }
         if (ret != 0) {
-            LOG_DB_QUERY_ERROR("MariaDB async: execute error: {}", D.mysql_stmt_error(stmt));
-            if (is_connection_fatal(D.mysql_errno(conn->m_mysql))) conn->m_connected = false;
+            conn->capture_statement_error("async stmt execute", stmt);
             invalidate_cached();
             return {Step::Fail, 0};
         }
@@ -994,9 +1003,7 @@ MariaDBConnection::AsyncStmtOp::StepResult MariaDBConnection::AsyncStmtOp::step(
         }
         if (rc) { last_wait = rc; return {Step::Wait, rc}; }
         if (ret != 0) {
-            LOG_DB_QUERY_ERROR("MariaDB async: store result error: {}",
-                               D.mysql_stmt_error(stmt));
-            if (is_connection_fatal(D.mysql_errno(conn->m_mysql))) conn->m_connected = false;
+            conn->capture_statement_error("async stmt store result", stmt);
             invalidate_cached();
             return {Step::Fail, 0};
         }
@@ -1005,21 +1012,22 @@ MariaDBConnection::AsyncStmtOp::StepResult MariaDBConnection::AsyncStmtOp::step(
 
     // execute() 误用到带结果集的 SQL：拉完即弃，保持连接干净（协议是请求-响应，
     // 不消费结果集会让下一条命令 "commands out of sync"）。
-    if (!want_result) {
-        D.mysql_stmt_free_result(stmt);
-        exec_ok = true;
-        return {Step::Done, 0};
-    }
-
-    // ---- 读行（store 完成后全在内存） ----
-    result = read_stmt_rows(stmt, D);
-    if (!result) {
-        invalidate_cached();
-        return {Step::Fail, 0};
+    if (want_result) {
+        result = conn->read_stmt_rows(stmt);
+        if (!result) {
+            invalidate_cached();
+            return {Step::Fail, 0};
+        }
     }
     // 缓存 stmt 复用：结果已全量消费，free_result 为下次 execute 腾干净状态
     // （省掉 mysql_stmt_reset 那趟往返）。
-    if (stmt_is_cached) D.mysql_stmt_free_result(stmt);
+    if (D.mysql_stmt_free_result(stmt) != 0) {
+        conn->capture_statement_error("async stmt free result", stmt);
+        invalidate_cached();
+        result.reset();
+        return {Step::Fail, 0};
+    }
+    exec_ok = true;
     return {Step::Done, 0};
 }
 
@@ -1064,18 +1072,21 @@ void MariaDBConnection::AsyncStmtOp::complete(bool ok) {
 }
 
 void MariaDBConnection::AsyncStmtOp::abort_wait() {
-    if (text_transaction) {
-        // The connector is still suspended mid-command. Don't reuse the session
-        // or let closing cached statements write on the partially consumed stream.
-        {
-            std::lock_guard<std::mutex> lock(conn->m_mutex);
-            auto& D = MariaDbDriver::instance();
-            if (conn->m_mysql) {
-                const auto fd = D.mysql_get_socket(conn->m_mysql);
-                if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
-            }
+    {
+        std::lock_guard<std::mutex> lock(conn->m_mutex);
+        // Connector/C is suspended mid-command and cannot give an error for
+        // the abandoned request. Discard the session, retaining transaction
+        // poison if control or DML was interrupted inside a transaction.
+        conn->invalidate_session();
+        conn->capture_error("async readiness wait", 0, nullptr);
+        auto& D = MariaDbDriver::instance();
+        if (conn->m_mysql) {
+            const auto fd = D.mysql_get_socket(conn->m_mysql);
+            if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
+            if (stmt && !stmt_is_cached) D.mysql_stmt_close(stmt);
+            conn->close_mysql();
         }
-        conn->disconnect();
+        stmt = nullptr;
     }
     complete(false);
 }
@@ -1090,8 +1101,7 @@ void MariaDBConnection::AsyncStmtOp::schedule_async_wait(int mask) {
             self->last_wait = connector_events(ready.events);
             self->run();
         });
-    } catch (const std::exception& error) {
-        LOG_DB_QUERY_ERROR("MariaDB readiness wait failed: {}", error.what());
+    } catch (const std::exception&) {
         abort_wait();
     }
 }
@@ -1149,17 +1159,18 @@ void MariaDBConnection::start_async_op(const std::shared_ptr<AsyncStmtOp>& op) {
         if (op->done) op->done(nullptr, false);
         return;
     }
-    bool socket_ready;
+    bool allowed;
     {
         std::lock_guard<std::mutex> lock(m_mutex);
-        socket_ready = set_socket_nonblocking(true);
+        clear_error();
+        allowed = op->transaction ? transaction_allowed(*op->transaction, false) : ensure_statement_session(false);
+        if (allowed && !set_socket_nonblocking(true) && op->transaction) {
+            capture_error("enable asynchronous transaction socket IO", 0, nullptr);
+            allowed = false;
+        }
     }
-    if (op->text_transaction && !socket_ready) {
-        LOG_DB_QUERY_ERROR("MariaDB async transaction {} could not enable nonblocking socket IO", op->sql);
-        op->complete(false);
-        return;
-    }
-    op->run();
+    if (allowed) op->run();
+    else op->complete(false);
 }
 
 // 只在标志变化时发 fcntl，避免每次查询两笔无谓系统调用。
@@ -1228,7 +1239,7 @@ void MariaDBConnection::async_execute(const std::string& sql,
     start_async_op(op);
 }
 
-void MariaDBConnection::async_transaction(const char* sql, bool (MariaDBConnection::*sync)(), ExecuteCallback cb) {
+void MariaDBConnection::async_transaction(TransactionCommand command, ExecuteCallback cb) {
     if (!MariaDbDriver::instance().has_nonblocking_transaction()) {
         static std::once_flag warned;
         std::call_once(warned, [] {
@@ -1239,7 +1250,7 @@ void MariaDBConnection::async_transaction(const char* sql, bool (MariaDBConnecti
         if (!cb) return;
         if (!claim_async_op()) { cb(false); return; }
         bool ok;
-        try { ok = (this->*sync)(); }
+        try { ok = run_transaction(command); }
         catch (...) {
             m_asyncInFlight.store(false, std::memory_order_release);
             throw;
@@ -1252,8 +1263,8 @@ void MariaDBConnection::async_transaction(const char* sql, bool (MariaDBConnecti
     auto op = std::make_shared<AsyncStmtOp>();
     op->conn = this;
     op->owner = shared_from_this();
-    op->text_transaction = true;
-    op->sql = sql;
+    op->transaction = command;
+    op->sql = transaction_sql(command);
     op->done = [cb = std::move(cb)](std::shared_ptr<IDBResult> /*result*/, bool ok) {
         if (cb) cb(ok);
     };
@@ -1261,25 +1272,30 @@ void MariaDBConnection::async_transaction(const char* sql, bool (MariaDBConnecti
 }
 
 void MariaDBConnection::async_begin_transaction(ExecuteCallback cb) {
-    async_transaction("START TRANSACTION", &MariaDBConnection::begin_transaction, std::move(cb));
+    async_transaction(TransactionCommand::Begin, std::move(cb));
 }
 
 void MariaDBConnection::async_commit(ExecuteCallback cb) {
-    async_transaction("COMMIT", &MariaDBConnection::commit, std::move(cb));
+    async_transaction(TransactionCommand::Commit, std::move(cb));
 }
 
 void MariaDBConnection::async_rollback(ExecuteCallback cb) {
-    async_transaction("ROLLBACK", &MariaDBConnection::rollback, std::move(cb));
+    async_transaction(TransactionCommand::Rollback, std::move(cb));
 }
 
 // ====================================================================
 // MariaDBService
 // ====================================================================
 
+MariaDBService::MariaDBService(const pr::DBPoolConfig& config, pr::net::ReadinessWaiterFactory waiters)
+    : waiters_(std::move(waiters)), m_connect_timeout_seconds(config.connection_timeout),
+      m_read_timeout_seconds(config.read_timeout_seconds), m_write_timeout_seconds(config.write_timeout_seconds) {}
+
 std::shared_ptr<IDBConnection> MariaDBService::create_connection(
     const std::string& host, const std::string& user, const std::string& password,
     const std::string& database, unsigned int port) {
-    auto conn = std::make_shared<MariaDBConnection>(waiters_ ? waiters_() : nullptr);
+    auto conn = std::make_shared<MariaDBConnection>(waiters_ ? waiters_() : nullptr,
+        m_connect_timeout_seconds, m_read_timeout_seconds, m_write_timeout_seconds);
     conn->set_connection_params(host, user, password, database, port);
     return conn;
 }

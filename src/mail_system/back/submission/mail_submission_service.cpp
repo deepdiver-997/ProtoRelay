@@ -1,5 +1,6 @@
 #include "mail_system/back/storage/mail_object_key_layout.h"
 #include "mail_system/back/submission/mail_submission_service.h"
+#include "framework/log/log_macros.h"
 #include "mail_system/back/persist_storage/persistent_queue.h"
 #include "mail_system/back/router/i_shard_router.h"
 #include "mail_system/back/storage/mail_body_writer.h"
@@ -183,7 +184,7 @@ MailSubmissionService::MailSubmissionService(std::shared_ptr<router::IShardRoute
                                              std::shared_ptr<pr::ThreadPoolBase> workers,
                                              std::shared_ptr<AccountPolicy> policy,
                                              std::shared_ptr<persist_storage::PersistentQueue> queue,
-                                             ExecutorProvider executors, ServerConfig config,
+                                             ExecutorProvider executors, SubmissionOptions config,
                                              uint16_t node_id,
                                              std::shared_ptr<repository::IAccountRepository> accounts)
     : router_(std::move(router)), workers_(std::move(workers)),

@@ -12,11 +12,13 @@
 namespace pr { class IReadStream; }
 
 namespace mail_system {
-
-// Forward declarations
-struct ServerConfig;
-
 namespace inbound {
+
+struct VerificationOptions {
+    std::string inbound_spf_mode = "off";
+    std::string inbound_dkim_mode = "off";
+    std::string inbound_dmarc_mode = "off";
+};
 
 struct SpfResult {
     std::string result;  // pass/fail/neutral/softfail/temperror/permerror/none
@@ -64,7 +66,7 @@ public:
                     const std::string& helo_domain,
                     const std::string& raw_headers,
                     const std::string& raw_body,
-                    const ServerConfig& config,
+                    const VerificationOptions& config,
                     VerificationResult& result,
                     const SpfResult* precomputed_spf = nullptr);
 
@@ -75,7 +77,7 @@ public:
                               const std::string& helo_domain,
                               const std::string& raw_headers,
                               const std::string& body_path,
-                              const ServerConfig& config,
+                              const VerificationOptions& config,
                               VerificationResult& result,
                               const SpfResult* precomputed_spf = nullptr);
 
@@ -106,7 +108,7 @@ public:
                                  const std::string& helo_domain,
                                  const std::string& raw_headers,
                                  const std::string& raw_body,
-                                 const ServerConfig& config,
+                                 const VerificationOptions& config,
                                  std::function<void(VerificationResult)> cb,
                                  const SpfResult* precomputed_spf = nullptr);
 
@@ -120,7 +122,7 @@ public:
                                               const std::string& mail_from,
                                               const std::string& helo_domain,
                                               std::shared_ptr<const pr::IReadStream> raw,
-                                              const ServerConfig& config,
+                                              const VerificationOptions& config,
                                               std::function<void(VerificationResult)> cb,
                                               const SpfResult* precomputed_spf = nullptr);
 
@@ -131,7 +133,7 @@ public:
                                            const std::string& helo_domain,
                                            const std::string& raw_headers,
                                            const std::string& body_path,
-                                           const ServerConfig& config,
+                                           const VerificationOptions& config,
                                            std::function<void(VerificationResult)> cb,
                                            const SpfResult* precomputed_spf = nullptr);
 
@@ -187,7 +189,7 @@ private:
                                                  const std::string& helo_domain,
                                                  const std::string& raw_headers,
                                                  BodyHash body_hash,
-                                                 const ServerConfig& config,
+                                                 const VerificationOptions& config,
                                                  std::function<void(VerificationResult)> cb,
                                                  const SpfResult* precomputed_spf);
 

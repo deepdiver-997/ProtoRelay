@@ -113,7 +113,7 @@ struct Fixture {
     std::optional<submission::Result> result;
     int calls = 0;
     explicit Fixture(std::shared_ptr<repository::IAccountRepository> accounts = nullptr) {
-        ServerConfig config;
+        submission::SubmissionOptions config;
         config.system_domain = "test.local";
         config.external_delivery_enabled = false;
         config.smtp_daily_send_limit = 0;
@@ -151,7 +151,7 @@ void run_webmail_submission_tests() {
         auto generic = std::make_shared<test::NoMailLayoutStorage>();
         auto shards = std::make_shared<router::StaticShardRouter>(std::vector<std::pair<std::string,int>>{}, 0,
             std::vector<std::shared_ptr<pr::DBPool>>{}, std::vector<std::shared_ptr<pr::storage::IStorageProvider>>{generic});
-        ServerConfig config; config.system_domain = "test.local"; config.smtp_daily_send_limit = 0;
+        submission::SubmissionOptions config; config.system_domain = "test.local"; config.smtp_daily_send_limit = 0;
         config.external_delivery_enabled = false;
         f.service = std::make_shared<submission::MailSubmissionService>(shards, f.workers, f.policy, f.queue,
             [&] { return std::make_shared<pr::net::AsioExecutor>(f.io.get_executor()); }, config, 3, accounts);

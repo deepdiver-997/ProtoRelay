@@ -182,12 +182,21 @@ void configuration_fields_and_defaults_are_preserved() {
     assert(defaults.hdfs.endpoint == "http://127.0.0.1:9870" && defaults.hdfs.base_path == "/mail-system" && defaults.hdfs.user == "hdfs");
     assert(defaults.hdfs.timeout_ms == 5000 && defaults.hdfs.replication == 1 && defaults.hdfs.max_write_buffer_bytes == 64ull * 1024 * 1024);
     assert(defaults.distributed.roots.empty() && defaults.distributed.replica_count == 1);
-    const auto parsed = app::StorageConfig::from_json(nlohmann::json::parse(R"({
+    auto document = nlohmann::json::parse(R"({
         "provider":"s3", "local":{"mail_path":"body","attachment_path":"/absolute/att"},
         "s3":{"endpoint":"endpoint","bucket":"bucket","access_key":"access","secret_key":"secret",
               "region":"region","timeout_ms":9,"use_path_style":false,"max_write_buffer_bytes":123},
         "hdfs":{"endpoint":"hdfs","base_path":"base","user":"user","timeout_ms":8,"replication":3,"max_write_buffer_bytes":456},
-        "distributed":{"roots":["r1","","/r2"],"replica_count":2}})"), "/base");
+        "distributed":{"roots":["r1","/r2"],"replica_count":2}})");
+    const auto parsed = app::StorageConfig::from_json(document, "/base");
+    document["distributed"]["roots"][1] = "";
+    bool rejected = false;
+    try {
+        (void)app::StorageConfig::from_json(document, "/base");
+    } catch (const std::invalid_argument& error) {
+        rejected = std::string(error.what()).find("storage.distributed.roots[1]") != std::string::npos;
+    }
+    assert(rejected);
     assert(parsed.provider == "s3" && parsed.local.mail_path == "/base/body" && parsed.local.attachment_path == "/absolute/att");
     assert(parsed.s3.endpoint == "endpoint" && parsed.s3.bucket == "bucket" && parsed.s3.access_key == "access" &&
            parsed.s3.secret_key == "secret" && parsed.s3.region == "region" && parsed.s3.timeout_ms == 9 && !parsed.s3.use_path_style && parsed.s3.max_write_buffer_bytes == 123);

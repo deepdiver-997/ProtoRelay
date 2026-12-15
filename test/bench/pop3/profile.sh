@@ -9,7 +9,7 @@
 #
 # 用法:
 #   ./profile.sh
-#   ./profile.sh --config config/pop3Config.json
+#   ./profile.sh --config /path/to/pop3-v2.json
 #   ./profile.sh --load-args "--t 16 --conns 4 --rounds 800 --mails 5"
 #   ./profile.sh --sample-secs 10 --topn 20
 
@@ -20,7 +20,7 @@ BENCH_DIR="$ROOT/test/bench"
 REPORT="$BENCH_DIR/pop3/REPORT.md"
 
 SERVER="$ROOT/build-release/pop3Server"
-# 默认用 DB-backed bench 配置（config/pop3Config.json 无 DB，查不到用户）
+# 默认用 DB-backed bench 配置（仓库示例无 DB，查不到用户）
 CONFIG="${CONFIG:-/tmp/pop3_bench_config.json}"
 # 默认负载：并发 ≤ 用户数（POP3 单会话锁，超出抢锁失败）。5 用户 × 4 并发 ×
 # 500 轮（STAT+LIST+RETR 1:5，多命令往返较慢）≈ 覆盖 10s 采样。

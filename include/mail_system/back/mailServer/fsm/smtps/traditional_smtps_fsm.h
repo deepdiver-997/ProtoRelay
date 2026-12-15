@@ -35,7 +35,7 @@
 
 namespace mail_system {
 
-struct ServerConfig;
+struct SmtpConfig;
 template <typename ConnectionType>
 class SmtpsSession;  // 前向声明
 
@@ -181,7 +181,7 @@ private:
     static void finish_data_end_after_read(
         std::shared_ptr<pr::SessionBase<ConnectionType>> session,
         std::shared_ptr<typename Engine::Transition> transition,
-        std::shared_ptr<const ServerConfig> cfg,
+        std::shared_ptr<const SmtpConfig> cfg,
         std::shared_ptr<const pr::IReadStream> raw = {});
     void handle_wait_quit_quit(std::shared_ptr<pr::SessionBase<ConnectionType>> session);
     void handle_timeout(std::shared_ptr<pr::SessionBase<ConnectionType>> session);

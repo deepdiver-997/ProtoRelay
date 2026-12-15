@@ -44,6 +44,7 @@ struct PersistentQueue::QueueItem {
     PersistSubmissionTicket ticket;
     std::optional<size_t> storage_shard;
     std::shared_ptr<diagnostics::SmtpPipelineTrace> trace;
+    bool require_confirmed_commit;
 };
 struct PersistentQueue::TaskQueue {
     boost::lockfree::queue<QueueItem*, boost::lockfree::capacity<16384>> entries;
@@ -138,7 +139,8 @@ PersistentQueue::~PersistentQueue() {
 
 SubmitOwnedMailResult PersistentQueue::submit_owned_mail(std::unique_ptr<mail> mail_data,
                                                        std::optional<size_t> storage_shard,
-                                                       std::shared_ptr<diagnostics::SmtpPipelineTrace> trace) {
+                                                       std::shared_ptr<diagnostics::SmtpPipelineTrace> trace,
+                                                       bool require_confirmed_commit) {
     SubmitOwnedMailResult result;
     result.rejected_mail = std::move(mail_data);
     if (!result.rejected_mail) {
@@ -172,7 +174,8 @@ SubmitOwnedMailResult PersistentQueue::submit_owned_mail(std::unique_ptr<mail> m
         }
         result.ticket.mail_id = result.rejected_mail->id;
         result.ticket.status = result.rejected_mail->persist_status;
-        auto item = std::make_unique<QueueItem>(QueueItem{std::move(result.rejected_mail), result.ticket, storage_shard, std::move(trace)});
+        auto item = std::make_unique<QueueItem>(QueueItem{std::move(result.rejected_mail), result.ticket, storage_shard,
+                                                         std::move(trace), require_confirmed_commit});
         // 先预占计数再发布给消费者；满队列直接背压，不自旋等待消费者。
         queued_task_count_.fetch_add(1);
         inflight_mail_count_.fetch_add(1);
@@ -304,6 +307,7 @@ bool PersistentQueue::process_task() {
         queued_task_count_.fetch_sub(1);
         persistence_repository = repository_; outbound_snapshot = outbound_server_;
         options.local_domain = local_domain_; options.max_attempts = max_attempts_;
+        options.require_confirmed_commit = raw->require_confirmed_commit;
         allow_inline = inline_local_finalizer_ && !outbound_snapshot;
     }
     std::unique_ptr<QueueItem> item(raw);
@@ -342,7 +346,7 @@ bool PersistentQueue::process_task() {
         const bool duplicate = result.disposition == repository::PersistenceDisposition::deduplicated;
         const bool uncertain = result.transaction == repository::PersistenceTransaction::commit_uncertain ||
                                result.transaction == repository::PersistenceTransaction::rollback_failed;
-        const bool preserve = (versioned || result.batch_publication) && uncertain;
+        const bool preserve = (versioned || result.batch_publication || request.options.require_confirmed_commit) && uncertain;
         auto publication = PublishConfirmation::none;
         if (!success && uncertain) publication = PublishConfirmation::unknown;
         else if (success && result.disposition != repository::PersistenceDisposition::file_only)
@@ -432,7 +436,8 @@ bool PersistentQueue::process_task() {
             auto on_exception = [&](std::string error) {
                 repository::PersistenceResult result;
                 result.error = std::move(error);
-                if (versioned) result.transaction = repository::PersistenceTransaction::commit_uncertain;
+                if (versioned || request.options.require_confirmed_commit)
+                    result.transaction = repository::PersistenceTransaction::commit_uncertain;
                 complete(std::move(result));
             };
             try {

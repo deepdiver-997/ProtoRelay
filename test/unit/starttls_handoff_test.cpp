@@ -1,9 +1,5 @@
-// STARTTLS handoff 回归测试 —— 2026-09-25 生产问题：
-// handoff_starttls 给升级出的 TLS 会话传 ListenerConfig{} 默认值，
-// 587 提交端口 STARTTLS 后 auth_policy 退化成 OFF，EHLO 不再通告 AUTH，
-// 客户端无法认证（465 原生 TLS 会话不受影响）。MAIL FROM 的 require_auth
-// 判定同样失真。修复：按 socket 本地端口从 m_listener_configs 反查真实
-// 监听器配置。本测试用 recording 会话工厂锁定「handoff 传入的 lc == 监听器配置」。
+// STARTTLS must hand the originating TCP endpoint across the framework boundary.
+// SMTP uses that endpoint to preserve its own listener authentication policy.
 #undef NDEBUG
 #include <cassert>
 #include <cstdio>
@@ -16,6 +12,8 @@
 #include "framework/thread_pool/worker_thread_pool.h"
 #include "framework/tcp_server_base.h"
 #include "framework/net/asio_connection.h"
+#include "mail_system/back/mailServer/smtps_server.h"
+#include "mail_system/back/router/static_shard_router.h"
 
 using namespace pr;
 
@@ -70,6 +68,20 @@ struct HandoffTestServer : pr::TcpServerBase<FakeTcpSession, RecordingSslSession
     }
 };
 
+struct RecordingSmtpServer : mail_system::SmtpsServer {
+    using SmtpsServer::SmtpsServer;
+    mail_system::SmtpListenerConfig policy;
+    bool saw_smtp_session = false;
+
+    std::shared_ptr<mail_system::SmtpsSession<pr::SslConnection>> make_ssl_session(
+        std::unique_ptr<pr::SslConnection> connection, const ListenerConfig& lc) override {
+        auto session = SmtpsServer::make_ssl_session(std::move(connection), lc);
+        policy = static_cast<mail_system::SmtpsContext*>(session->get_context())->listener_config;
+        saw_smtp_session = true;
+        return nullptr; // Only inspect the handoff; do not launch TLS I/O.
+    }
+};
+
 ServerConfig make_cfg() {
     ServerConfig cfg;
     cfg.io_thread_count             = 0;
@@ -117,16 +129,12 @@ int main() {
         acc.close();
 
         ListenerConfig lc(ListenerType::TCP, port);
-        lc.auth_policy = InboundAuthPolicy::ON;   // 模拟 587 提交端口
         server.m_listener_configs[port] = lc;
 
         server.handoff_starttls(
             pr::net::make_asio_tcp_connection(std::make_unique<tcp::socket>(std::move(accepted))), "");
         expect_true(server.ssl_session_created, "handoff creates ssl session");
-        expect_true(server.received_lc.auth_policy == InboundAuthPolicy::ON,
-                    "handoff inherits listener auth_policy (587 AUTH regression)");
-        expect_true(server.received_lc.port == port,
-                    "handoff inherits listener port");
+        expect_true(server.received_lc == lc, "handoff inherits originating TCP endpoint");
     }
 
     // 用例 2：端口不在表里（如测试外接）→ 安全回退默认配置，不崩
@@ -146,9 +154,36 @@ int main() {
             pr::net::make_asio_tcp_connection(std::make_unique<tcp::socket>(std::move(accepted))), "");
         expect_true(server.ssl_session_created,
                     "unknown-port handoff still creates session");
-        expect_true(server.received_lc.auth_policy == InboundAuthPolicy::OFF &&
-                        server.received_lc.port == 0,
-                    "unknown-port handoff falls back to default config");
+        expect_true(server.received_lc == ListenerConfig{},
+                    "unknown-port handoff falls back to the default endpoint");
+    }
+
+    {
+        auto di = make_resources();
+        tcp::acceptor acc(io, tcp::endpoint(boost::asio::ip::make_address("127.0.0.1"), 0));
+        const auto port = acc.local_endpoint().port();
+        tcp::socket client(io);
+        client.connect(acc.local_endpoint());
+        tcp::socket accepted(io);
+        acc.accept(accepted);
+
+        mail_system::SmtpConfig cfg;
+        cfg.external_delivery_enabled = false;
+        mail_system::SmtpListenerConfig listener;
+        listener.port = port;
+        listener.auth_policy = mail_system::InboundAuthPolicy::ON;
+        listener.advertise_starttls = false;
+        cfg.smtp_listeners.push_back(listener);
+        auto router = std::make_shared<mail_system::router::StaticShardRouter>(
+            std::vector<std::pair<std::string, int>>{}, 0,
+            std::vector<std::shared_ptr<pr::DBPool>>{},
+            std::vector<std::shared_ptr<pr::storage::IStorageProvider>>{});
+        RecordingSmtpServer server(cfg, di.io, di.worker, router);
+        server.m_listener_configs.emplace(port, ListenerConfig{ListenerType::TCP, port});
+        server.handoff_starttls(
+            pr::net::make_asio_tcp_connection(std::make_unique<tcp::socket>(std::move(accepted))), "");
+        expect_true(server.saw_smtp_session && server.policy == listener,
+                    "SMTP STARTTLS preserves originating auth and advertisement policy");
     }
 
     std::printf("  pass=%d fail=%d\n", g_pass, g_fail);

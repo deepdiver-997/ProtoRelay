@@ -22,12 +22,12 @@
 namespace mail_system {
 namespace {
 
-const ServerConfig& check_inbound_ack_startup(const ServerConfig& config,
+const SmtpConfig& check_inbound_ack_startup(const SmtpConfig& config,
                                               const std::shared_ptr<router::IShardRouter>& router) {
     validate_inbound_spool_config(config);
-    if (inbound_ack_requires_queue(config.inbound_ack_mode) && !config.use_database)
+    if (config.any_ordinary_inbound_ack(inbound_ack_requires_queue) && !config.use_database)
         throw std::invalid_argument("Explicit SMTP ACK modes require the ordinary persistence queue");
-    if (config.inbound_ack_mode == InboundAckMode::AFTER_DB_PUBLISH) {
+    if (config.any_ordinary_inbound_ack([](auto mode) { return mode == InboundAckMode::AFTER_DB_PUBLISH; })) {
         if (!router || router->shard_count() == 0)
             throw std::invalid_argument("after_db_publish requires real database pools");
         for (size_t shard = 0; shard < router->shard_count(); ++shard) {
@@ -45,7 +45,7 @@ bool inside_path(const std::filesystem::path& path, const std::filesystem::path&
 }
 
 std::shared_ptr<repository::IPersistenceRepository> make_smtp_db_experiment(
-    const ServerConfig& cfg, const std::shared_ptr<router::IShardRouter>& router, SmtpDbExperiment experiment) {
+    const SmtpConfig& cfg, const std::shared_ptr<router::IShardRouter>& router, SmtpDbExperiment experiment) {
     if (experiment.mode.empty()) return {};
     auto pool = router ? router->get_db_pool(0) : nullptr;
     if (!pool || dynamic_cast<NullDBPool*>(pool.get()) || router->shard_count() != 1)
@@ -60,7 +60,7 @@ std::shared_ptr<repository::IPersistenceRepository> make_smtp_db_experiment(
 
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
 std::shared_ptr<persist_storage::SmtpDurableSpool> make_durable_spool(
-    const ServerConfig& cfg, const SmtpDurableExperiment& experiment,
+    const SmtpConfig& cfg, const SmtpDurableExperiment& experiment,
     const std::shared_ptr<storage::IStorageProvider>& storage_provider) {
     const auto hold = experiment.hold == "before-publish" ? persist_storage::SmtpSpoolHold::before_publish
                     : experiment.hold == "after-commit"   ? persist_storage::SmtpSpoolHold::after_commit
@@ -101,16 +101,20 @@ std::shared_ptr<persist_storage::SmtpDurableSpool> make_durable_spool(
 
 } // namespace
 
-SmtpsServer::SmtpsServer(const ServerConfig& config,
+SmtpsServer::SmtpsServer(const SmtpConfig& config,
      std::shared_ptr<pr::ThreadPoolBase> ioThreadPool,
       std::shared_ptr<pr::ThreadPoolBase> wokerThreadPool,
        std::shared_ptr<router::IShardRouter> shardRouter)
         : TcpServerBase(check_inbound_ack_startup(config, shardRouter), ioThreadPool, wokerThreadPool, shardRouter) {
-    auto cfg = std::atomic_load(&m_config);
+    auto cfg = typed_config_snapshot();
+    for (const auto& listener : cfg->smtp_listeners) smtp_listeners_.emplace(listener.port, listener);
+    has_inbound_ack_overrides_ = cfg->has_inbound_ack_overrides();
     const auto experiment = read_smtp_db_experiment(*cfg);
     m_smtpDbExperiment = !experiment.mode.empty();
-    auto repository = make_smtp_db_experiment(*cfg, m_shardRouter, experiment);
     const auto durable = read_smtp_durable_experiment(*cfg);
+    if (has_inbound_ack_overrides_ && (durable || m_smtpDbExperiment))
+        throw std::invalid_argument("listener ACK overrides cannot use experimental SMTP persistence");
+    auto repository = make_smtp_db_experiment(*cfg, m_shardRouter, experiment);
     if (cfg->inbound_spool) {
         if (durable || m_smtpDbExperiment || m_shardRouter->shard_count() != 1)
             throw std::invalid_argument("inbound_spool requires one production writer without experiment overrides");
@@ -132,12 +136,16 @@ SmtpsServer::SmtpsServer(const ServerConfig& config,
                 throw std::invalid_argument("inbound_spool journal and body roots must be disjoint");
             if (source.id == profile.write_source) body_root = root.string();
         }
-        for (const auto& listener : cfg->mail_listeners)
-            if (listener.inbound_spool) m_inboundSpoolPorts.insert(listener.port);
         auto db = m_shardRouter->get_db_pool(0);
-        if (!db) throw std::runtime_error("inbound_spool requires a live MySQL writer");
-        auto identity = mail_system::repository::check_inbound_spool_database(*db, cfg->db_pool_config.database);
-        const auto name_space = identity.server_uuid + ":" + identity.schema_name + ":" + profile.write_source + ":" + body_root;
+        if (!db) throw std::runtime_error("inbound_spool requires a live database writer");
+        using mail_system::repository::InboundSpoolPublication;
+        const bool relay = has_inbound_spool_role(*cfg, SmtpSpoolRole::trusted_relay);
+        const bool submission = has_inbound_spool_role(*cfg, SmtpSpoolRole::authenticated_submission);
+        auto identity = mail_system::repository::check_inbound_spool_database(*db, cfg->db_pool_config.database,
+            relay ? std::optional{profile.mariadb_writer_uuid} : std::nullopt,
+            relay ? InboundSpoolPublication::relay : submission ? InboundSpoolPublication::submission : InboundSpoolPublication::local);
+        const auto writer_tag = relay ? "mariadb:" + identity.writer_generation : identity.server_uuid;
+        const auto name_space = writer_tag + ":" + identity.schema_name + ":" + profile.write_source + ":" + body_root;
         auto owns = [source = profile.write_source](const std::string& locator, uint64_t mail_id) {
             storage::RoutedMailBodyLocator parsed;
             return storage::parse_routed_mail_body_locator(locator, parsed) && parsed.store_id == source &&
@@ -191,7 +199,7 @@ SmtpsServer::SmtpsServer(const ServerConfig& config,
             m_persistentQueue->set_pressure_config(pressure_config);
             // 出站 max_attempts：config → outbox 行（入队时写列，重试/DEAD 判断用）
             m_persistentQueue->set_max_attempts(cfg->outbound_max_attempts);
-            m_persistentQueue->inject_metrics(get_metrics());
+            m_metricsQueue = m_persistentQueue;
             LOG_SERVER_INFO("PersistentQueue created for SMTP server");
         }
 
@@ -199,13 +207,7 @@ SmtpsServer::SmtpsServer(const ServerConfig& config,
         // 命中时会调 submit() 触发投递。
         // Neither local benchmark arm may poll or claim outbound rows.
         if (!m_outboundServer && !experiment.local_finalizer) {
-            m_outboundServer = std::make_shared<outbound::OutboundServer>(this);
-            // 2026-08-27: 注入 metrics weak_ptr（同 PersistentQueue::inject_metrics 模式）。
-            // OutboundServer 内部 5 个指标（attempts/delivered/deferred/bounced/connect_duration）
-            // 全部通过这个 weak_ptr push，server 析构后自动失效。
-            m_outboundServer->set_metrics(get_metrics());
-            // 把 server_config 平铺字段组装成 OutboundConfig（含 static_routes）
-            m_outboundServer->set_config(submission::outbound_config(*cfg));
+            m_outboundServer = submission::make_outbound_server(*this, cfg->router_config, *cfg);
         }
         if (m_outboundServer) {
             m_persistentQueue->set_outbound_server(m_outboundServer);
@@ -217,9 +219,7 @@ SmtpsServer::SmtpsServer(const ServerConfig& config,
         // 记账在空池上是空操作。trusted relay / dual-server e2e / 边缘中继
         // （本地无用户体系）依赖这条路径；perf_mode 保持旧的纯接收语义。
         if (!m_outboundServer) {
-            m_outboundServer = std::make_shared<outbound::OutboundServer>(this);
-            m_outboundServer->set_metrics(get_metrics());
-            m_outboundServer->set_config(submission::outbound_config(*cfg));
+            m_outboundServer = submission::make_outbound_server(*this, cfg->router_config, *cfg);
             // 无 outbox 可拉/可记账；绝不触碰 DB 池（见 set_direct_mode 注释）
             m_outboundServer->set_direct_mode(true);
         }
@@ -228,7 +228,7 @@ SmtpsServer::SmtpsServer(const ServerConfig& config,
         LOG_SERVER_WARN("No database pool — SMTP outbound delivery disabled");
     }
 
-    if (inbound_ack_requires_queue(cfg->inbound_ack_mode) && !m_persistentQueue)
+    if (cfg->any_ordinary_inbound_ack(inbound_ack_requires_queue) && !m_persistentQueue)
         throw std::invalid_argument("Explicit SMTP ACK modes require the ordinary persistence queue");
     log_inbound_ack_policy();
 
@@ -251,8 +251,12 @@ SmtpsServer::~SmtpsServer() {
 
 void SmtpsServer::refresh_metrics() {
     MailServerBase::refresh_metrics();
-    if (!m_inboundSpool) return;
     if (auto metrics = get_metrics().lock()) {
+        if (auto queue = m_metricsQueue.lock()) {
+            metrics->set_gauge("protorelay_queue_depth", {}, queue->queue_size());
+            metrics->set_gauge("protorelay_queue_inflight", {}, queue->inflight_count());
+        }
+        if (!m_inboundSpool) return;
         const auto status = m_inboundSpool->status();
         metrics->set_gauge("protorelay_inbound_spool_pending", {}, status.written_through - status.published_through);
         metrics->set_gauge("protorelay_inbound_spool_staged", {}, status.staged);
@@ -265,7 +269,7 @@ void SmtpsServer::refresh_metrics() {
     }
 }
 
-bool SmtpsServer::reload_config(const std::string& filename) {
+bool SmtpsServer::reload_config_locked(const std::string& filename) {
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     if (m_durableSpool) {
         LOG_SERVER_WARN("Config reload is disabled for the SMTP durable spool fixture");
@@ -276,25 +280,31 @@ bool SmtpsServer::reload_config(const std::string& filename) {
         LOG_SERVER_WARN("Config reload is disabled for the SMTP database fixture");
         return false;
     }
-    if (!MailServerBase::reload_config(filename)) return false;
+    if (!TypedMailServerBase<SmtpConfig>::reload_config_locked(filename)) return false;
     log_inbound_ack_policy();
     return true;
 }
 
 void SmtpsServer::log_inbound_ack_policy() {
-    const auto mode = std::atomic_load(&m_config)->inbound_ack_mode;
-    const char* path = "after_body_commit";
-    if (m_persistentQueue) {
-        if (inbound_ack_on_enqueue(mode)) path = "after_memory_enqueue";
-        else if (mode == InboundAckMode::AFTER_DB_PUBLISH) path = "after_db_publish";
-        else path = "after_persistence_result"; // 旧模式也接受仅正文成功
-    }
+    const auto cfg = typed_config_snapshot();
+    const auto path = [&](InboundAckMode mode) {
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
-    if (m_durableSpool) path = "after_durable_spool";
+        if (m_durableSpool) return "after_durable_spool";
 #endif
-    LOG_SERVER_INFO("SMTP inbound ACK: policy={} path={}", inbound_ack_mode_to_string(mode), path);
-    for (auto port : m_inboundSpoolPorts)
-        LOG_SERVER_INFO("SMTP inbound ACK: port={} policy=inbound_spool path=after_durable_spool", port);
+        if (mode == InboundAckMode::AFTER_DURABLE_SPOOL) return "after_durable_spool";
+        if (!m_persistentQueue) return "after_body_commit";
+        if (inbound_ack_on_enqueue(mode)) return "after_memory_enqueue";
+        if (mode == InboundAckMode::AFTER_DB_PUBLISH) return "after_db_publish";
+        return "after_persistence_result";
+    };
+    LOG_SERVER_INFO("SMTP inbound ACK: policy={} path={}",
+                    inbound_ack_mode_to_string(cfg->inbound_ack_mode), path(cfg->inbound_ack_mode));
+    if (!has_inbound_ack_overrides_) return;
+    for (const auto& listener : cfg->smtp_listeners) {
+        const auto mode = listener.effective_ack(cfg->inbound_ack_mode);
+        LOG_SERVER_INFO("SMTP inbound ACK: port={} policy={} path={}", listener.port,
+                        inbound_ack_mode_to_string(mode), path(mode));
+    }
 }
 
 void SmtpsServer::stop(pr::ServerState state) {
@@ -315,21 +325,29 @@ void SmtpsServer::stop(pr::ServerState state) {
     TcpServerBase::stop(state);
 }
 
-bool SmtpsServer::uses_inbound_spool(uint16_t port, const ListenerConfig& listener) const {
-    if (!m_inboundSpool) return false;
-    if (!port || port != listener.port)
-        throw std::runtime_error("SMTP listener identity changed while selecting inbound_spool");
-    return m_inboundSpoolPorts.count(port) != 0;
+SmtpListenerConfig SmtpsServer::listener_config(uint16_t local_port, const ListenerConfig& endpoint) const {
+    if (has_inbound_ack_overrides_ && (!local_port || local_port != endpoint.port))
+        throw std::runtime_error("SMTP listener identity changed while selecting inbound ACK");
+    const auto it = smtp_listeners_.find(endpoint.port);
+    if (it != smtp_listeners_.end()) {
+        if (it->second.type != endpoint.type)
+            throw std::runtime_error("SMTP listener transport differs from its configured policy");
+        return it->second;
+    }
+    SmtpListenerConfig policy;
+    static_cast<ListenerConfig&>(policy) = endpoint;
+    return policy;
 }
 
 std::shared_ptr<SmtpsSession<pr::TcpConnection>> SmtpsServer::make_tcp_session(
     std::unique_ptr<pr::TcpConnection> conn, const ListenerConfig& lc)
 {
-    const auto spool = uses_inbound_spool(m_inboundSpool ? conn->get_local_port() : 0, lc);
+    const auto policy = listener_config(has_inbound_ack_overrides_ ? conn->get_local_port() : 0, lc);
     auto session = std::make_shared<SmtpsSession<pr::TcpConnection>>(
         this, std::move(conn), m_tcp_fsm);
-    session->set_listener_config(lc);
-    if (spool) session->set_inbound_spool(m_inboundSpool, m_inboundSpoolWriter, m_inboundSpoolBodyBudget);
+    session->set_listener_config(policy);
+    if (policy.uses_inbound_spool())
+        session->set_inbound_spool(m_inboundSpool, m_inboundSpoolWriter, m_inboundSpoolBodyBudget, policy.spool_role);
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     session->set_durable_spool(m_durableSpool);
 #endif
@@ -339,11 +357,12 @@ std::shared_ptr<SmtpsSession<pr::TcpConnection>> SmtpsServer::make_tcp_session(
 std::shared_ptr<SmtpsSession<pr::SslConnection>> SmtpsServer::make_ssl_session(
     std::unique_ptr<pr::SslConnection> conn, const ListenerConfig& lc)
 {
-    const auto spool = uses_inbound_spool(m_inboundSpool ? conn->get_local_port() : 0, lc);
+    const auto policy = listener_config(has_inbound_ack_overrides_ ? conn->get_local_port() : 0, lc);
     auto session = std::make_shared<SmtpsSession<pr::SslConnection>>(
         this, std::move(conn), m_ssl_fsm);
-    session->set_listener_config(lc);
-    if (spool) session->set_inbound_spool(m_inboundSpool, m_inboundSpoolWriter, m_inboundSpoolBodyBudget);
+    session->set_listener_config(policy);
+    if (policy.uses_inbound_spool())
+        session->set_inbound_spool(m_inboundSpool, m_inboundSpoolWriter, m_inboundSpoolBodyBudget, policy.spool_role);
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     session->set_durable_spool(m_durableSpool);
 #endif
@@ -351,7 +370,7 @@ std::shared_ptr<SmtpsSession<pr::SslConnection>> SmtpsServer::make_ssl_session(
 }
 
 bool SmtpsServer::should_reject_connection(std::string& reason, const std::string& client_ip) const {
-    auto cfg = std::atomic_load(&m_config);
+    auto cfg = typed_config_snapshot();
 
     // DNSBL 反垃圾检查
     if (!cfg->perf_mode && cfg->dnsbl_enabled && !client_ip.empty()) {

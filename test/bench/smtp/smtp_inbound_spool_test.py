@@ -3,18 +3,19 @@
 
 Run only in an assigned agent worktree with the production spool-enabled
 smtpsServer/imapsServer, MySQL (performance_schema.data_lock_waits), htpasswd,
-and the inbound spool receipt migration. Use --bin-dir to select the build.
-The second replay models a lost checkpoint; it is not a timed crash or a
-power-loss test. No SMTP experiment environment flags are used.
+openssl and the inbound spool receipt migration. Use --bin-dir to select the
+build or --case to run only inbound or authenticated submission. Submission
+uses an outbound SMTP sink on a private loopback port. The inbound case's second
+replay models a lost checkpoint, not a timed crash or power loss. No SMTP
+experiment environment flags are used.
 """
 
 import argparse
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
 import imaplib
-import json
 from pathlib import Path
 import re
 import secrets
@@ -22,6 +23,7 @@ import shutil
 import signal
 import smtplib
 import socket
+import ssl
 import subprocess
 import sys
 from typing import NamedTuple
@@ -29,8 +31,14 @@ from typing import NamedTuple
 sys.dont_write_bytecode = True
 from smtp_durable_spool_test import (DOMAIN, LOOPBACK, SENDER, WORKTREE, Case, MailServer, check_port,
                                      interrupt, isolated_probe, require, smtp_expect, sql, stop, wait_for)
-from smtp_authenticated_publish_test import loopback_tls
+from smtp_authenticated_publish_test import loopback_tls, require_no_data_reply
+from smtp_outbox_recovery_test import DISPATCH_TIMEOUT, SENDING, SENT, outbox_rows, quiet_sink
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from mail_config_fixture import resources_config, server_config, write_server_config
+
+SINK_DOMAIN = 'submission-sink.invalid'
+SINK_RECIPIENT = f'mixed@{SINK_DOMAIN}'
 RECEIPTS = 'smtp_inbound_spool_receipts'
 MIGRATION = WORKTREE / 'config/sql/migration_smtp_inbound_spool_receipts.sql'
 STORE = 'routed-files'
@@ -61,12 +69,15 @@ def fixture_mime(inboxes):
 
 
 class Fixture:
-    def __init__(self, probe):
-        self.probe = probe
-        self.case = probe.new_case('inbound-spool', recipient_label='inbound-a')
+    def __init__(self, probe, *, submission=False):
+        self.probe, self.submission = probe, submission
+        name = 'submission' if submission else 'inbound'
+        self.case = probe.new_case(f'{name}-spool', recipient_label=f'{name}-a')
         self.db, self.root = probe.db, self.case.root
-        self.lock_target = Case(probe, 'inbound-lock-target', 'inbound-b')
-        self.inboxes = (self.case.inbox, self.lock_target.inbox, self.case.add_inbox('inbound-stock'))
+        self.lock_target = Case(probe, f'{name}-lock-target', f'{name}-b')
+        self.inboxes = (self.case.inbox, self.lock_target.inbox)
+        if not submission:
+            self.inboxes += (self.case.add_inbox('inbound-stock'),)
         require(self.inboxes[0].mailbox_id < self.inboxes[1].mailbox_id, 'fixture INBOX order is not stable')
         self.smtp_port = probe.ports['smtp']
         self.stock_port = int(probe.env['AGENT_PORT_BASE']) + 40
@@ -80,7 +91,8 @@ class Fixture:
         # Same source marker/locator setup as the batch routed fixture, but no
         # global writer: only the inbound spool listener writes to this source.
         self.routing = {'sources': [{'id': STORE, 'kind': 'local_file', 'root': str(routed)}]}
-        self.raw = fixture_mime(self.inboxes[:2])
+        if not submission:
+            self.raw = fixture_mime(self.inboxes[:2])
         self.tls_files, self.tls_context = loopback_tls(self.case)
 
     @contextmanager
@@ -90,45 +102,58 @@ class Fixture:
             check_port(port)
         listeners = [{'type': 'tcp', 'port': port, 'auth_policy': 'off', 'advertise_starttls': False}
                      for port in ports]
-        listeners[0].update(inbound_spool=True, advertise_starttls=True)
+        listeners[0].update(inbound_ack_mode='after_durable_spool', advertise_starttls=True)
         listeners[1].update(auth_policy='on', advertise_starttls=True)
         name = f'smtp-{phase}'
-        conf = {
-            'address': LOOPBACK, 'system_name': name, 'system_domain': DOMAIN,
-            'listeners': listeners, 'use_database': True, 'db_config_file': str(self.probe.db_config),
-            'io_thread_count': 2, 'worker_thread_count': 4, 'snowflake_worker_id': 2,
-            'snowflake_datacenter_id': 0, 'perf_mode': False, 'metrics_enabled': False,
-            'inbound_ack_mode': 'after_db_publish', 'inbound_persist_wait_timeout_ms': 12000,
-            'inbound_mime_parse_limit_bytes': 1 << 20, 'persist_min_available_memory_mb': 0,
-            'external_delivery_enabled': False, 'trusted_relay_networks': [LOOPBACK], 'inbound_auth_policy': 'off',
-            'inbound_spf_mode': 'off', 'inbound_dkim_mode': 'off', 'inbound_dmarc_mode': 'off',
-            'dnsbl_enabled': False, 'intrusion_detection_enabled': False,
-            'log_level': 'info', 'log_to_console': True, 'log_to_file': False,
-            'certFile': str(self.tls_files[0]), 'keyFile': str(self.tls_files[1]),
-            'storage': {'provider': 'local', 'body_routing': self.routing,
-                        'local': {'mail_path': str(self.root / 'mail'),
-                                  'attachment_path': str(self.root / 'attachments'), 'commit_mode': 'offload'}},
-            'inbound_spool': dict({'journal_root': str(self.journal), 'journal_uuid': self.uuid,
-                                   'write_source': STORE}, **overrides),
-        }
+        options = dict(inbound_ack_mode='after_db_publish', inbound_persist_wait_timeout_ms=12000,
+                       inbound_mime_parse_limit_bytes=1 << 20, persist_min_available_memory_mb=0,
+                       external_delivery_enabled=False, trusted_relay_networks=[LOOPBACK], inbound_auth_policy='off',
+                       inbound_spf_mode='off', inbound_dkim_mode='off', inbound_dmarc_mode='off', dnsbl_enabled=False,
+                       inbound_spool={**dict(journal_root=str(self.journal), journal_uuid=self.uuid, write_source=STORE),
+                                      **overrides})
+        if self.submission:
+            listeners[0].update(auth_policy='on', spool_role='authenticated_submission')
+            listeners[1].update(type='ssl', advertise_starttls=False, inbound_ack_mode='after_db_publish')
+            sink_port = self.probe.ports['smtp_sink']
+            require(LOOPBACK == '127.0.0.1' and sink_port not in ports,
+                    'outbound delivery must target the assigned IPv4 loopback sink')
+            route = {'host': LOOPBACK, 'port': sink_port}
+            options.update(inbound_ack_mode='after_enqueue', trusted_relay_networks=[], external_delivery_enabled=True,
+                           outbound={'helo_domain': DOMAIN, 'rewrite_header_from': False, 'dkim': {'enabled': False},
+                                     'static_routes': {SINK_DOMAIN: route}, 'default_route': route})
+        conf = server_config('smtp', listeners, perf_mode=False, options=options,
+                             snowflake_worker_id=2, snowflake_datacenter_id=0,
+                             transport=dict(address=LOOPBACK, io_thread_count=2, worker_thread_count=4,
+                                            intrusion_detection_enabled=False, metrics={'enabled': False},
+                                            log_level='info', log_to_console=True, log_to_file=False,
+                                            certFile=str(self.tls_files[0]), keyFile=str(self.tls_files[1])))
+        resources = resources_config(system_name=name, system_domain=DOMAIN, use_database=True,
+                                     db_config_file=str(self.probe.db_config), storage={
+                                         'provider': 'local', 'body_routing': self.routing,
+                                         'local': {'mail_path': str(self.root / 'mail'),
+                                                   'attachment_path': str(self.root / 'attachments'),
+                                                   'commit_mode': 'offload'}})
         config = self.root / f'{name}.json'
-        config.write_text(json.dumps(conf))
+        write_server_config(config, conf, resources)
         log = self.root / f'{name}.log'
         with log.open('wb') as output:
             proc = subprocess.Popen([str(self.probe.bin_dir / 'smtpsServer'), '-c', str(config)],
                                     cwd=self.root, env=self.probe.env, stdout=output, stderr=subprocess.STDOUT)
             server = MailServer(proc, log, name)
 
-            def listening(port):
+            def listening(listener):
                 try:
-                    with socket.create_connection((LOOPBACK, port), timeout=.2) as sock:
+                    with socket.create_connection((LOOPBACK, listener['port']), timeout=.2) as sock:
+                        if listener['type'] == 'ssl':
+                            with self.tls_context.wrap_socket(sock, server_hostname=LOOPBACK) as tls:
+                                return tls.recv(512).startswith(b'220 ')
                         return sock.recv(512).startswith(b'220 ')
                 except OSError:
                     return False
 
             def ready():
                 server.alive()
-                return all(listening(port) for port in ports)
+                return all(listening(listener) for listener in listeners)
 
             try:
                 if reject:
@@ -162,9 +187,10 @@ class Fixture:
             'AND BINARY a.mail_address=BINARY r.recipient '
             'JOIN imap_mailbox_uid u ON u.mail_mailbox_id=mm.id AND u.mailbox_id=mm.mailbox_id '
             'WHERE NOT mm.is_deleted ORDER BY mm.mailbox_id,u.uid; COMMIT;', label='independent publication snapshot')
-        states = tuple(tuple(map(int, row.split('\t'))) for row in lines[:3])
-        counts = tuple(map(int, lines[3].split('\t')))
-        rows = tuple(tuple(row.split('\t')) for row in lines[4:])
+        n = len(self.inboxes)
+        states = tuple(tuple(map(int, row.split('\t'))) for row in lines[:n])
+        counts = tuple(map(int, lines[n].split('\t')))
+        rows = tuple(tuple(row.split('\t')) for row in lines[n + 1:])
         return Snapshot(states, counts, rows[:counts[-1]], rows[counts[-1]:])
 
     def states(self, a=0, b=0, stock=0):
@@ -252,6 +278,16 @@ class Fixture:
     def routed_bodies(self):
         return {path.name for path in (self.root / STORE).iterdir()
                 if re.fullmatch(r'[1-9][0-9]*-[0-9a-f]{32}', path.name)}
+
+
+def pending_mail_id(journal):
+    with (journal / 'publish-1.log').open('rb') as segment:
+        header = segment.read(24)
+    require(len(header) == 24 and header[:8] == b'PRPUBR01' and int.from_bytes(header[8:16], 'big') == 1,
+            'the pending journal does not contain the first SMTP record')
+    accepted_id = int.from_bytes(header[16:24], 'big')
+    require(accepted_id > 0, 'invalid pending journal mail ID')
+    return accepted_id
 
 
 def check_dedup(fixture, server):
@@ -344,12 +380,7 @@ def check(probe):
     # except for the private MySQL. No client resubmission in either recovery.
     pending = fixture.root / 'pending-journal-copy'
     shutil.copytree(fixture.journal, pending)
-    with (pending / 'publish-1.log').open('rb') as segment:
-        header = segment.read(24)
-    require(len(header) == 24 and header[:8] == b'PRPUBR01' and int.from_bytes(header[8:16], 'big') == 1,
-            'the pending journal does not contain the first SMTP record')
-    accepted_id = int.from_bytes(header[16:24], 'big')
-    require(accepted_id > 0, 'invalid pending journal mail ID')
+    accepted_id = pending_mail_id(pending)
     with fixture.smtp('wrong-journal-uuid', reject=True, journal_uuid=secrets.token_hex(16)):
         require(fixture.snapshot() == empty and fixture.checkpoint() == (1, 0),
                 'wrong-UUID startup changed publication or journal watermarks')
@@ -391,13 +422,190 @@ def check(probe):
         check_dedup(fixture, replay)
 
 
+def submission_mime(sender, recipients, subject, *, message_id=None):
+    message_id_header = f'Message-ID: {message_id}\r\n' if message_id else ''
+    return (f'From: {sender}\r\nTo: {", ".join(recipients)}\r\nSubject: {subject}\r\n'
+            f'{message_id_header}MIME-Version: 1.0\r\nContent-Type: text/plain; charset=us-ascii\r\n'
+            '\r\nfirst line\r\n.dot-prefixed line\r\n.\r\nlast line').encode('ascii')
+
+
+@contextmanager
+def submission_data(fixture, sender, recipients, raw, *, implicit_tls=False):
+    options = dict(local_hostname='probe.test', timeout=10)
+    client = (smtplib.SMTP_SSL(LOOPBACK, fixture.stock_port, context=fixture.tls_context, **options)
+              if implicit_tls else smtplib.SMTP(LOOPBACK, fixture.smtp_port, **options))
+    with closing(client) as smtp:
+        smtp_expect(smtp.ehlo(), 250, 'submission EHLO')
+        if not implicit_tls:
+            require(smtp.has_extn('starttls'), 'submission listener did not advertise STARTTLS')
+            smtp_expect(smtp.starttls(context=fixture.tls_context), 220, 'submission STARTTLS')
+            smtp_expect(smtp.ehlo(), 250, 'submission post-STARTTLS EHLO')
+        require(isinstance(smtp.sock, ssl.SSLSocket) and smtp.sock.version() in ('TLSv1.2', 'TLSv1.3')
+                and smtp.has_extn('auth') and not smtp.has_extn('starttls'), 'expected AUTH on the verified TLS socket')
+        smtp_expect(smtp.mail(sender), 530, 'submission MAIL before AUTH')
+        smtp_expect(smtp.login(sender, fixture.probe.imap_password), 235, 'submission AUTH')
+        smtp_expect(smtp.mail(sender), 250, 'authenticated MAIL FROM')
+        for recipient in recipients:
+            smtp_expect(smtp.rcpt(recipient), 250, 'submission RCPT TO')
+        smtp_expect(smtp.docmd('DATA'), 354, 'submission DATA')
+        smtp.send(re.sub(rb'(?m)^\.', b'..', raw) + b'\r\n.\r\n')
+        yield smtp
+
+
+def receive_submission(listener, server, sender, raw, before_ack):
+    def accept():
+        server.alive()
+        try:
+            return listener.accept()
+        except TimeoutError:
+            return None
+
+    sock, peer = wait_for(accept, 'recovered submission to reach the loopback sink', timeout=DISPATCH_TIMEOUT)
+    with sock, sock.makefile('rb') as reader:
+        require(peer[0] == LOOPBACK and sock.getsockname() == listener.getsockname(), 'unexpected sink peer')
+        sock.settimeout(5)
+
+        def command(expected, response):
+            require(reader.readline(1024) == expected + b'\r\n', 'unexpected outbound SMTP command')
+            sock.sendall(response + b'\r\n')
+
+        sock.sendall(b'220 submission fixture ESMTP\r\n')
+        command(f'EHLO {DOMAIN}'.encode('ascii'), b'250 submission fixture')
+        command(f'MAIL FROM:<{sender}>'.encode('ascii'), b'250 sender ok')
+        command(f'RCPT TO:<{SINK_RECIPIENT}>'.encode('ascii'), b'250 recipient ok')
+        command(b'DATA', b'354 send data')
+        wire = re.sub(rb'(?m)^\.', b'..', raw) + b'\r\n.\r\n'
+        for line in wire.splitlines(keepends=True):
+            require(reader.readline(1024) == line, 'outbound DATA differs from the exact accepted MIME or framing')
+        claim_id = before_ack()
+        sock.sendall(b'250 queued by submission fixture\r\n')
+        return claim_id
+
+
+def check_strict_port(fixture, inbox, published):
+    raw = submission_mime(inbox.address, (inbox.address,), 'implicit TLS strict port')
+    with ExitStack() as client:
+        with fixture.lock_target.hold_uid_row() as blocker:
+            smtp = client.enter_context(submission_data(fixture, inbox.address, (inbox.address,), raw, implicit_tls=True))
+            wait_for(lambda: fixture.lock_target.uid_lock_wait(blocker), 'strict port waiting for its INBOX UID')
+            require(fixture.snapshot() == published, 'strict listener published through the UID lock')
+            require_no_data_reply(smtp)
+            require(fixture.lock_target.uid_lock_wait(blocker), 'strict port stopped waiting before UID lock release')
+        smtp_expect(smtp.getreply(), 250, 'strict port DATA after UID lock release')
+        ordinary = fixture.snapshot()
+        require(ordinary.states == fixture.states(1, 1) and ordinary.counts == (2, 3, 2, 2, 1, 0, 1)
+                and ordinary.receipts == published.receipts and fixture.checkpoint() == (1, 1)
+                and len(ordinary.deliveries) == 2 and ordinary.deliveries[0] == published.deliveries[0],
+                'strict port did not publish once outside the spool before its DATA 250')
+        row = ordinary.deliveries[1]
+        key = fixture.root / 'mail' / row[3]
+        require(row[:3] == tuple(map(str, (inbox.mailbox_id, inbox.user_id, inbox.uidnext)))
+                and row[-1] == str(key) and key.read_bytes() == raw, 'strict port did not retain the exact legacy body')
+
+
+def check_submission(probe):
+    fixture = Fixture(probe, submission=True)
+    # The production inbound regression leaves receipts even after deleting its
+    # mails. Start from an empty private receipt table when running both cases.
+    sql(fixture.db, MIGRATION.read_text() + f'\nDELETE FROM {RECEIPTS};', label='private submission receipt setup')
+    local, strict = fixture.inboxes
+    sender = strict.address
+    recipients = (local.address, SINK_RECIPIENT)
+    subject = 'mixed authenticated durable submission'
+    message_id = f'<mixed-submission@{DOMAIN}>'
+    raw = submission_mime(sender, recipients, subject, message_id=message_id)
+    empty = Snapshot(fixture.states(), (0,) * 7, (), ())
+
+    port = probe.ports['smtp_sink']
+    require(LOOPBACK == '127.0.0.1' and port == int(probe.env['AGENT_PORT_BASE']) + 39
+            and 20000 <= port <= 65535 and list(probe.ports.values()).count(port) == 1, 'invalid assigned sink port')
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind((LOOPBACK, port))
+        listener.listen(4)
+        listener.settimeout(.2)
+        with fixture.smtp('submission-lock-cut') as initial, fixture.case.hold_uid_row() as blocker:
+            with submission_data(fixture, sender, recipients, raw) as smtp:
+                smtp_expect(smtp.getreply(), 250, 'durable submission DATA with UID row locked')
+                wait_for(lambda: fixture.case.uid_lock_wait(blocker), 'submission publisher waiting for local INBOX UID')
+                require(fixture.snapshot() == empty, 'submission published SQL rows before UID lock release')
+                quiet_sink(listener)
+                initial.crash_smtp()
+        require(fixture.snapshot() == empty and fixture.checkpoint() == (1, 0),
+                'ACKed submission is not pending with zero SQL publication after SIGKILL')
+        quiet_sink(listener)
+        accepted_id = pending_mail_id(fixture.journal)
+        print('PASS submission cut: verified STARTTLS/AUTH, mixed DATA 250 under UID lock, no SQL rows before or after SIGKILL',
+              flush=True)
+
+        # Recover from disk without resubmitting; the explicit listener mode
+        # preserves its durable role despite the process-level after_enqueue.
+        with fixture.smtp('submission-recovery') as recovered:
+            fixture.wait_drained(recovered)
+            published = fixture.snapshot()
+            require(published.states == fixture.states(1) and published.counts == (1, 2, 1, 1, 1, 0, 1)
+                    and len(published.deliveries) == 1, 'expected one local UID, one outbox row and one receipt')
+            (journal, seq, mail_id, digest, outcome), = published.receipts
+            require((journal, seq, mail_id, outcome) == (fixture.uuid, '1', str(accepted_id), '1')
+                    and re.fullmatch(r'[0-9a-f]{64}', digest) and digest != '0' * 64,
+                    'recovered receipt does not identify the accepted record')
+            box, user, uid, ident, rel, link, envelope_sender, address, mid, title, key = published.deliveries[0]
+            require((int(box), int(user), int(uid), ident) == (local.mailbox_id, local.user_id, local.uidnext, mail_id)
+                    and min(int(rel), int(link)) > 0
+                    and (envelope_sender, address, mid, title) == (sender, local.address, message_id, subject)
+                    and re.fullmatch(rf'mail-store-v1/{STORE}/file-v1/{mail_id}/[0-9a-f]{{32}}', key),
+                    'recovered local mailbox, envelope, UID or routed locator differs')
+
+            def outbox():
+                rows = outbox_rows(probe)
+                require(len(rows) == 1, 'expected exactly one recovered outbox row')
+                row = rows[0]
+                require(row.id > 0 and (row.mail_id, row.sender, row.recipient) == (accepted_id, sender, SINK_RECIPIENT),
+                        'outbox row does not identify the accepted mail and external recipient')
+                return row
+
+            def before_sink_ack():
+                row = outbox()
+                require(row.status == SENDING and row.attempts == 1 and not row.sent,
+                        'expected only one in-progress outbox delivery before sink DATA 250')
+                return row.id
+
+            claim_id = receive_submission(listener, recovered, sender, raw, before_sink_ack)
+
+            def sent():
+                recovered.alive()
+                quiet_sink(listener)
+                row = outbox()
+                require(row.id == claim_id and row.attempts == 1, 'outbox identity or delivery attempt changed')
+                return row.status == SENT and row.sent and row.response.startswith('250 ')
+
+            wait_for(sent, 'the recovered outbox row to become SENT')
+            with fixture.case.server('imap', 'verify-submission', body_routing=fixture.routing):
+                require(fixture.case.read_imap_inbox(local, [local.uidnext]) == [raw],
+                        'recovered IMAP UID or raw MIME differs from the accepted submission')
+            require(fixture.snapshot() == published, 'submission metadata changed during the sink or IMAP readback')
+            print('PASS submission recovery: same accepted ID, original local UID and exact MIME at IMAP and the sink',
+                  flush=True)
+
+            # The other port must observe its own strict override, not the
+            # process default (after_enqueue) or the submission spool policy.
+            check_strict_port(fixture, strict, published)
+            require(sent(), 'strict local delivery changed the recovered outbox result')
+        quiet_sink(listener)
+    print('PASS per-port ACK: implicit TLS held DATA 250 until DB publish despite global after_enqueue', flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--bin-dir', type=Path, default=WORKTREE / 'build/segment')
+    parser.add_argument('--case', choices=('all', 'inbound', 'submission'), default='all')
     args = parser.parse_args()
     require(MIGRATION.is_file(), 'inbound spool receipt migration is missing from this worktree')
-    with isolated_probe(args.bin_dir) as probe:
-        check(probe)
+    with isolated_probe(args.bin_dir, smtp_sink=args.case != 'inbound') as probe:
+        if args.case != 'submission':
+            check(probe)
+        if args.case != 'inbound':
+            check_submission(probe)
 
 
 if __name__ == '__main__':

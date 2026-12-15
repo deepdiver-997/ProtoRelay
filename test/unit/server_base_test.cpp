@@ -2,8 +2,8 @@
 // pr::ServerBase 单元测试：生命周期状态、连接计数、入侵检测集成、配置热重载、
 // DNS 注入、metrics 端到端。
 //
-// 用 NullStorageProvider + 0 线程池构造，免 DB/免真实存储/免线程（pr::ServerBase ctor
-// 已把 NullDBPool / NullStorageProvider 接好）。必须链 COMMON_SRCS（同 FSM 测试）。
+// Inject small test pools and a router; reload tests exercise full typed-config parsing
+// without creating any storage, database resources, or protocol listeners.
 #undef NDEBUG
 #include <arpa/inet.h>
 #include <atomic>
@@ -26,7 +26,7 @@
 #include "framework/net/dns_resolver.h"
 #include "framework/net/server_transport.h"
 #include "mail_system/back/mailServer/mail_server_base.h"
-#include "framework/server_config.h"
+#include "mail_system/back/server_config.h"
 #include "framework/session_base.h"
 #include "framework/connection/tcp_connection.h"
 #include "framework/thread_pool/io_thread_pool.h"
@@ -54,12 +54,12 @@ std::filesystem::path tmp_dir() {
 }
 
 // pr::ServerBase 是抽象基类：实现纯虚接口的最小具体子类
-struct TestServerBase : MailServerBase {
-    TestServerBase(const ServerConfig& c,
+struct TestServerBase : TypedMailServerBase<ImapConfig> {
+    TestServerBase(const ImapConfig& c,
                    std::shared_ptr<pr::ThreadPoolBase> io,
                    std::shared_ptr<pr::ThreadPoolBase> worker,
                    std::shared_ptr<router::IShardRouter> router)
-        : MailServerBase(c, io, worker, router) {}
+        : TypedMailServerBase(c, io, worker, router) {}
     void start() override {}
     bool should_reject_connection(std::string& reason, const std::string&) const override {
         reason.clear();
@@ -144,12 +144,12 @@ std::string http_get(const std::string& host, uint16_t port, const std::string& 
     return raw.substr(hdr_end + 4);
 }
 
-ServerConfig make_cfg() {
-    ServerConfig cfg;
+ImapConfig make_cfg() {
+    ImapConfig cfg;
     cfg.use_database                = false;
     cfg.storage.provider            = "null";       // 不写盘
-    cfg.io_thread_count             = 0;            // 不建线程池
-    cfg.worker_thread_count         = 0;
+    cfg.io_thread_count             = 1;
+    cfg.worker_thread_count         = 1;
     cfg.metrics_enabled             = false;
     cfg.system_domain               = "test.local";
     cfg.intrusion_detection_enabled = false;
@@ -157,6 +157,23 @@ ServerConfig make_cfg() {
     cfg.log_to_file                 = false;   // 避免空 log_file 触发 spdlog 打开失败噪音
     cfg.listeners.emplace_back(pr::ListenerType::TCP, 25);
     return cfg;
+}
+
+void write_reload_config(const std::filesystem::path& path, const nlohmann::json& overrides = nlohmann::json::object(),
+                         uint16_t port = 25, const nlohmann::json& imap = nlohmann::json::object(),
+                         const char* storage_provider = "null") {
+    using nlohmann::json;
+    // Use a different resources file for each candidate so concurrent reloads do not
+    // race fixture setup, and each one can be checked against the assembled resources.
+    const auto resources = path.filename().string() + ".resources.json";
+    std::ofstream(path.parent_path() / resources) << json{
+        {"config_version", 2}, {"use_database", false}, {"system_domain", "test.local"},
+        {"storage", {{"provider", storage_provider}}}};
+    json transport = {{"io_thread_count", 1}, {"worker_thread_count", 1}, {"log_to_file", false}};
+    transport.update(overrides);
+    std::ofstream(path) << json{
+        {"config_version", 2}, {"protocol", "imap"}, {"resources_file", resources},
+        {"transport", transport}, {"listeners", {{{"type", "tcp"}, {"port", port}}}}, {"imap", imap}};
 }
 
 } // namespace
@@ -193,13 +210,24 @@ int main() {
     {
         TestServerBase server(make_cfg(), io_pool, wk_pool, null_router);
         auto path = dir / "snapshot.json";
-        { std::ofstream out(path); out << R"({"read_timeout":17,"log_level":"off"})"; }
+        const auto old = server.typed_config_snapshot();
+        write_reload_config(path, {{"read_timeout", 17}, {"log_level", "off"}}, 25, {{"idle_poll_interval_ms", 2400}});
         expect_true(server.reload_config(path.string()), "mail reload succeeds");
         pr::ServerBase& generic = server;
         expect_true(generic.config_snapshot()->read_timeout == 17,
                     "generic sessions see the published mail configuration");
-        expect_true(generic.config_snapshot().get() == std::atomic_load(&server.m_config).get(),
-                    "mail and framework share the same configuration snapshot");
+        const auto typed = server.typed_config_snapshot();
+        const auto generic_snapshot = generic.config_snapshot();
+        expect_true(generic_snapshot.get() == typed.get() &&
+                    !generic_snapshot.owner_before(typed) && !typed.owner_before(generic_snapshot),
+                    "mail and framework share the same configuration snapshot and ownership");
+        expect_true(typed->idle_poll_interval_ms == 2400 && old->idle_poll_interval_ms == 1000 &&
+                    old->read_timeout == 60,
+                    "IMAP reads the latest generation and old snapshots stay immutable");
+        write_reload_config(path);
+        expect_true(server.reload_config() && server.typed_config_snapshot()->read_timeout == 60 &&
+                    server.typed_config_snapshot()->idle_poll_interval_ms == 1000,
+                    "omitted live settings reset to fresh defaults");
     }
 
     // The mail layer must quiesce metrics before releasing router/config state,
@@ -283,9 +311,9 @@ int main() {
     {
         TestServerBase server(make_cfg(), io_pool, wk_pool, null_router);
         auto good = dir / "good.json";
-        std::ofstream(good) << R"({"address":"0.0.0.0","listeners":[{"type":"tcp","port":25}],"log_level":"debug"})";
+        write_reload_config(good, {{"log_level", "debug"}});
         expect_true(server.reload_config(good.string()), "valid reload accepted");
-        auto cfg2 = std::atomic_load(&server.m_config);
+        auto cfg2 = server.typed_config_snapshot();
         expect_true(cfg2->log_level == "debug", "reload applied log_level");
     }
 
@@ -293,7 +321,7 @@ int main() {
     {
         TestServerBase server(make_cfg(), io_pool, wk_pool, null_router);
         auto bad = dir / "bad-structure.json";
-        std::ofstream(bad) << R"({"address":"0.0.0.0","listeners":[{"type":"ssl","port":465}]})";
+        write_reload_config(bad, nlohmann::json::object(), 465);
         expect_true(!server.reload_config(bad.string()), "listener change rejected");
     }
 
@@ -301,7 +329,7 @@ int main() {
     {
         TestServerBase server(make_cfg(), io_pool, wk_pool, null_router);
         auto bad = dir / "bad-addr.json";
-        std::ofstream(bad) << R"({"address":"1.2.3.4","listeners":[{"type":"tcp","port":25}]})";
+        write_reload_config(bad, {{"address", "127.0.0.1"}});
         expect_true(!server.reload_config(bad.string()), "address change rejected");
     }
 
@@ -312,7 +340,7 @@ int main() {
                     "missing config file -> false");
     }
 
-    // 9. reload_config：detector 记录在 reload 期间不丢（reload 改 cfg 不动 detector）
+    // 9. Reload live detector settings without replacing its records.
     //    注：is_ip_banned 同时要求 cfg 启用 + detector 有记录，缺一不可。
     {
         auto cfg = make_cfg();
@@ -327,27 +355,27 @@ int main() {
         for (int i = 0; i < 3; i++) server.record_session_end("8.8.8.8", false);
         expect_true(server.is_ip_banned("8.8.8.8"), "3 failures -> banned");
 
-        // reload 保留 intrusion_detection_enabled=true（loadFromFile 用 default 0/false）
         auto good = dir / "after_ban.json";
-        std::ofstream(good) << R"({"address":"0.0.0.0","listeners":[{"type":"tcp","port":25}],"log_level":"info","intrusion_detection_enabled":true,"intrusion_ban_threshold":3,"intrusion_data_file":")" + (dir / "intrusion_reload_state9.json").string() + R"("})";
-        expect_true(server.reload_config(good.string()), "reload after ban (keeps intrusion cfg)");
+        write_reload_config(good, {{"intrusion_detection_enabled", true}, {"intrusion_ban_threshold", 4},
+                                   {"intrusion_data_file", cfg.intrusion_data_file}});
+        expect_true(server.reload_config(good.string()), "reload detector settings after ban");
 
-        expect_true(server.m_intrusionDetector.size() == 1,
-                    "detector records survive reload (cfg change does not touch detector)");
+        expect_true(server.m_intrusionDetector.size() == 1, "detector records survive reload");
         expect_true(server.m_intrusionDetector.query("8.8.8.8").failed_count == 3,
                     "detector record count preserved");
-        expect_true(server.is_ip_banned("8.8.8.8"),
-                    "is_ip_banned true when cfg enabled + detector has record");
+        expect_true(!server.is_ip_banned("8.8.8.8"), "new detector threshold is effective");
+        server.record_session_end("8.8.8.8", false);
+        expect_true(server.is_ip_banned("8.8.8.8"), "retained records count toward new threshold");
     }
 
     // 10. reload_config：幂等 — 同一文件 reload 两次结果一致
     {
         TestServerBase server(make_cfg(), io_pool, wk_pool, null_router);
         auto cfg_path = dir / "idempotent.json";
-        std::ofstream(cfg_path) << R"({"address":"0.0.0.0","listeners":[{"type":"tcp","port":25}],"log_level":"warn"})";
+        write_reload_config(cfg_path, {{"log_level", "warn"}});
         expect_true(server.reload_config(cfg_path.string()),  "first reload ok");
         expect_true(server.reload_config(cfg_path.string()),  "second reload ok (idempotent)");
-        expect_true(std::atomic_load(&server.m_config)->log_level == "warn",
+        expect_true(server.typed_config_snapshot()->log_level == "warn",
                     "log_level stable across reloads");
     }
 
@@ -355,15 +383,18 @@ int main() {
     {
         TestServerBase server(make_cfg(), io_pool, wk_pool, null_router);
         auto good = dir / "good2.json";
-        std::ofstream(good) << R"({"address":"0.0.0.0","listeners":[{"type":"tcp","port":25}],"log_level":"trace"})";
+        write_reload_config(good, {{"log_level", "trace"}});
         expect_true(server.reload_config(good.string()), "first reload");
-        expect_true(std::atomic_load(&server.m_config)->log_level == "trace", "first applied");
+        expect_true(server.typed_config_snapshot()->log_level == "trace", "first applied");
 
         auto bad = dir / "bad2.json";
-        std::ofstream(bad) << R"({"address":"9.9.9.9","listeners":[{"type":"tcp","port":25}]})";
-        expect_true(!server.reload_config(bad.string()), "second reload rejected (address change)");
-        expect_true(std::atomic_load(&server.m_config)->log_level == "trace",
-                    "first config preserved after rejected reload");
+        write_reload_config(bad, {{"log_level", "error"}}, 25, nlohmann::json::object(), "local");
+        const auto before_rejection = server.typed_config_snapshot();
+        expect_true(!server.reload_config(bad.string()), "second reload rejects assembled storage change");
+        expect_true(server.typed_config_snapshot() == before_rejection && server.config_file_path() == good.string(),
+                    "failed reload preserves both snapshot and previous successful path");
+        expect_true(server.reload_config() && server.typed_config_snapshot()->log_level == "trace",
+                    "reload without path uses previous successful path");
     }
 
     // 12. request_stop 后连接计数仍可递增（不变性：状态机转换不阻塞计数器）

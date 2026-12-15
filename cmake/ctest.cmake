@@ -66,6 +66,14 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
     if(TEST smtp_bench_mux_test)
         add_dependencies(unit_tests smtp_client)
     endif()
+    if(Python3_Interpreter_FOUND)
+        add_test(NAME startup_config_cli_test COMMAND ${Python3_EXECUTABLE} -B
+            ${PROJECT_SOURCE_DIR}/test/server/startup_config_cli_test.py
+            $<TARGET_FILE:smtpsServer> $<TARGET_FILE:imapsServer> $<TARGET_FILE:pop3Server>
+            $<TARGET_FILE:webmailServer> $<TARGET_FILE:mailServer>)
+        set_tests_properties(startup_config_cli_test PROPERTIES TIMEOUT 40)
+        add_dependencies(unit_tests smtpsServer imapsServer pop3Server webmailServer mailServer)
+    endif()
     if(ENABLE_S3_STORAGE)
         add_dependencies(unit_tests split_mail_format_test s3_upload_batcher_test s3_split_mail_provider_test)
     endif()

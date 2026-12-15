@@ -29,7 +29,7 @@ struct SmtpDurableExperiment {
 
 // Called before DB bootstrap, then again when constructing the SMTP service.
 // This is only an isolated experiment, not an inbound_ack_mode for production.
-inline std::optional<SmtpDurableExperiment> read_smtp_durable_experiment(const ServerConfig& cfg) {
+inline std::optional<SmtpDurableExperiment> read_smtp_durable_experiment(const SmtpConfig& cfg) {
     const auto* legacy_root = std::getenv("PROTORELAY_SMTP_DURABLE_ROOT");
     const auto* routed_root = std::getenv("PROTORELAY_SMTP_DURABLE_ROUTED_ROOT");
     const bool legacy = legacy_root && *legacy_root;
@@ -62,21 +62,23 @@ inline std::optional<SmtpDurableExperiment> read_smtp_durable_experiment(const S
     const auto& db = cfg.db_pool_config;
     const auto& router = cfg.router_config;
     const auto& segment = cfg.storage.local_segment;
+    const auto& writer = cfg.storage_writer;
     if (cfg.address != "127.0.0.1" || cfg.io_backend != "asio" || !cfg.perf_mode || !cfg.use_database ||
         cfg.inbound_ack_mode != InboundAckMode::AFTER_PERSIST || cfg.external_delivery_enabled ||
         !cfg.trusted_relay_networks.empty() || router.shard_count != 1 ||
         (!router.shards.empty() && (!router.shards.front().storage_root.empty() ||
-                                    !router.shards.front().db_config_file.empty())) ||
+                                    !router.shards.front().db_config_file.empty() ||
+                                    router.shards.front().db_pool_config)) ||
         !get("PROTORELAY_SMTP_DB_EXPERIMENT").empty() || db.achieve != "mysql" || db.database != schema ||
         db.host != "127.0.0.1" || db.port != base + 95 || !db.nodes.empty() || !db.initialize_script.empty() ||
-        cfg.listeners.size() != 1 || cfg.listeners.front().type != ListenerType::TCP ||
-        cfg.listeners.front().auth_policy != InboundAuthPolicy::OFF || cfg.listeners.front().port != base + 36) fail();
+        cfg.smtp_listeners.size() != 1 || cfg.smtp_listeners.front().type != ListenerType::TCP ||
+        cfg.smtp_listeners.front().auth_policy != InboundAuthPolicy::OFF || cfg.smtp_listeners.front().port != base + 36) fail();
     const auto& routing = cfg.storage.body_routing;
     if (routed) {
-        if (!routing || routing->sources.empty() || routing->smtp_write_source.empty() ||
+        if (!routing || routing->sources.empty() || writer.body_routing.smtp_write_source.empty() ||
             (cfg.storage.provider != "local" && cfg.storage.provider != "null") ||
-            !segment.root.empty() || segment.write_smtp || cfg.storage.s3.split_smtp_attachments) fail();
-    } else if (routing || cfg.storage.provider != "local" || !segment.write_smtp || segment.root.empty()) {
+            !segment.root.empty() || writer.local_segment.write_smtp || writer.s3.split_smtp_attachments) fail();
+    } else if (routing || cfg.storage.provider != "local" || !writer.local_segment.write_smtp || segment.root.empty()) {
         fail();
     }
 
@@ -99,7 +101,7 @@ inline std::optional<SmtpDurableExperiment> read_smtp_durable_experiment(const S
     } else {
         if (!recipient.empty() || list.empty() || (batch_text != "1" && batch_text != "4" && batch_text != "8") ||
             (connections_text != "1" && connections_text != "2" && connections_text != "4") ||
-            cfg.listeners.front().advertise_starttls) fail();
+            cfg.smtp_listeners.front().advertise_starttls) fail();
         batch = static_cast<std::size_t>(batch_text.front() - '0');
         connections = static_cast<std::size_t>(connections_text.front() - '0');
         for (;;) {
@@ -138,7 +140,7 @@ inline std::optional<SmtpDurableExperiment> read_smtp_durable_experiment(const S
         if (!fs::is_directory(fs::symlink_status(journal)) || !fs::is_directory(datadir)) fail();
         bool active = false;
         for (const auto& source : routing->sources) {
-            active = active || source.id == routing->smtp_write_source;
+            active = active || source.id == writer.body_routing.smtp_write_source;
             if (source.kind == storage::MailBodySourceKind::s3_split) {
 #ifndef ENABLE_S3_STORAGE
                 fail();
@@ -156,7 +158,7 @@ inline std::optional<SmtpDurableExperiment> read_smtp_durable_experiment(const S
                 const auto parsed_port = std::from_chars(port_text.data(), end, port);
                 if (port_text.empty() || port_text.front() == '0' || parsed_port.ec != std::errc{} ||
                     parsed_port.ptr != end || port < base || port >= base + 100 || port == db.port ||
-                    port == cfg.listeners.front().port) fail();
+                    port == cfg.smtp_listeners.front().port) fail();
                 if (!get("http_proxy").empty() || !get("all_proxy").empty() || !get("ALL_PROXY").empty()) {
                     auto bypass = get("no_proxy");
                     if (bypass.empty()) bypass = get("NO_PROXY");

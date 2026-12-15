@@ -1,0 +1,24 @@
+{
+  "config_version": 2,
+  "protocol": "webmail",
+  "transport": {
+    "address": "0.0.0.0",
+    "maxConnections": 10000,
+    "io_thread_count": 2,
+    "worker_thread_count": 2,
+    "log_level": "info",
+    "log_to_console": true,
+    "log_to_file": false
+  },
+  "listeners": [
+    {
+      "type": "tcp",
+      "port": 8081
+    }
+  ],
+  "resources_file": "webmailConfig.resources.example.json",
+  "perf_mode": true,
+  "webmail": {
+    "webmail_node_id": 1
+  }
+}

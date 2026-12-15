@@ -1,0 +1,14 @@
+{
+  "config_version": 2,
+  "system_name": "example-email-smtp",
+  "system_domain": "example.com",
+  "use_database": true,
+  "db_config_file": "db_config.json",
+  "storage": {
+    "provider": "local",
+    "local": {
+      "mail_path": "mail",
+      "attachment_path": "attachments"
+    }
+  }
+}

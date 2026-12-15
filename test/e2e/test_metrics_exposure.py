@@ -18,42 +18,25 @@ Metrics 暴露 E2E 测试 — 验证 metrics 端点 + counter 语义修复
   python test/e2e/test_metrics_exposure.py [--server ./build/smtpsServer]
 """
 
-import argparse, json, os, re, signal, smtplib, socket, subprocess, sys, tempfile, time
+import argparse, os, re, signal, smtplib, socket, subprocess, sys, tempfile, time
 import urllib.request
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mail_config_fixture import read_server_config, write_server_config
 
 
-def load_json(path):
-    with open(path) as f:
-        return json.load(f)
-
-
-def make_temp_config(base_cfg, proj_root, overrides):
-    """复制 base_cfg 到临时 cfg，覆盖指定字段；禁用 DB、log 走文件。"""
-    import copy
-    cfg = copy.deepcopy(base_cfg)
-    cfg.update(overrides)
-    cfg['perf_mode'] = False
-    cfg['metrics_enabled'] = True        # ← 本测试关键：打开 metrics
-    cfg['metrics_port'] = 19090          # 固定端口；测试不并发
-    cfg['metrics_bind_address'] = '127.0.0.1'
-    cfg['log_to_console'] = False
-    for k in ('certFile', 'keyFile', 'dhFile'):
-        if cfg.get(k) and not os.path.isabs(cfg[k]):
-            cfg[k] = os.path.join(proj_root, cfg[k])
-    if cfg.get('db_config_file') and not os.path.isabs(cfg['db_config_file']):
-        cfg['db_config_file'] = os.path.join(proj_root, cfg['db_config_file'])
-    return cfg
-
-
-def start_server(bin_path, cfg, mail_dir, proj_root):
+def start_server(bin_path, cfg, resources, mail_dir, proj_root):
     os.makedirs(mail_dir, exist_ok=True)
-    cfg['storage'] = {'provider': 'local', 'local': {
-        'mail_path': mail_dir, 'attachment_path': os.path.join(mail_dir, 'att')}}
-    cfg['log_file'] = os.path.join(mail_dir, 'server.log')
-    tmpdir = os.path.dirname(mail_dir)
-    config_file = os.path.join(tmpdir, 'config.json')
-    with open(config_file, 'w') as f:
-        json.dump(cfg, f)
+    resources.update(system_domain='a.local', use_database=False, storage={'provider': 'local', 'local': {
+        'mail_path': mail_dir, 'attachment_path': os.path.join(mail_dir, 'att')}})
+    resources.pop('db_config_file', None)
+    cfg.update(perf_mode=False, listeners=[{'type': 'tcp', 'port': 10027, 'auth_policy': 'off'}])
+    cfg['transport'].update(address='127.0.0.1', log_file=os.path.join(mail_dir, 'server.log'), log_to_console=False,
+                            metrics={'enabled': True, 'port': 19090, 'bind_address': '127.0.0.1'})
+    tmpdir = mail_dir
+    config_file = os.path.join(mail_dir, 'config.json')
+    write_server_config(config_file, cfg, resources)
     proc = subprocess.Popen(
         [bin_path, '-c', config_file],
         cwd=proj_root,
@@ -112,32 +95,24 @@ def find_metric_present(text, name):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--server', default='./build/smtpsServer')
-    parser.add_argument('--config', default='config/smtpsConfig.json')
+    parser.add_argument('--config', default='config/smtpsConfig.example.json')
     parser.add_argument('--keep-temp', action='store_true')
     args = parser.parse_args()
 
     script_dir = os.path.dirname(os.path.abspath(__file__))
     proj_root = os.path.normpath(os.path.join(script_dir, '..', '..'))
     server_bin = os.path.join(proj_root, args.server)
-    base_cfg = load_json(os.path.join(proj_root, args.config))
+    cfg, resources = read_server_config(os.path.join(proj_root, args.config))
     if not os.path.exists(server_bin):
         print(f"ERROR: {server_bin} not found. Build first."); sys.exit(1)
 
     N = 3  # 投 N 封；counter 应 == N（不是 N*(N+1)/2 = 6）
     mail_a = tempfile.mkdtemp(prefix='metrics_e2e_')
-    cfg_a = make_temp_config(base_cfg, proj_root, {
-        'listeners': [
-            {'type': 'tcp', 'port': 10027, 'auth_policy': 'off'},
-        ],
-        'system_domain': 'a.local',
-        'use_database': False,
-    })
-
     proc, tmp = None, None
     passed, failed = [], []
     try:
         print(f"Starting Server A on :10027 (metrics :19090)...")
-        proc, tmp = start_server(server_bin, cfg_a, mail_a, proj_root)
+        proc, tmp = start_server(server_bin, cfg, resources, mail_a, proj_root)
 
         # Banner sanity（这条连接也会 +1 counter，metrics diff 计算会扣除）
         s = socket.create_connection(('127.0.0.1', 10027), timeout=3)

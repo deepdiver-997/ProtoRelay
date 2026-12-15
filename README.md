@@ -80,8 +80,11 @@ ProtoRelay now follows a stable CLI contract similar to mature tools:
 
 - `--help` / `-h`: consistent usage text
 - `--version` / `-V`: build-time injected metadata (version, commit, target, compiler)
-- `--config` / `-c <path>`: explicit config file path
-- Backward compatibility: one positional `config_path` is still supported
+- `--config` / `-c <path>`: explicit config file path; one positional `config_path` also works
+- `--check-config`: validate the config and its references without opening listeners or connecting to the database
+
+Mail services require v2 protocol and resource files; old flat JSON is not accepted.
+See the [configuration and migration guide](docs/build-deploy/operations.md#协议配置文件v2).
 
 Example:
 

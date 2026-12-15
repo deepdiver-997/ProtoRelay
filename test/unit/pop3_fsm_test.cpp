@@ -11,7 +11,7 @@
 #include "mail_system/back/mailServer/fsm/pop3/traditional_pop3_fsm.tpp"
 #include "mail_system/back/mailServer/session/pop3_session.tpp"
 #include "framework/session_base.tpp"
-#include "framework/server_config.h"
+#include "mail_system/back/server_config.h"
 #include "framework/thread_pool/io_thread_pool.h"
 #include "framework/thread_pool/worker_thread_pool.h"
 #include "mail_system/back/router/static_shard_router.h"
@@ -39,12 +39,12 @@ using namespace mail_system;
 
 // ========== 测试夹具 ==========
 
-struct TestServer : MailServerBase {
-    TestServer(const ServerConfig& c,
+struct TestServer : TypedMailServerBase<Pop3Config> {
+    TestServer(const Pop3Config& c,
                std::shared_ptr<pr::ThreadPoolBase> io,
                std::shared_ptr<pr::ThreadPoolBase> w,
                std::shared_ptr<router::IShardRouter> r)
-        : MailServerBase(c, io, w, std::move(r)) {}
+        : TypedMailServerBase<Pop3Config>(c, io, w, std::move(r)) {}
     void start() override {}
     bool should_reject_connection(std::string&, const std::string&) const override { return false; }
 };
@@ -61,7 +61,7 @@ struct FsmTestFixture {
     std::shared_ptr<storage::LocalFileStorageProvider> storage;
     std::shared_ptr<TestServer> server;
     std::shared_ptr<TraditionalPop3Fsm<MockConnection>> fsm;
-    ServerConfig cfg;
+    Pop3Config cfg;
 
     FsmTestFixture() {
         Logger::get_instance().init("pop3_fsm_test.log", 0, 1, pr::LogLevel::off, false, false);

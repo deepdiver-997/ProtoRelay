@@ -95,7 +95,7 @@ void run(Scenario scenario) {
     auto storage = std::make_shared<GatedStorage>(root, runtime, gate);
     auto router = std::make_shared<router::StaticShardRouter>(std::vector<std::pair<std::string, int>>{}, 0,
         std::vector<std::shared_ptr<DBPool>>{}, std::vector<std::shared_ptr<storage::IStorageProvider>>{storage});
-    ServerConfig config;
+    SmtpConfig config;
     config.perf_mode = true;
     config.apply_perf_mode();
     config.use_database = false;

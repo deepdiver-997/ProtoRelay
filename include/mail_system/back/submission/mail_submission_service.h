@@ -1,6 +1,5 @@
 #pragma once
 #include "mail_system/back/common/account_policy.h"
-#include "mail_system/back/server_config.h"
 #include "framework/net/executor.h"
 #include "mail_system/back/algorithm/snow.h"
 #include <cstdint>
@@ -13,6 +12,12 @@ namespace mail_system::persist_storage { class PersistentQueue; }
 
 namespace mail_system::submission {
 using ExecutorProvider = std::function<std::shared_ptr<pr::net::IExecutor>()>;
+struct SubmissionOptions {
+    std::string system_domain = "example.com";
+    bool external_delivery_enabled = true;
+    int smtp_daily_send_limit = 0;
+    uint32_t inbound_persist_wait_timeout_ms = 5000;
+};
 struct Request {
     uint64_t user_id = 0;
     std::string sender, subject, message_id, raw;
@@ -32,7 +37,7 @@ class MailSubmissionService : public std::enable_shared_from_this<MailSubmission
     MailSubmissionService(std::shared_ptr<router::IShardRouter> router,
                           std::shared_ptr<pr::ThreadPoolBase> workers, std::shared_ptr<AccountPolicy> policy,
                           std::shared_ptr<persist_storage::PersistentQueue> queue,
-                          ExecutorProvider executors, ServerConfig config, uint16_t node_id = 1,
+                          ExecutorProvider executors, SubmissionOptions config, uint16_t node_id = 1,
                           std::shared_ptr<repository::IAccountRepository> accounts = nullptr);
     void submit_async(Request request, Complete cb);
 
@@ -44,7 +49,7 @@ class MailSubmissionService : public std::enable_shared_from_this<MailSubmission
     std::shared_ptr<AccountPolicy> policy_;
     std::shared_ptr<persist_storage::PersistentQueue> queue_;
     ExecutorProvider executors_;
-    ServerConfig config_;
+    const SubmissionOptions config_;
     algorithm::SnowflakeGenerator ids_;
 };
 } // namespace mail_system::submission

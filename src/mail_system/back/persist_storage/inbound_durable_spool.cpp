@@ -31,6 +31,7 @@ namespace {
 
 using namespace std::chrono_literals;
 using repository::InboundSpoolDisposition;
+using repository::InboundSpoolPublication;
 using repository::InboundSpoolTarget;
 using repository::PersistenceRequest;
 using repository::PersistenceResult;
@@ -41,8 +42,16 @@ constexpr char kMarkerTemp[] = "inbound-spool.identity.tmp";
 constexpr char kPublishLock[] = ".publish.lock";
 constexpr char kPublishState[] = "publish.state";
 constexpr std::string_view kMarkerMagic = "PRINID01";
-constexpr std::string_view kRecordMagic = "PRINMD01";
-constexpr uint32_t kVersion = 1;
+constexpr std::string_view kLocalRecordMagic = "PRINMD01";
+constexpr std::string_view kEnvelopeRecordMagic = "PRINMD02";
+constexpr uint32_t kLocalVersion = 1;
+constexpr uint32_t kEnvelopeVersion = 2;
+// Fixed wire values, independent of the public enum's representation.
+constexpr uint32_t kRelayPublication = 1;
+constexpr uint32_t kSubmissionPublication = 2;
+constexpr uint32_t kLocalRecipient = 1;
+constexpr uint32_t kRelayRecipient = 2;
+constexpr auto kMaxAttempts = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
 constexpr std::size_t kMaxNamespace = 1024;
 constexpr std::size_t kMaxDomain = 255;
 constexpr std::size_t kMaxLocator = 16 * 1024;
@@ -179,6 +188,11 @@ public:
         const auto size = number<uint32_t>();
         if (size > max) invalid_record();
         return raw(size);
+    }
+    std::string_view db_text(std::size_t max, bool validate_utf8) {
+        const auto value = text(max);
+        if (validate_utf8 && !valid_db_utf8(value)) invalid_record();
+        return value;
     }
     bool finished() const { return rest_.empty(); }
 private:
@@ -369,27 +383,70 @@ template <class T> T from_number(uint64_t value) {
     return static_cast<T>(value);
 }
 
-struct TargetSet {
-    void validate(const Identity& identity, uint64_t recipient, const InboundSpoolTarget& target) {
+struct RecipientSet {
+    void validate_id(uint64_t id) {
+        if (!db_id(id) || !recipients.insert(id).second) invalid_record();
+    }
+
+    void validate_address(std::string_view address) {
+        std::string folded(address);
+        std::transform(folded.begin(), folded.end(), folded.begin(), ascii_lower);
+        if (!addresses.insert(std::move(folded)).second) invalid_record();
+    }
+
+    void validate_pins(const Identity& identity, const InboundSpoolTarget& target) {
         if (!db_id(target.user_id) || !db_id(target.mailbox_id) || !target.uidvalidity ||
-            !identity.local_address(target.address) || !db_id(recipient) ||
-            !recipients.insert(recipient).second || !users.insert(target.user_id).second ||
+            !identity.local_address(target.address) || !users.insert(target.user_id).second ||
             !mailboxes.insert(target.mailbox_id).second) invalid_record();
     }
 
     std::set<uint64_t> recipients, users, mailboxes;
+    std::set<std::string> addresses;
 };
 
-DurablePublishRecord encode_record(const ::mail& mail, const std::vector<InboundSpoolTarget>& targets,
+bool valid_attempts(uint64_t value) { return value && value <= kMaxAttempts; }
+
+void validate_relay_recipient(const Identity& identity, std::string_view address) {
+    if (!repository::inbound_spool_queueable_recipient(address) || identity.local_address(address)) invalid_record();
+}
+
+void encode_pins(Encoder& out, const InboundSpoolTarget& target) {
+    out.number<uint64_t>(target.user_id);
+    out.number<uint64_t>(target.mailbox_id);
+    out.number<uint32_t>(target.uidvalidity);
+}
+
+DurablePublishRecord encode_record(const ::mail& mail, const InboundSpoolEnvelope& envelope,
                                    const Identity& identity) {
+    const auto& targets = envelope.targets;
+    const auto& relays = envelope.relay_recipients;
+    const bool legacy_local = envelope.publication == InboundSpoolPublication::local;
+    const auto count = mail.to.size();
     if (!db_id(mail.id) || mail.send_time <= 0 || mail.box_id < 0 || mail.status < 0 || mail.save_sent_copy ||
         mail.deduplicated_inbound || !locator_ok(mail.body_path) || !nonnull(mail.from) ||
-        !nonnull(mail.source_message_id) || targets.empty() || targets.size() > kMaxRecipients ||
-        mail.to.size() != targets.size() || mail.ids.size() != targets.size() ||
+        !nonnull(mail.source_message_id) || !count || count > kMaxRecipients || mail.ids.size() != count ||
+        targets.size() > count || relays.size() != count - targets.size() ||
         mail.attachments.size() > kMaxAttachments) invalid_record();
     Encoder out;
-    out.raw(kRecordMagic);
+    out.raw(legacy_local ? kLocalRecordMagic : kEnvelopeRecordMagic);
     identity.encode(out);
+    if (legacy_local) {
+        if (!relays.empty()) invalid_record();
+    } else {
+        if (!valid_attempts(envelope.max_attempts) || mail.from.find_first_of("\r\n") != std::string::npos) invalid_record();
+        switch (envelope.publication) {
+        case InboundSpoolPublication::relay:
+            if (!targets.empty()) invalid_record();
+            out.number<uint32_t>(kRelayPublication);
+            break;
+        case InboundSpoolPublication::submission:
+            out.number<uint32_t>(kSubmissionPublication);
+            break;
+        default:
+            invalid_record();
+        }
+        out.number<uint32_t>(static_cast<uint32_t>(envelope.max_attempts));
+    }
     out.number<uint64_t>(mail.id);
     out.db_text(mail.body_path, kMaxBodyPath);
     out.db_text(mail.from, kMaxAddress); // Empty is a valid reverse-path for bounces.
@@ -400,18 +457,31 @@ DurablePublishRecord encode_record(const ::mail& mail, const std::vector<Inbound
     out.number<uint32_t>(static_cast<uint32_t>(mail.box_id));
     out.number<uint32_t>(static_cast<uint32_t>(mail.status));
     out.number<uint32_t>(mail.mail_over ? 1 : 0);
-    out.number<uint32_t>(static_cast<uint32_t>(targets.size()));
-    TargetSet unique;
-    for (std::size_t i = 0; i < targets.size(); ++i) {
-        const auto& target = targets[i];
-        if (target.address != mail.to[i]) invalid_record();
-        unique.validate(identity, mail.ids[i], target);
-        out.db_text(target.address, kMaxAddress);
+    out.number<uint32_t>(static_cast<uint32_t>(count));
+    RecipientSet unique;
+    std::size_t target_index = 0, relay_index = 0;
+    // Walk the accepted envelope, not the two subsets. V2 tags bind the
+    // recipient IDs to their destinations without changing order on replay.
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto& address = mail.to[i];
+        unique.validate_id(mail.ids[i]);
+        out.db_text(address, kMaxAddress);
         out.number<uint64_t>(mail.ids[i]);
-        out.number<uint64_t>(target.user_id);
-        out.number<uint64_t>(target.mailbox_id);
-        out.number<uint32_t>(target.uidvalidity);
+        if (!legacy_local) unique.validate_address(address);
+        if (target_index < targets.size() && targets[target_index].address == address) {
+            const auto& target = targets[target_index++];
+            unique.validate_pins(identity, target);
+            if (!legacy_local) out.number<uint32_t>(kLocalRecipient);
+            encode_pins(out, target);
+        } else if (!legacy_local && relay_index < relays.size() && relays[relay_index] == address) {
+            ++relay_index;
+            validate_relay_recipient(identity, address);
+            out.number<uint32_t>(kRelayRecipient);
+        } else {
+            invalid_record();
+        }
     }
+    if (target_index != targets.size() || relay_index != relays.size()) invalid_record();
     out.number<uint32_t>(static_cast<uint32_t>(mail.attachments.size()));
     for (const auto& item : mail.attachments) {
         // id/mail_id are DB-assigned, not initialized by normal SMTP; content
@@ -425,32 +495,48 @@ DurablePublishRecord encode_record(const ::mail& mail, const std::vector<Inbound
     }
     // Exclude body, the independently stored/derivable MIME sidecar and all
     // process-only futures/flags. This payload is the receipt's hash input.
-    return {mail.id, identity.space, mail.body_path, kVersion, std::move(out.bytes)};
+    return {mail.id, identity.space, mail.body_path, legacy_local ? kLocalVersion : kEnvelopeVersion,
+            std::move(out.bytes)};
 }
 
 struct DecodedRecord {
     std::shared_ptr<const ::mail> message;
-    std::vector<InboundSpoolTarget> targets;
+    InboundSpoolEnvelope envelope;
 };
 
 DecodedRecord decode_record(const DurablePublishRecord& record, const Identity& identity) {
     // Keep v1 replay byte-exact. Do not reject a previously accepted record
     // before the repository has a chance to reconcile its immutable receipt.
+    const bool legacy_local = record.metadata_version == kLocalVersion;
+    if ((!legacy_local && record.metadata_version != kEnvelopeVersion) || record.storage_namespace != identity.space)
+        invalid_record();
     Decoder in(record.metadata);
-    if (record.metadata_version != kVersion || record.storage_namespace != identity.space ||
-        in.raw(kRecordMagic.size()) != kRecordMagic || !identity.matches(in)) invalid_record();
+    const auto magic = legacy_local ? kLocalRecordMagic : kEnvelopeRecordMagic;
+    if (in.raw(magic.size()) != magic || !identity.matches(in)) invalid_record();
+    InboundSpoolEnvelope envelope;
+    if (!legacy_local) {
+        switch (in.number<uint32_t>()) {
+        case kRelayPublication: envelope.publication = InboundSpoolPublication::relay; break;
+        case kSubmissionPublication: envelope.publication = InboundSpoolPublication::submission; break;
+        default: invalid_record();
+        }
+        const auto attempts = in.number<uint32_t>();
+        if (!valid_attempts(attempts)) invalid_record();
+        envelope.max_attempts = from_number<std::size_t>(attempts);
+    }
     auto message = std::make_shared<::mail>();
     const auto id = in.number<uint64_t>();
-    const auto locator = in.text(kMaxBodyPath);
+    const auto locator = in.db_text(kMaxBodyPath, !legacy_local);
     if (!db_id(id) || id != record.mail_id || locator != record.body_locator || !locator_ok(locator)) invalid_record();
     message->id = from_number<std::size_t>(id);
     message->body_path = locator;
-    message->from = in.text(kMaxAddress);
+    message->from = in.db_text(kMaxAddress, !legacy_local);
     message->header = in.text(kMaxHeader);
-    message->subject = in.text(kMaxSubject);
-    message->source_message_id = in.text(kMaxMessageId);
+    message->subject = in.db_text(kMaxSubject, !legacy_local);
+    message->source_message_id = in.db_text(kMaxMessageId, !legacy_local);
     message->send_time = from_number<std::time_t>(in.number<uint64_t>());
-    if (!message->send_time || !nonnull(message->from) || !nonnull(message->source_message_id)) invalid_record();
+    if (!message->send_time || !nonnull(message->from) || !nonnull(message->source_message_id) ||
+        (!legacy_local && message->from.find_first_of("\r\n") != std::string::npos)) invalid_record();
     message->box_id = from_number<int>(in.number<uint32_t>());
     message->status = from_number<int>(in.number<uint32_t>());
     const auto complete = in.number<uint32_t>();
@@ -458,19 +544,32 @@ DecodedRecord decode_record(const DurablePublishRecord& record, const Identity& 
     message->mail_over = complete != 0;
     const auto count = in.number<uint32_t>();
     if (!count || count > kMaxRecipients) invalid_record();
-    std::vector<InboundSpoolTarget> targets;
-    targets.reserve(count);
     message->to.reserve(count);
     message->ids.reserve(count);
-    TargetSet unique;
+    RecipientSet unique;
     for (uint32_t i = 0; i < count; ++i) {
-        auto address = std::string(in.text(kMaxAddress));
+        auto address = std::string(in.db_text(kMaxAddress, !legacy_local));
         const auto recipient_id = in.number<uint64_t>();
-        InboundSpoolTarget target{std::move(address), in.number<uint64_t>(), in.number<uint64_t>(), in.number<uint32_t>()};
-        unique.validate(identity, recipient_id, target);
-        message->to.push_back(target.address);
+        unique.validate_id(recipient_id);
+        if (!legacy_local) unique.validate_address(address);
+        const auto tag = legacy_local ? kLocalRecipient : in.number<uint32_t>();
+        switch (tag) {
+        case kLocalRecipient: {
+            if (envelope.publication == InboundSpoolPublication::relay) invalid_record();
+            InboundSpoolTarget target{address, in.number<uint64_t>(), in.number<uint64_t>(), in.number<uint32_t>()};
+            unique.validate_pins(identity, target);
+            envelope.targets.push_back(std::move(target));
+            break;
+        }
+        case kRelayRecipient:
+            validate_relay_recipient(identity, address);
+            envelope.relay_recipients.push_back(address);
+            break;
+        default:
+            invalid_record();
+        }
+        message->to.push_back(std::move(address));
         message->ids.push_back(from_number<std::size_t>(recipient_id));
-        targets.push_back(std::move(target));
     }
     const auto attachments = in.number<uint32_t>();
     if (attachments > kMaxAttachments) invalid_record();
@@ -478,17 +577,17 @@ DecodedRecord decode_record(const DurablePublishRecord& record, const Identity& 
     for (uint32_t i = 0; i < attachments; ++i) {
         ::attachment item{};
         item.mail_id = message->id;
-        item.filename = in.text(kMaxAttachmentField);
-        item.filepath = in.text(kMaxAttachmentPath);
+        item.filename = in.db_text(kMaxAttachmentField, !legacy_local);
+        item.filepath = in.db_text(kMaxAttachmentPath, !legacy_local);
         const auto size = in.number<uint64_t>();
         if (size > kMaxDbId || !nonnull(item.filepath)) invalid_record();
         item.file_size = from_number<std::size_t>(size);
-        item.mime_type = in.text(kMaxAttachmentField);
+        item.mime_type = in.db_text(kMaxAttachmentField, !legacy_local);
         item.upload_time = from_number<std::time_t>(in.number<uint64_t>());
         message->attachments.push_back(std::move(item));
     }
     if (!in.finished()) invalid_record();
-    return {std::move(message), std::move(targets)};
+    return {std::move(message), std::move(envelope)};
 }
 
 std::size_t frame_bytes(const DurablePublishRecord& record) {
@@ -507,7 +606,7 @@ struct InboundDurableSpool::Impl : std::enable_shared_from_this<Impl> {
     struct Receipt {
         InboundSpoolDisposition disposition = InboundSpoolDisposition::none;
         bool replayed = false;
-        bool deduplication_confirmed = false;
+        bool confirmed = false;
     };
 
     Impl(const std::filesystem::path& root, Identity identity,
@@ -608,8 +707,8 @@ struct InboundDurableSpool::Impl : std::enable_shared_from_this<Impl> {
         return has_room(kJournalHeaderBytes + identity.space.size() + 1);
     }
 
-    bool try_stage(const std::shared_ptr<const ::mail>& message, const std::vector<InboundSpoolTarget>& targets,
-                   DurableCompletion complete) {
+    bool try_stage_envelope(const std::shared_ptr<const ::mail>& message, const InboundSpoolEnvelope& envelope,
+                            DurableCompletion complete) {
         if (!message || !complete) return false;
         {
             std::lock_guard lock(mutex);
@@ -617,7 +716,7 @@ struct InboundDurableSpool::Impl : std::enable_shared_from_this<Impl> {
             // Only retain a bounded encoding, never the producer's body, MIME
             // tree, credentials or other incidental session allocations.
             try {
-                auto record = encode_record(*message, targets, identity);
+                auto record = encode_record(*message, envelope, identity);
                 const auto bytes = frame_bytes(record);
                 if (!has_room(bytes)) return false;
                 // Allocate before moving the callback so allocation failure
@@ -752,13 +851,15 @@ struct InboundDurableSpool::Impl : std::enable_shared_from_this<Impl> {
         auto decoded = decode_record(entry.record, identity);
         PersistenceRequest request;
         request.options.local_domain = identity.domain;
+        request.options.max_attempts = decoded.envelope.max_attempts;
         const auto message = decoded.message;
         request.message = std::move(decoded.message);
         request.inbound_spool.emplace(repository::InboundSpoolReplay{
-            identity.uuid, entry.sequence, sha256_hex(entry.record.metadata), std::move(decoded.targets),
+            identity.uuid, entry.sequence, sha256_hex(entry.record.metadata), std::move(decoded.envelope.targets),
             [verify = verify, message] {
                 try { return verify(message->body_path, message->id); } catch (...) { return false; }
-            }
+            },
+            decoded.envelope.publication, std::move(decoded.envelope.relay_recipients)
         });
         return request;
     }
@@ -802,11 +903,12 @@ struct InboundDurableSpool::Impl : std::enable_shared_from_this<Impl> {
                     {
                         std::lock_guard lock(self->mutex);
                         if (!self->in_flight || self->attempt_number != attempt || self->outcome) return;
-                        const bool deduplication_confirmed =
-                            result.inbound_spool == InboundSpoolDisposition::deduplicated &&
-                            result.disposition == repository::PersistenceDisposition::deduplicated &&
-                            result.transaction == repository::PersistenceTransaction::committed;
-                        self->outcome.emplace(Receipt{result.inbound_spool, result.spool_replayed, deduplication_confirmed});
+                        const bool confirmed = result.transaction == repository::PersistenceTransaction::committed &&
+                            ((result.inbound_spool == InboundSpoolDisposition::committed &&
+                              result.disposition == repository::PersistenceDisposition::committed) ||
+                             (result.inbound_spool == InboundSpoolDisposition::deduplicated &&
+                              result.disposition == repository::PersistenceDisposition::deduplicated));
+                        self->outcome.emplace(Receipt{result.inbound_spool, result.spool_replayed, confirmed});
                         self->in_flight = 0;
                     }
                     self->cv.notify_all();
@@ -848,10 +950,14 @@ struct InboundDurableSpool::Impl : std::enable_shared_from_this<Impl> {
 
             const char* retry_reason = nullptr;
             if (receipt.disposition == InboundSpoolDisposition::committed) {
+                if (!receipt.confirmed) {
+                    block(sequence, "repository did not confirm an authoritative commit receipt");
+                    continue;
+                }
                 confirm(sequence, receipt.replayed);
                 backoff = kInitialBackoff;
             } else if (receipt.disposition == InboundSpoolDisposition::deduplicated) {
-                if (!receipt.deduplication_confirmed) {
+                if (!receipt.confirmed) {
                     block(sequence, "repository did not confirm an authoritative deduplication receipt");
                     continue;
                 }
@@ -973,7 +1079,15 @@ InboundDurableSpool::~InboundDurableSpool() { impl_->stop(); }
 bool InboundDurableSpool::try_stage(std::shared_ptr<const ::mail> message,
                                     std::vector<repository::InboundSpoolTarget> targets,
                                     DurableCompletion durable_completion) {
-    return impl_->try_stage(message, targets, std::move(durable_completion));
+    InboundSpoolEnvelope envelope;
+    envelope.targets = std::move(targets);
+    return try_stage_envelope(std::move(message), envelope, std::move(durable_completion));
+}
+
+bool InboundDurableSpool::try_stage_envelope(std::shared_ptr<const ::mail> message,
+                                             const InboundSpoolEnvelope& envelope,
+                                             DurableCompletion durable_completion) {
+    return impl_->try_stage_envelope(message, envelope, std::move(durable_completion));
 }
 
 bool InboundDurableSpool::can_admit() const { return impl_->can_admit(); }

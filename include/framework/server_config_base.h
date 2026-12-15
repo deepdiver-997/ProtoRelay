@@ -29,22 +29,13 @@ inline ListenerType listener_type_from_string(const std::string& s) {
     return s == "ssl" ? ListenerType::SSL : ListenerType::TCP;
 }
 
-// InboundAuthPolicy — 监听器认证策略 (框架级, 任何多端口服务器都可能需要)
-enum class InboundAuthPolicy : int { OFF = 0, AUTO = 1, ON = 2 };
-
 struct ListenerConfig {
     ListenerType type = ListenerType::TCP;
     uint16_t port = 0;
-    InboundAuthPolicy auth_policy = InboundAuthPolicy::OFF;
-    // false = EHLO 不通告 STARTTLS，对端按 RFC 3207 走明文投递。
-    // 背景：本服务器跨境方向 25 端口的 STARTTLS 握手会被链路中间设备注入 RST
-    // （2026-09-28 抓包实锤：ClientHello 后伪造双 RST、IP id 相同），而 Gmail
-    // 等 MTA 在 TLS 失败后只退避重试、不回落明文 —— 只要还通告 STARTTLS，
-    // 这些来源就永远投不进来。SendGrid 类会回落明文的 MTA 不受影响。
-    bool advertise_starttls = true;
 
     ListenerConfig() = default;
     ListenerConfig(ListenerType t, uint16_t p) : type(t), port(p) {}
+    bool operator==(const ListenerConfig& other) const { return type == other.type && port == other.port; }
 };
 
 struct ServerConfig {
@@ -71,10 +62,6 @@ struct ServerConfig {
     uint32_t connection_timeout;
     uint32_t read_timeout;
     uint32_t write_timeout;
-    // IMAP IDLE 期间发现新邮件的轮询间隔（毫秒）。生产 smtps / imaps 是两个
-    // 独立进程，进程内投递通知跨不过去，IDLE 会话靠自己的定时器查库发现新
-    // 邮件；这个值就是跨进程推送的实际延迟上限。解析时钳制到 [200, 60000]。
-    uint32_t idle_poll_interval_ms;
 
     size_t max_auth_attempts;
 
@@ -111,7 +98,6 @@ struct ServerConfig {
         , connection_timeout(300)
         , read_timeout(60)
         , write_timeout(60)
-        , idle_poll_interval_ms(1000)
         , max_auth_attempts(3)
         , log_level("info")
         , log_to_console(true)
@@ -148,7 +134,6 @@ struct ServerConfig {
                 ListenerConfig lc;
                 lc.type = listener_type_from_string(item.value("type", "tcp"));
                 lc.port = static_cast<uint16_t>(item.value("port", 0));
-                lc.advertise_starttls = item.value("advertise_starttls", true);
                 if (lc.port != 0) listeners.push_back(lc);
             }
         }
@@ -162,9 +147,6 @@ struct ServerConfig {
         connection_timeout  = j.value("connection_timeout", connection_timeout);
         read_timeout        = j.value("read_timeout", read_timeout);
         write_timeout       = j.value("write_timeout", write_timeout);
-        idle_poll_interval_ms = j.value("idle_poll_interval_ms", idle_poll_interval_ms);
-        if (idle_poll_interval_ms < 200) idle_poll_interval_ms = 200;
-        if (idle_poll_interval_ms > 60000) idle_poll_interval_ms = 60000;
         max_auth_attempts   = j.value("max_auth_attempts", max_auth_attempts);
         log_level           = j.value("log_level", log_level);
         log_file            = resolve_path(base_dir, j.value("log_file", log_file));

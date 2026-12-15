@@ -573,12 +573,12 @@ class PipelineBench(Bench):
                             MYSQL_TEST_LOGIN_FILE=str(run_dir / 'no-login-file'))
         self.hashed = '!'  # No client logs into a fixture; don't provision a usable password.
 
-    def tune_server_config(self, config):
-        config.update(worker_thread_count=self.args.workers, io_thread_count=self.args.io_threads)
+    def tune_server_config(self, config, resources):
+        config['transport'].update(worker_thread_count=self.args.workers, io_thread_count=self.args.io_threads)
         if self.args.connection_sweep:
             # Keep the default 64-write admission cap from truncating the load
             # before it reaches either DB path. Both arms use the same bound.
-            config['storage']['local']['max_pending_commits'] = max(SWEEP_CLIENTS)
+            resources['storage']['local']['max_pending_commits'] = max(SWEEP_CLIENTS)
 
     def smtp_load(self, clients, count, sender, recipients, warmup=False):
         args = self.args

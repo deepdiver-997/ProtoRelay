@@ -24,10 +24,10 @@
 
 namespace mail_system::webmail {
 
-class WebmailServer : public pr::http::BasicHttpServer<MailServerBase> {
+class WebmailServer : public pr::http::BasicHttpServer<TypedMailServerBase<WebmailConfig>> {
 public:
     // DB 模式缺省装配共享会话及直接提交；依赖仍可从装配根注入。
-    WebmailServer(const mail_system::ServerConfig& config,
+    WebmailServer(const WebmailConfig& config,
                   std::string doc_root,
                   std::shared_ptr<pr::ThreadPoolBase> io_pool,
                   std::shared_ptr<pr::ThreadPoolBase> worker_pool,

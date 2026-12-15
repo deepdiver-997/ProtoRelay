@@ -334,6 +334,64 @@ void checkpoint_replays_immutable_receipt_after_sigkill() {
             "receipt-confirmed checkpoint did not survive reopen");
 }
 
+void relay_envelope_survives_restart() {
+    const test_support::TestTempRoot temp;
+    const auto spool_root = temp.path() / "spool";
+    const auto body = temp.path() / "message.eml";
+    require(fs::create_directory(spool_root), "could not create private relay spool root");
+    write_immutable(spool_root / ".protorelay-inbound-spool-id", kUuid);
+    write_immutable(body, kBodyBytes);
+    auto relay = std::make_shared<::mail>(*message(body));
+    relay->from.clear(); // Valid bounce reverse path; do not derive it from From:.
+    relay->to = {"first@destination.test", "second@origin.test"};
+    const InboundSpoolEnvelope envelope{InboundSpoolPublication::relay, {}, relay->to, 17};
+    const auto verify = [&](const std::string& key, uint64_t id) { return key == body.string() && id == 71; };
+    std::promise<bool> durable;
+    {
+        const auto retry = std::make_shared<FixtureRepository>([](PersistenceRequest, IPersistenceRepository::Complete done) {
+            PersistenceResult result;
+            result.inbound_spool = InboundSpoolDisposition::retry;
+            done(std::move(result));
+        });
+        InboundDurableSpool spool(spool_root, kUuid, kNamespace, kDomain, retry, verify);
+        auto invalid = envelope;
+        invalid.relay_recipients[1] = "incomplete";
+        const auto ack = [&](bool value) { durable.set_value(value); };
+        require(!spool.try_stage_envelope(relay, invalid, ack), "mismatched relay partition was admitted");
+        require(spool.try_stage_envelope(relay, envelope, ack), "valid relay envelope refused");
+        require(await(durable.get_future(), "relay record did not return an ACK") &&
+                spool.shutdown().published_through == 0, "relay ACK depended on the repository");
+    }
+    {
+        DurablePublishQueue journal(spool_root);
+        const auto pending = journal.read_pending(1, 2 * 1024 * 1024);
+        require(pending.size() == 1 && pending[0].record.metadata_version == 2 &&
+                pending[0].record.metadata.find(kBodyBytes) == std::string::npos,
+                "versioned relay journal must not contain MIME bytes");
+    }
+    std::promise<void> checkpoint;
+    std::atomic<bool> receipt_returned{false}, checkpoint_signalled{false};
+    const auto publish = std::make_shared<FixtureRepository>([&](PersistenceRequest request, IPersistenceRepository::Complete done) {
+        const auto& record = *request.inbound_spool;
+        require(record.publication == InboundSpoolPublication::relay && record.targets.empty() &&
+                record.relay_recipients == envelope.relay_recipients && record.sequence == 1 &&
+                request.options.max_attempts == 17 && request.message->from.empty() &&
+                request.message->to == relay->to && request.message->ids == relay->ids &&
+                request.message->id == relay->id && record.verify_body(), "relay replay changed the accepted envelope");
+        done(committed(false));
+        receipt_returned = true;
+    });
+    const DurablePublishIo io{[&](int fd, DurablePublishSync point) {
+        const int result = sync_file(fd);
+        if (result == 0 && point == DurablePublishSync::directory && receipt_returned.load() && !checkpoint_signalled.exchange(true))
+            checkpoint.set_value();
+        return result;
+    }};
+    InboundDurableSpool reopened(spool_root, kUuid, kNamespace, kDomain, publish, verify, {}, io);
+    await(checkpoint.get_future(), "relay receipt did not advance the checkpoint");
+    require(reopened.shutdown().published_through == 1, "relay checkpoint lost after restart");
+}
+
 void failed_append_does_not_acknowledge() {
     const test_support::TestTempRoot temp;
     const auto spool_root = temp.path() / "spool";
@@ -394,6 +452,7 @@ void capacity_rejection_has_no_completion() {
 int main() {
     try {
         checkpoint_replays_immutable_receipt_after_sigkill();
+        relay_envelope_survives_restart();
         failed_append_does_not_acknowledge();
         capacity_rejection_has_no_completion();
         return 0;

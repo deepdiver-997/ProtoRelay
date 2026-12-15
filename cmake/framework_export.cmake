@@ -48,7 +48,9 @@ install(EXPORT ProtoRelayTargets
         FILE ProtoRelayTargets.cmake
         NAMESPACE protorelay::
         DESTINATION lib/cmake/ProtoRelay)
-install(DIRECTORY include/framework DESTINATION include)
+# The source-tree compatibility shim requires mail headers not shipped by this package.
+install(DIRECTORY include/framework DESTINATION include
+        PATTERN "server_config.h" EXCLUDE)
 
 include(CMakePackageConfigHelpers)
 configure_package_config_file(

@@ -17,39 +17,38 @@
 """
 
 import argparse, json, os, shutil, signal, socket, smtplib, sqlite3, ssl, subprocess, sys, tempfile, time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mail_config_fixture import read_server_config, write_server_config
 
 
-def load_json(path):
-    with open(path) as f: return json.load(f)
-
-def make_temp_config(base_cfg, proj_root, overrides):
-    """复制一份配置到临时目录，覆盖指定字段"""
+def make_temp_config(base_cfg, *, listeners, resources=None, transport=None, smtp=None):
+    """Copy a v2 pair with test-only listener, storage and SMTP overrides."""
     import copy
-    cfg = copy.deepcopy(base_cfg)
-    cfg.update(overrides)
-    cfg['perf_mode'] = False
-    cfg['metrics_enabled'] = False
-    cfg['log_to_console'] = False
-    cfg['log_to_file'] = True
-    # 转绝对路径
-    for k in ('certFile', 'keyFile', 'dhFile'):
-        if cfg.get(k) and not os.path.isabs(cfg[k]):
-            cfg[k] = os.path.join(proj_root, cfg[k])
-    if cfg.get('db_config_file') and not os.path.isabs(cfg['db_config_file']):
-        cfg['db_config_file'] = os.path.join(proj_root, cfg['db_config_file'])
-    return cfg
+    cfg, shared = copy.deepcopy(base_cfg)
+    cfg.update(listeners=listeners, perf_mode=False)
+    cfg['transport'].update(metrics={'enabled': False}, log_to_console=False, log_to_file=True,
+                            **(transport or {}))
+    cfg['smtp']['outbound'] = {'dkim': {'enabled': False}}
+    cfg['smtp'].update(smtp or {})
+    shared.update(resources or {})
+    if not shared.get('use_database'):
+        shared.pop('db_config_file', None)
+    return cfg, shared
 
-def start_server(bin_path, cfg, mail_dir, proj_root):
+
+def start_server(bin_path, fixture, mail_dir, proj_root):
     """启动服务器，返回 subprocess.Popen"""
+    cfg, resources = fixture
     os.makedirs(mail_dir, exist_ok=True)
-    cfg['storage'] = {'provider': 'local', 'local': {
+    resources['storage'] = {'provider': 'local', 'local': {
         'mail_path': mail_dir, 'attachment_path': os.path.join(mail_dir, 'att')}}
-    cfg['log_file'] = os.path.join(mail_dir, 'server.log')
+    cfg['transport']['log_file'] = os.path.join(mail_dir, 'server.log')
 
     tmpdir = os.path.dirname(mail_dir)
     config_file = os.path.join(mail_dir, 'config.json')
-    with open(config_file, 'w') as f:
-        json.dump(cfg, f)
+    write_server_config(config_file, cfg, resources)
 
     proc = subprocess.Popen(
         [bin_path, '-c', config_file],
@@ -67,7 +66,7 @@ def stop_server(proc):
 
 def verify_mail(mail_dir):
     files = [f for f in os.listdir(mail_dir)
-             if f not in ('att', 'server.log', 'config.json') and os.path.isfile(os.path.join(mail_dir, f))]
+             if f not in ('att', 'server.log', 'config.json', 'config.resources.json') and os.path.isfile(os.path.join(mail_dir, f))]
     assert files, f"no mail files in {mail_dir}"
     newest = max(files, key=lambda f: os.path.getmtime(os.path.join(mail_dir, f)))
     size = os.path.getsize(os.path.join(mail_dir, newest))
@@ -77,7 +76,7 @@ def verify_mail(mail_dir):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--server', default='./build/smtpsServer')
-    parser.add_argument('--config', default='config/smtpsConfig.json')
+    parser.add_argument('--config', default='config/smtpsConfig.example.json')
     parser.add_argument('--port', type=int, default=10025)
     parser.add_argument('--backend', choices=('asio', 'native'), default='asio')
     parser.add_argument('--auth-sqlite', action='store_true', help='verify SMTP AUTH against an isolated SQLite account')
@@ -87,7 +86,7 @@ def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     proj_root = os.path.normpath(os.path.join(script_dir, '..', '..'))
     server_bin = os.path.join(proj_root, args.server)
-    base_cfg = load_json(os.path.join(proj_root, args.config))
+    base_cfg = read_server_config(os.path.join(proj_root, args.config))
     port_a, port_tls, port_b = args.port, args.port + 1, args.port + 2
 
     if not os.path.exists(server_bin):
@@ -98,39 +97,22 @@ def main():
     temp_root = os.environ.get('AGENT_TMP_ROOT')
     if temp_root: os.makedirs(temp_root, exist_ok=True)
     mail_a = tempfile.mkdtemp(prefix='smtp_a_', dir=temp_root)
-    cfg_a = make_temp_config(base_cfg, proj_root, {
-        'listeners': [
-            {'type': 'tcp', 'port': port_a, 'auth_policy': 'off', 'advertise_starttls': True},
-            {'type': 'ssl', 'port': port_tls, 'auth_policy': 'off'},
-        ],
-        'system_domain': 'a.local',
-        'external_delivery_enabled': True,
-        'trusted_relay_networks': ['127.0.0.1'],
-        'outbound': {
-            'helo_domain': 'a.local',
-            'ports': [25],
-            'static_routes': {'b.local': {'host': '127.0.0.1', 'port': port_b}},
-            'dkim': {'enabled': False},
-        },
-        'use_database': False,
-        'io_backend': args.backend,
-        'address': '127.0.0.1',
-    })
+    cfg_a = make_temp_config(base_cfg, listeners=[
+        {'type': 'tcp', 'port': port_a, 'auth_policy': 'off', 'advertise_starttls': True},
+        {'type': 'ssl', 'port': port_tls, 'auth_policy': 'off'},
+    ], resources=dict(system_domain='a.local', use_database=False),
+        transport=dict(io_backend=args.backend, address='127.0.0.1'),
+        smtp=dict(external_delivery_enabled=True, trusted_relay_networks=['127.0.0.1'],
+                  outbound={'helo_domain': 'a.local', 'ports': [25], 'dkim': {'enabled': False},
+                            'static_routes': {'b.local': {'host': '127.0.0.1', 'port': port_b}}}))
 
     # ---- Server B: receiver MX (port 10026 MTA, no auth) ----
     mail_b = tempfile.mkdtemp(prefix='smtp_b_', dir=temp_root)
-    cfg_b = make_temp_config(base_cfg, proj_root, {
-        'listeners': [
-            {'type': 'tcp', 'port': port_b, 'auth_policy': 'off'},
-        ],
-        'system_domain': 'b.local',
-        # B 是中继/MX 节点：信任来自 A（回环）的投递，跳过本地用户校验——
-        # 无 DB 节点本就没有用户体系可查（trusted relay 设计语义）。
-        'trusted_relay_networks': ['127.0.0.1'],
-        'use_database': False,
-        'io_backend': args.backend,
-        'address': '127.0.0.1',
-    })
+    # 无 DB 节点没有用户体系；信任来自 A（回环）的投递以跳过本地用户校验。
+    cfg_b = make_temp_config(base_cfg, listeners=[{'type': 'tcp', 'port': port_b, 'auth_policy': 'off'}],
+                             resources=dict(system_domain='b.local', use_database=False),
+                             transport=dict(io_backend=args.backend, address='127.0.0.1'),
+                             smtp=dict(trusted_relay_networks=['127.0.0.1']))
 
     proc_a, tmp_a = None, None
     proc_b, tmp_b = None, None
@@ -201,11 +183,10 @@ def main():
             with open(db_cfg, 'w') as f:
                 json.dump({'achieve': 'sqlite', 'database': db_path,
                            'initial_pool_size': 2, 'max_pool_size': 4}, f)
-            cfg_auth = make_temp_config(base_cfg, proj_root, {
-                'listeners': [{'type': 'tcp', 'port': port_b + 1, 'auth_policy': 'on'}],
-                'address': '127.0.0.1', 'io_backend': args.backend,
-                'use_database': True, 'db_config_file': db_cfg,
-            })
+            cfg_auth = make_temp_config(base_cfg,
+                                        listeners=[{'type': 'tcp', 'port': port_b + 1, 'auth_policy': 'on'}],
+                                        transport=dict(address='127.0.0.1', io_backend=args.backend),
+                                        resources=dict(use_database=True, db_config_file=db_cfg))
             proc_auth, _ = start_server(server_bin, cfg_auth,
                                         os.path.join(auth_dir, 'mail'), proj_root)
             with smtplib.SMTP('127.0.0.1', port_b + 1, timeout=10) as auth_smtp:

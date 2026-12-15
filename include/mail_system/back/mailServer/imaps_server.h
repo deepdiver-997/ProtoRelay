@@ -11,9 +11,9 @@
 namespace mail_system {
 
 class ImapsServer : public pr::TcpServerBase<ImapsSession<pr::TcpConnection>,
-                                          ImapsSession<pr::SslConnection>, MailServerBase> {
+                                          ImapsSession<pr::SslConnection>, TypedMailServerBase<ImapConfig>> {
 public:
-    ImapsServer(const ServerConfig& config,
+    ImapsServer(const ImapConfig& config,
          std::shared_ptr<pr::ThreadPoolBase> ioThreadPool,
          std::shared_ptr<pr::ThreadPoolBase> workerThreadPool,
          std::shared_ptr<router::IShardRouter> shardRouter);

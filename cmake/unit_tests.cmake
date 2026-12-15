@@ -386,7 +386,8 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
 
     pr_add_unit_test(outbound_utils_test)
 
-    pr_add_unit_test(starttls_handoff_test)
+    pr_add_unit_test(starttls_handoff_test
+        SRCS src/mail_system/back/mailServer/smtps/smtps_server.cpp test/unit/starttls_handoff_test.cpp)
 
     pr_add_unit_test(pipeline_deferred_test)
 

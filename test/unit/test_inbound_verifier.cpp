@@ -12,7 +12,6 @@
 #include "mail_system/back/inbound/inbound_verifier.h"
 #include "mail_system/back/common/mail_crypto.h"
 #include "framework/storage/i_read_stream.h"
-#include "framework/server_config.h"
 #include "mock_dns_resolver.h"
 
 #include <openssl/evp.h>
@@ -284,7 +283,7 @@ static void test_verify_all() {
         MockDnsResolver dns;
         InboundVerifier verifier(dns);
 
-        ServerConfig cfg;
+        VerificationOptions cfg;
         cfg.inbound_spf_mode = "off";
         cfg.inbound_dkim_mode = "off";
         cfg.inbound_dmarc_mode = "off";
@@ -305,7 +304,7 @@ static void test_verify_all() {
         dns.set_txt("example.com", {"v=spf1 ip4:192.0.2.0/24 -all"});
         InboundVerifier verifier(dns);
 
-        ServerConfig cfg;
+        VerificationOptions cfg;
         cfg.inbound_spf_mode = "hard";
         cfg.inbound_dkim_mode = "off";
         cfg.inbound_dmarc_mode = "off";
@@ -326,7 +325,7 @@ static void test_verify_all() {
         // 不设置 TXT 记录，但如果查询了就会得到 none
         InboundVerifier verifier(dns);
 
-        ServerConfig cfg;
+        VerificationOptions cfg;
         cfg.inbound_spf_mode = "hard";
         cfg.inbound_dkim_mode = "off";
         cfg.inbound_dmarc_mode = "off";
@@ -350,7 +349,7 @@ static void test_verify_all() {
         dns.set_txt("example.com", {"v=spf1 -all"});
         InboundVerifier verifier(dns);
 
-        ServerConfig cfg;
+        VerificationOptions cfg;
         cfg.inbound_spf_mode = "hard";
         cfg.inbound_dkim_mode = "hard";
         cfg.inbound_dmarc_mode = "hard";
@@ -372,7 +371,7 @@ static void test_verify_all() {
         dns.set_txt("example.com", {"v=spf1 -all"});
         InboundVerifier verifier(dns);
 
-        ServerConfig cfg;
+        VerificationOptions cfg;
         cfg.inbound_spf_mode = "soft";
         cfg.inbound_dkim_mode = "off";
         cfg.inbound_dmarc_mode = "off";
@@ -626,7 +625,7 @@ static void test_dkim_qq_fixture() {
     }
 
     TEST("verify complete MIME from provider stream");
-    ServerConfig cfg;
+    VerificationOptions cfg;
     cfg.inbound_spf_mode = cfg.inbound_dmarc_mode = "off";
     cfg.inbound_dkim_mode = "soft";
     for (const bool tampered : {false, true}) {
@@ -747,7 +746,7 @@ static void test_async_verify_all() {
         InboundVerifier::clear_dns_cache();
         MockDnsResolver dns;
         dns.set_txt("example.com", {"v=spf1 ip4:192.0.2.0/24 -all"});
-        ServerConfig cfg;
+        VerificationOptions cfg;
         cfg.inbound_spf_mode = "hard";
         cfg.inbound_dkim_mode = "off";
         cfg.inbound_dmarc_mode = "off";
@@ -768,7 +767,7 @@ static void test_async_verify_all() {
     {
         InboundVerifier::clear_dns_cache();
         MockDnsResolver dns;   // 不设置 TXT，若查询会得 none
-        ServerConfig cfg;
+        VerificationOptions cfg;
         cfg.inbound_spf_mode = "hard";
         cfg.inbound_dkim_mode = "off";
         cfg.inbound_dmarc_mode = "off";
@@ -841,11 +840,10 @@ static void test_dkim_failure_does_not_corrupt_other_dimensions() {
     dns.set_txt("qq.com", std::vector<std::string>{"v=spf1 ip4:192.0.2.0/24 -all"});
 
     InboundVerifier verifier(dns);
-    ServerConfig cfg;
+    VerificationOptions cfg;
     cfg.inbound_spf_mode  = "hard";
     cfg.inbound_dkim_mode = "hard";
     cfg.inbound_dmarc_mode = "hard";
-    cfg.system_domain = "scut.email";
 
     VerificationResult result;
     verifier.verify_all("192.0.2.10", "<sender@qq.com>", "qq.com",

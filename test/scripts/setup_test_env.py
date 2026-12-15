@@ -13,6 +13,7 @@
     ├── imaps_mock.json         # mock 模式: use_database=false
     ├── smtps_real.json         # real 模式: use_database=true
     └── imaps_real.json         # real 模式: use_database=true
+  上述协议配置各自引用同名的 .resources.json。
 
 运行时目录（默认 /tmp/protorelay_test/，重启自动清除）:
     ├── mail/                   # 邮件落盘
@@ -28,14 +29,16 @@
   PROTORELAY_TEST_PORT_BASE  监听端口基准：SMTP tcp/ssl/submission = base+0/+1/+2，
                              IMAP tcp/ssl = base+3/+4（默认 2525/8465/8587 与 1414/8993）
 """
-import json
 import os
 import shutil
 import sys
 import argparse
+from pathlib import Path
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 TEST_DIR    = os.path.join(PROJECT_DIR, "test")
+sys.path.insert(0, TEST_DIR)
+from mail_config_fixture import read_server_config, write_server_config
 CONFIG_DIR  = os.path.join(TEST_DIR, "config")
 DEFAULT_TMP_ROOT = "/tmp/protorelay_test"
 TMP_ROOT    = os.environ.get("PROTORELAY_TEST_TMP_ROOT") or DEFAULT_TMP_ROOT
@@ -56,8 +59,8 @@ def _ports():
         {"type": "tcp", "port": smtp[2], "auth_policy": "on"},
     ]
     imap_ports = [
-        {"type": "tcp", "port": imap[0], "auth_policy": "off"},
-        {"type": "ssl", "port": imap[1], "auth_policy": "on"},
+        {"type": "tcp", "port": imap[0]},
+        {"type": "ssl", "port": imap[1]},
     ]
     return smtp_ports, imap_ports
 
@@ -86,76 +89,24 @@ def copy_file(src, dst):
     return False
 
 
-def apply_common(cfg, mode, config_type):
-    """应用公共修改：端口、证书路径、存储路径。"""
-    if config_type == "smtp":
-        cfg["listeners"] = SMTP_PORTS
-    else:
-        cfg["listeners"] = IMAP_PORTS
-
-    # 证书指向 test/config/crt/
-    for key in ["certFile", "keyFile"]:
-        val = cfg.get(key, "")
-        if val and not os.path.isabs(val):
-            # 原值如 "crt/server.crt" → test/config/crt/server.crt
-            cfg[key] = os.path.join(CONFIG_DIR, val.replace("config/", ""))
-
-    # DKIM 私钥
-    if "outbound" in cfg and "dkim" in cfg["outbound"]:
-        pk = cfg["outbound"]["dkim"].get("private_key_file", "")
-        if pk and not os.path.isabs(pk):
-            cfg["outbound"]["dkim"]["private_key_file"] = os.path.join(
-                CONFIG_DIR, pk.replace("config/", ""))
-
-    # 存储 → /tmp/protorelay_test/
-    if "storage" in cfg and "local" in cfg.get("storage", {}):
-        cfg["storage"]["local"]["mail_path"]       = f"{TMP_ROOT}/mail"
-        cfg["storage"]["local"]["attachment_path"] = f"{TMP_ROOT}/attachments"
-
-    # 日志
-    cfg["log_to_console"] = True
-    cfg["log_to_file"] = False
-    cfg["log_file"] = f"{TMP_ROOT}/logs/server.log"
-
-    # 通用
-    cfg["dnsbl_enabled"] = False
-    cfg["intrusion_detection_enabled"] = False
-    cfg["metrics_enabled"] = False
-    cfg["perf_mode"] = True
-    cfg["inbound_spf_mode"] = "off"
-    cfg["inbound_dkim_mode"] = "off"
-    cfg["inbound_dmarc_mode"] = "off"
+FIXTURES = tuple(f"{name}_{mode}.json" for name in ("smtps", "imaps") for mode in ("mock", "real"))
 
 
-def make_mock(cfg, config_type):
-    """mock 模式：无 DB。"""
-    cfg["use_database"] = False
-    apply_common(cfg, "mock", config_type)
+def gen_config(name, mode):
+    """Generate a private protocol/resource pair from the tracked test examples."""
+    cfg, resources = read_server_config(Path(CONFIG_DIR) / f"{name}_test.example.json")
+    cfg["listeners"] = SMTP_PORTS if name == "smtps" else IMAP_PORTS
+    cfg["transport"].update(log_to_console=True, log_to_file=False, log_file=f"{TMP_ROOT}/logs/server.log")
+    resources["storage"]["local"].update(mail_path=f"{TMP_ROOT}/mail", attachment_path=f"{TMP_ROOT}/attachments")
+    resources["use_database"] = mode == "real"
+    if mode == "real":
+        resources["db_config_file"] = "db_config.json"
+    dst = Path(CONFIG_DIR) / f"{name}_{mode}.json"
+    write_server_config(dst, cfg, resources)
+    print(f"  [OK] {dst.name}")
 
 
-def make_real(cfg, config_type):
-    """real 模式：连接真实 DB。"""
-    cfg["use_database"] = True
-    cfg["db_config_file"] = os.path.join(CONFIG_DIR, "db_config.json")
-    apply_common(cfg, "real", config_type)
-
-
-def gen_config(src_name, dst_name, modifier):
-    """从 config/ 读取源配置，应用修改，写入 test/config/。"""
-    src = os.path.join(PROJECT_DIR, "config", src_name)
-    dst = os.path.join(CONFIG_DIR, dst_name)
-    if not os.path.exists(src):
-        print(f"  [SKIP] {src_name} not found")
-        return
-    with open(src) as f:
-        cfg = json.load(f)
-    modifier(cfg)
-    with open(dst, "w") as f:
-        json.dump(cfg, f, indent=2)
-    print(f"  [OK] {dst_name}")
-
-
-def setup():
+def setup(mock_only=False):
     os.makedirs(CONFIG_DIR, exist_ok=True)
 
     # 1. 创建 /tmp 运行时目录
@@ -180,19 +131,16 @@ def setup():
         print(f"  config/sql/create_tables.sql → test/config/")
 
     # DB / router 配置
-    for name in ["db_config.json", "router_config.json"]:
+    for name in ([] if mock_only else ["db_config.json", "router_config.json"]):
         if copy_file(os.path.join(PROJECT_DIR, "config", name),
                      os.path.join(CONFIG_DIR, name)):
             print(f"  config/{name} → test/config/")
 
     # 3. 生成配置
-    print("\n[GEN] Mock 配置（无 DB）")
-    gen_config("smtpsConfig.json", "smtps_mock.json", lambda c: make_mock(c, "smtp"))
-    gen_config("imapsConfig.json", "imaps_mock.json", lambda c: make_mock(c, "imap"))
-
-    print("\n[GEN] Real 配置（真实 DB）")
-    gen_config("smtpsConfig.json", "smtps_real.json", lambda c: make_real(c, "smtp"))
-    gen_config("imapsConfig.json", "imaps_real.json", lambda c: make_real(c, "imap"))
+    print("\n[GEN] v2 mock / real 配置")
+    for name in ("smtps", "imaps"):
+        for mode in (("mock",) if mock_only else ("mock", "real")):
+            gen_config(name, mode)
 
     # 4. 清理脚本
     # 内容不依赖生成时的机器路径/环境：目录由脚本自身位置推导，TMP_ROOT 运行时读环境变量，
@@ -210,6 +158,7 @@ rm -rf "${{CONFIG_DIR}}/crt" "${{CONFIG_DIR}}/dkim" "${{CONFIG_DIR}}/sql_init" "
 rm -f "${{CONFIG_DIR}}/create_tables.sql"
 rm -f "${{CONFIG_DIR}}/smtps_mock.json" "${{CONFIG_DIR}}/smtps_real.json"
 rm -f "${{CONFIG_DIR}}/imaps_mock.json" "${{CONFIG_DIR}}/imaps_real.json"
+rm -f "${{CONFIG_DIR}}/"{{smtps,imaps}}_{{mock,real}}.resources.json
 rm -f "${{CONFIG_DIR}}/db_config.json" "${{CONFIG_DIR}}/router_config.json"
 pkill -f "smtpsServer.*test/config" 2>/dev/null || true
 pkill -f "imapsServer.*test/config" 2>/dev/null || true
@@ -244,9 +193,8 @@ def clean():
               f"{CONFIG_DIR}/sql_init"]:
         if os.path.exists(d):
             shutil.rmtree(d, ignore_errors=True)
-    for f in ["create_tables.sql", "smtps_mock.json", "smtps_real.json",
-              "imaps_mock.json", "imaps_real.json", "db_config.json",
-              "router_config.json"]:
+    for f in ("create_tables.sql", "db_config.json", "router_config.json", *FIXTURES,
+              *(f.replace(".json", ".resources.json") for f in FIXTURES)):
         path = os.path.join(CONFIG_DIR, f)
         if os.path.exists(path):
             os.remove(path)
@@ -255,10 +203,12 @@ def clean():
 
 if __name__ == "__main__":
     p = argparse.ArgumentParser(description="ProtoRelay 测试环境初始化")
-    p.add_argument("--clean", action="store_true", help="清理测试环境")
+    mode = p.add_mutually_exclusive_group()
+    mode.add_argument("--clean", action="store_true", help="清理测试环境")
+    mode.add_argument("--mock-only", action="store_true", help="只生成 mock 配置，不拷贝 DB 配置")
     args = p.parse_args()
 
     if args.clean:
         clean()
     else:
-        setup()
+        setup(mock_only=args.mock_only)

@@ -10,6 +10,10 @@ IMAP E2E 流程测试。
 """
 
 import argparse, json, os, signal, socket, sqlite3, ssl, subprocess, sys, tempfile, time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mail_config_fixture import read_server_config, write_server_config
 
 
 class R:
@@ -46,7 +50,7 @@ def _recv_greeting(s):
 def main():
     p = argparse.ArgumentParser(description='IMAP E2E flow test')
     p.add_argument('--server', default='./build/imapsServer')
-    p.add_argument('--config', default='config/imapsConfig.json')
+    p.add_argument('--config', default='config/imapsConfig.example.json')
     p.add_argument('--port', type=int, default=10143)
     p.add_argument('--backend', choices=('asio', 'native'), default='asio')
     p.add_argument('--database', action='store_true', help='keep the configured database and require a successful login')
@@ -63,16 +67,16 @@ def main():
     if not os.path.exists(server_bin):
         print(f"ERROR: {server_bin} not found"); sys.exit(1)
 
-    base = json.load(open(config_path))
+    cfg, resources = read_server_config(config_path)
     temp_root = os.environ.get('AGENT_TMP_ROOT')
     if temp_root: os.makedirs(temp_root, exist_ok=True)
     tmpdir = tempfile.mkdtemp(prefix='imap_e2e_', dir=temp_root)
-    cfg = dict(base)
     cfg['perf_mode'] = False
-    cfg['log_to_console'] = False
-    cfg['log_file'] = os.path.join(tmpdir, 'imap.log')
-    cfg['metrics_enabled'] = False
-    cfg['use_database'] = args.database or args.sqlite
+    cfg['transport'].update(address='127.0.0.1', io_backend=args.backend, log_to_console=False,
+                            log_file=os.path.join(tmpdir, 'imap.log'), metrics={'enabled': False})
+    resources['use_database'] = args.database or args.sqlite
+    if not resources['use_database']:
+        resources.pop('db_config_file', None)
     if args.sqlite:
         db_path = os.path.join(tmpdir, 'mail.sqlite')
         with sqlite3.connect(db_path) as db:
@@ -83,28 +87,13 @@ def main():
         with open(db_cfg, 'w') as f:
             json.dump({'achieve': 'sqlite', 'database': db_path,
                        'initial_pool_size': 2, 'max_pool_size': 4}, f)
-        cfg['db_config_file'] = db_cfg
-    elif args.database and cfg.get('db_config_file') and not os.path.isabs(cfg['db_config_file']):
-        cfg['db_config_file'] = os.path.join(os.path.dirname(config_path), cfg['db_config_file'])
-    cfg['io_backend'] = args.backend
-    cfg['address'] = '127.0.0.1'
-    for k in ('certFile', 'keyFile'):
-        if cfg.get(k) and not os.path.isabs(cfg[k]):
-            # Config values may be relative to the project root
-            # (config/smtpsConfig.json) or to the config directory itself
-            # (imapsConfig.json's "crt/server.crt").
-            candidates = [os.path.join(proj_root, cfg[k]),
-                          os.path.join(os.path.dirname(config_path), cfg[k])]
-            cfg[k] = next((p for p in candidates if os.path.exists(p)), candidates[0])
+        resources['db_config_file'] = db_cfg
 
-    # 使用非标准端口避免冲突
-    cfg['listeners'] = [
-        {'type': 'tcp', 'port': args.port, 'auth_policy': 'off'},
-        {'type': 'ssl', 'port': args.port + 1, 'auth_policy': 'off'},
-    ]
-
+    cfg['listeners'] = [{'type': 'tcp', 'port': args.port}, {'type': 'ssl', 'port': args.port + 1}]
+    resources['storage'] = {'provider': 'local', 'local': {
+        'mail_path': os.path.join(tmpdir, 'mail'), 'attachment_path': os.path.join(tmpdir, 'attachments')}}
     tmpcfg = os.path.join(tmpdir, 'config.json')
-    json.dump(cfg, open(tmpcfg, 'w'))
+    write_server_config(tmpcfg, cfg, resources)
 
     proc = subprocess.Popen([server_bin, '-c', tmpcfg],
         cwd=proj_root, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

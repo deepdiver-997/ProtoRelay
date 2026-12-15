@@ -10,7 +10,7 @@ namespace mail_system {
 
 template <typename ConnectionType>
 SmtpsSession<ConnectionType>::SmtpsSession(
-    MailServerBase* server,
+    TypedMailServerBase<SmtpConfig>* server,
     std::unique_ptr<ConnectionType> connection,
     std::shared_ptr<TraditionalSmtpsFsm<ConnectionType>> fsm
 ) : pr::SessionBase<ConnectionType>(std::move(connection), server)
@@ -256,6 +256,17 @@ void SmtpsSession<ConnectionType>::append_body_data(const char* data, size_t siz
 }
 
 template <typename ConnectionType>
+bool SmtpsSession<ConnectionType>::add_inbound_spool_relay_recipient(std::string address) {
+    const auto folded = algorithm::to_lower(address);
+    for (const auto& existing : inbound_spool_relay_recipients_)
+        if (algorithm::to_lower(existing) == folded) return true;
+    if (context_.recipient_addresses.size() >= repository::inbound_spool_max_recipients) return false;
+    inbound_spool_relay_recipients_.push_back(address);
+    context_.recipient_addresses.push_back(std::move(address));
+    return true;
+}
+
+template <typename ConnectionType>
 void SmtpsSession<ConnectionType>::pin_inbound_spool_recipient(
     std::string address, std::function<void(repository::InboundSpoolLookup)> complete) {
     using Lookup = repository::InboundSpoolLookup;
@@ -276,6 +287,7 @@ void SmtpsSession<ConnectionType>::pin_inbound_spool_recipient(
                 if (self->is_closed()) return;
                 if (result.status == Lookup::found) {
                     auto next = self->inbound_spool_targets_;
+                    const auto previous_count = next.size();
                     for (auto& target : result.targets) {
                         const auto existing = std::find_if(next.begin(), next.end(), [&](const auto& pin) {
                             return pin.address == target.address || pin.mailbox_id == target.mailbox_id;
@@ -287,12 +299,12 @@ void SmtpsSession<ConnectionType>::pin_inbound_spool_recipient(
                             return;
                         }
                     }
-                    if (next.size() > repository::inbound_spool_max_recipients) {
+                    if (next.size() + self->inbound_spool_relay_recipients_.size() > repository::inbound_spool_max_recipients) {
                         (*notify)(Lookup::too_many);
                         return;
                     }
-                    self->context_.recipient_addresses.clear();
-                    for (const auto& target : next) self->context_.recipient_addresses.push_back(target.address);
+                    for (size_t i = previous_count; i < next.size(); ++i)
+                        self->context_.recipient_addresses.push_back(next[i].address);
                     self->inbound_spool_targets_ = std::move(next);
                 }
                 (*notify)(result.status);
@@ -303,9 +315,11 @@ void SmtpsSession<ConnectionType>::pin_inbound_spool_recipient(
 
 template <typename ConnectionType>
 bool SmtpsSession<ConnectionType>::inbound_spool_allows_data() const {
-    return !inbound_spool_ || (inbound_spool_writer_ && !context_.is_authenticated &&
-        !inbound_spool_targets_.empty() && inbound_spool_targets_.size() == context_.recipient_addresses.size() &&
-        inbound_spool_->can_admit());
+    if (!inbound_spool_) return true;
+    const auto recipients = inbound_spool_targets_.size() + inbound_spool_relay_recipients_.size();
+    return inbound_spool_writer_ && recipients && recipients == context_.recipient_addresses.size() &&
+        context_.is_authenticated == (inbound_spool_role_ == SmtpSpoolRole::authenticated_submission) &&
+        inbound_spool_->can_admit();
 }
 
 template <typename ConnectionType>
@@ -333,9 +347,9 @@ void SmtpsSession<ConnectionType>::create_mail_on_data_command() {
 
     body_storage_shard_ = inbound_spool_ ? 0 : static_cast<std::size_t>(context_.shard_index);
     body_provider_ = inbound_spool_ ? inbound_spool_writer_ : get_server()->m_shardRouter->get_storage(body_storage_shard_);
-    const auto cfg = std::atomic_load(&get_server()->m_config);
+    const auto cfg = get_server()->typed_config_snapshot();
     // The open key belongs to the writer; mail_->body_path stays empty until commit.
-    body_writer_ = storage::MailBodyWriter::open_smtp(body_provider_, mail_->id, cfg->mail_storage_path);
+    body_writer_ = storage::MailBodyWriter::open_smtp(body_provider_, mail_->id, cfg->storage.local.mail_path);
     if (body_writer_->failed()) handle_write_failure();
 
     LOG_SESSION_INFO("Created mail {} on DATA command, from: {}, recipients: {}",
@@ -383,6 +397,10 @@ void SmtpsSession<ConnectionType>::async_submit_mail(
         if (cancel) cancel->store(true, std::memory_order_release);
         complete({outcome, mail_id, std::move(error)});
     };
+    if ((ack_mode == InboundAckMode::AFTER_DURABLE_SPOOL) != static_cast<bool>(inbound_spool_)) {
+        finish(Outcome::refused, "SMTP ACK policy does not match the session spool");
+        return;
+    }
     if (inbound_spool_) {
         if (std::exchange(inbound_spool_slot_, false)) inbound_spool_budget_->release();
         if (!inbound_spool_allows_data() || mail_->save_sent_copy) {
@@ -399,9 +417,15 @@ void SmtpsSession<ConnectionType>::async_submit_mail(
         };
         // Transfer before a callback can arrive. Only an explicit false return
         // proves no stage record took ownership; a timeout/exception does not.
+        using repository::InboundSpoolPublication;
+        const auto publication = inbound_spool_role_ == SmtpSpoolRole::trusted_relay ? InboundSpoolPublication::relay :
+            inbound_spool_role_ == SmtpSpoolRole::authenticated_submission ? InboundSpoolPublication::submission : InboundSpoolPublication::local;
+        const auto cfg = get_server()->typed_config_snapshot();
+        const persist_storage::InboundSpoolEnvelope envelope{
+            publication, inbound_spool_targets_, inbound_spool_relay_recipients_, cfg->outbound_max_attempts};
         auto message = std::shared_ptr<mail>(get_mail_ptr());
         try {
-            if (!inbound_spool_->try_stage(message, inbound_spool_targets_, [executor, notify](bool durable) {
+            if (!inbound_spool_->try_stage_envelope(message, envelope, [executor, notify](bool durable) {
                     executor->post([notify, durable] {
                         if (durable) notify(Outcome::journaled);
                         else notify(Outcome::unknown, "inbound spool append not confirmed");
@@ -453,7 +477,8 @@ void SmtpsSession<ConnectionType>::async_submit_mail(
         return;
     }
 
-    auto result = persistent_queue_->submit_owned_mail(get_mail_ptr(), body_storage_shard_, pipeline_trace_);
+    auto result = persistent_queue_->submit_owned_mail(get_mail_ptr(), body_storage_shard_, pipeline_trace_,
+        ack_mode == InboundAckMode::AFTER_DB_PUBLISH);
     if (!result.accepted) {
         mail_ = std::move(result.rejected_mail);
         finish(Outcome::refused, std::move(result.error));
@@ -645,6 +670,7 @@ void SmtpsSession<ConnectionType>::reset_mail_state() {
     c.sender_address.clear();
     c.recipient_addresses.clear();
     inbound_spool_targets_.clear();
+    inbound_spool_relay_recipients_.clear();
     c.mail_data.clear();
     c.header_buffer.clear();
     c.header_parsed = false;

@@ -7,7 +7,7 @@
 #include "mail_system/back/mailServer/fsm/smtps/traditional_smtps_fsm.tpp"
 #include "mail_system/back/mailServer/session/smtps_session.tpp"
 #include "framework/session_base.tpp"
-#include "framework/server_config.h"
+#include "mail_system/back/server_config.h"
 #include "framework/thread_pool/io_thread_pool.h"
 #include "framework/thread_pool/worker_thread_pool.h"
 #include "mail_system/back/persist_storage/persistent_queue.h"
@@ -41,7 +41,7 @@ static std::string build_pipeline_msg(int idx) {
 // 必须派生自 SmtpsServer（而非 pr::ServerBase）：SmtpsSession 构造函数会
 // `static_cast<SmtpsServer*>(server)->m_persistentQueue`，否则向下转型为 UB。
 struct BenchServer : SmtpsServer {
-    BenchServer(const ServerConfig& c,
+    BenchServer(const SmtpConfig& c,
                 std::shared_ptr<pr::ThreadPoolBase> io,
                 std::shared_ptr<pr::ThreadPoolBase> w,
                 std::shared_ptr<router::IShardRouter> r,
@@ -62,7 +62,7 @@ static bool deliver_one(std::shared_ptr<TraditionalSmtpsFsm<MockConnection>> fsm
     auto session = std::make_shared<SmtpsSession<MockConnection>>(
         &server, std::move(conn), fsm);
 
-    ListenerConfig lc;
+    SmtpListenerConfig lc;
     lc.type       = ListenerType::TCP;
     lc.port       = 25;
     lc.auth_policy = InboundAuthPolicy::OFF;
@@ -108,14 +108,12 @@ int main(int argc, char* argv[]) {
     persist_q->set_pressure_config(pc);
     persist_q->set_local_domain("test.local");
 
-    ServerConfig cfg;
+    SmtpConfig cfg;
     cfg.perf_mode     = true;
     cfg.apply_perf_mode();
     cfg.use_database       = false;
     cfg.inbound_ack_mode   = InboundAckMode::AFTER_ENQUEUE;
     cfg.system_domain      = "test.local";
-    cfg.mail_storage_path  = "/tmp/fsm_bench_mail";
-    cfg.attachment_storage_path = "/tmp/fsm_bench_att";
     cfg.storage.local.mail_path       = "/tmp/fsm_bench_mail";
     cfg.storage.local.attachment_path = "/tmp/fsm_bench_att";
 

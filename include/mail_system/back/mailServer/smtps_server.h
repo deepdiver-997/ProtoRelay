@@ -9,22 +9,22 @@
 #include "mail_system/back/entities/mail.h"
 #include "mail_system/back/persist_storage/persistent_queue.h"
 #include "mail_system/back/mailServer/outbound_server.h"
-#include <unordered_set>
+#include <unordered_map>
 
 namespace mail_system {
 
 class SmtpsServer : public pr::TcpServerBase<SmtpsSession<pr::TcpConnection>,
-                                          SmtpsSession<pr::SslConnection>, MailServerBase> {
+                                          SmtpsSession<pr::SslConnection>, TypedMailServerBase<SmtpConfig>> {
 public:
-    SmtpsServer(const ServerConfig& config,
+    SmtpsServer(const SmtpConfig& config,
          std::shared_ptr<pr::ThreadPoolBase> ioThreadPool,
          std::shared_ptr<pr::ThreadPoolBase> workerThreadPool,
          std::shared_ptr<router::IShardRouter> shardRouter);
     virtual ~SmtpsServer() override;
-    bool reload_config(const std::string& filename) override;
     void refresh_metrics() override;
 
 protected:
+    bool reload_config_locked(const std::string& filename) override;
     void stop(pr::ServerState state = pr::ServerState::Pausing) override;
     bool should_reject_connection(std::string& reason, const std::string& client_ip = "") const override;
 
@@ -36,12 +36,14 @@ protected:
 
 private:
     void log_inbound_ack_policy();
-    bool uses_inbound_spool(uint16_t port, const ListenerConfig& listener) const;
+    SmtpListenerConfig listener_config(uint16_t local_port, const ListenerConfig& endpoint) const;
     bool m_smtpDbExperiment = false;
     std::shared_ptr<persist_storage::InboundDurableSpool> m_inboundSpool;
     std::shared_ptr<storage::IStorageProvider> m_inboundSpoolWriter;
     std::shared_ptr<persist_storage::InboundSpoolBodyBudget> m_inboundSpoolBodyBudget;
-    std::unordered_set<uint16_t> m_inboundSpoolPorts;
+    std::unordered_map<uint16_t, SmtpListenerConfig> smtp_listeners_;
+    bool has_inbound_ack_overrides_ = false;
+    std::weak_ptr<persist_storage::PersistentQueue> m_metricsQueue;
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     std::shared_ptr<persist_storage::SmtpDurableSpool> m_durableSpool;
 #endif

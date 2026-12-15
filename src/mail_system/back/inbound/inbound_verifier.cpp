@@ -4,7 +4,6 @@
 #include "mail_system/back/common/mail_crypto.h"
 #include "mail_system/back/common/lru_cache.h"
 #include "mail_system/back/common/account_policy.h"
-#include "mail_system/back/server_config.h"
 
 #include <openssl/evp.h>
 #include <openssl/pem.h>
@@ -209,7 +208,7 @@ void InboundVerifier::verify_all_async(outbound::IDnsResolver& dns,
                                        const std::string& helo_domain,
                                        const std::string& raw_headers,
                                        const std::string& raw_body,
-                                       const ServerConfig& config,
+                                       const VerificationOptions& config,
                                        std::function<void(VerificationResult)> cb,
                                        const SpfResult* precomputed_spf) {
     auto verifier = std::make_shared<InboundVerifier>(dns);
@@ -262,7 +261,7 @@ void InboundVerifier::verify_all_from_file_async(outbound::IDnsResolver& dns,
                                                  const std::string& helo_domain,
                                                  const std::string& raw_headers,
                                                  const std::string& body_path,
-                                                 const ServerConfig& config,
+                                                 const VerificationOptions& config,
                                                  std::function<void(VerificationResult)> cb,
                                                  const SpfResult* precomputed_spf) {
     verify_all_with_body_hash_async(dns, client_ip, mail_from, helo_domain, raw_headers,
@@ -281,7 +280,7 @@ void InboundVerifier::verify_all_from_stream_async(outbound::IDnsResolver& dns,
                                                     const std::string& mail_from,
                                                     const std::string& helo_domain,
                                                     std::shared_ptr<const pr::IReadStream> raw,
-                                                    const ServerConfig& config,
+                                                    const VerificationOptions& config,
                                                     std::function<void(VerificationResult)> cb,
                                                     const SpfResult* precomputed_spf) {
     const auto raw_headers = original_headers(raw->view());
@@ -299,7 +298,7 @@ void InboundVerifier::verify_all_with_body_hash_async(outbound::IDnsResolver& dn
                                                        const std::string& helo_domain,
                                                        const std::string& raw_headers,
                                                        BodyHash body_hash,
-                                                       const ServerConfig& config,
+                                                       const VerificationOptions& config,
                                                        std::function<void(VerificationResult)> cb,
                                                        const SpfResult* precomputed_spf) {
     auto verifier = std::make_shared<InboundVerifier>(dns);
@@ -351,7 +350,7 @@ void InboundVerifier::verify_all(const std::string& client_ip,
                                  const std::string& helo_domain,
                                  const std::string& raw_headers,
                                  const std::string& raw_body,
-                                 const ServerConfig& config,
+                                 const VerificationOptions& config,
                                  VerificationResult& result,
                                  const SpfResult* precomputed_spf) {
     // SPF
@@ -389,7 +388,7 @@ void InboundVerifier::verify_all_from_file(const std::string& client_ip,
                                            const std::string& helo_domain,
                                            const std::string& raw_headers,
                                            const std::string& body_path,
-                                           const ServerConfig& config,
+                                           const VerificationOptions& config,
                                            VerificationResult& result,
                                            const SpfResult* precomputed_spf) {
     // SPF — 与 verify_all 一致

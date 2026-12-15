@@ -9,6 +9,7 @@ rm -rf "${CONFIG_DIR}/crt" "${CONFIG_DIR}/dkim" "${CONFIG_DIR}/sql_init" "${CONF
 rm -f "${CONFIG_DIR}/create_tables.sql"
 rm -f "${CONFIG_DIR}/smtps_mock.json" "${CONFIG_DIR}/smtps_real.json"
 rm -f "${CONFIG_DIR}/imaps_mock.json" "${CONFIG_DIR}/imaps_real.json"
+rm -f "${CONFIG_DIR}/"{smtps,imaps}_{mock,real}.resources.json
 rm -f "${CONFIG_DIR}/db_config.json" "${CONFIG_DIR}/router_config.json"
 pkill -f "smtpsServer.*test/config" 2>/dev/null || true
 pkill -f "imapsServer.*test/config" 2>/dev/null || true

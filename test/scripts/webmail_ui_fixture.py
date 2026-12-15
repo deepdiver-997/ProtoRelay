@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sys
 import secrets
 import socket
 import subprocess
@@ -21,6 +22,9 @@ import time
 import urllib.request
 import bcrypt
 import mysql.connector
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mail_config_fixture import resources_config, server_config, write_server_config
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -74,8 +78,17 @@ def main():
                         cur.execute('INSERT INTO mail_mailbox (mail_id,mailbox_id,user_id,is_starred) VALUES (%s,%s,%s,%s)', (mid, boxes[(users[recipient], 1)], users[recipient], i == 2))
                 cur.execute('INSERT INTO attachments (mail_id,filename,filepath,file_size,mime_type) VALUES (%s,%s,%s,%s,%s)', (ids[0], '项目资料.bin', str(attachment_path), len(attachment), 'application/octet-stream'))
                 attachment_id = cur.lastrowid
-            config = {'address': '127.0.0.1', 'system_domain': 'webmail.test', 'use_database': True, 'db_config_file': str(cfg_path), 'io_thread_count': 2, 'worker_thread_count': 4, 'perf_mode': True, 'metrics_enabled': False, 'log_level': 'warn', 'log_to_console': True, 'log_to_file': False, 'intrusion_detection_enabled': False, 'listeners': [{'type': 'tcp', 'port': port}], 'webmail_node_id': 3, 'smtp_daily_send_limit': 100, 'external_delivery_enabled': False, 'persist_min_available_memory_mb': 0, 'storage': {'provider': 'local', 'local': {'mail_path': str(mail_dir), 'attachment_path': str(attachment_dir)}}}
-            config_path = temp / 'web.json'; config_path.write_text(json.dumps(config))
+            config = server_config('webmail', [dict(type='tcp', port=port)], perf_mode=True,
+                                   transport=dict(address='127.0.0.1', io_thread_count=2, worker_thread_count=4,
+                                                  metrics={'enabled': False}, log_level='warn', log_to_console=True,
+                                                  log_to_file=False, intrusion_detection_enabled=False),
+                                   options=dict(webmail_node_id=3, smtp_daily_send_limit=100,
+                                                external_delivery_enabled=False, persist_min_available_memory_mb=0))
+            resources = resources_config(system_domain='webmail.test', use_database=True, db_config_file=str(cfg_path),
+                                         storage={'provider': 'local', 'local': {'mail_path': str(mail_dir),
+                                                  'attachment_path': str(attachment_dir)}})
+            config_path = temp / 'web.json'
+            write_server_config(config_path, config, resources)
             with (temp / 'server.log').open('w+') as log:
                 process = subprocess.Popen([str(args.build_dir.resolve() / 'webmailServer'), str(config_path), str(port), str(ROOT / 'build-webmail')], cwd=temp, stdout=log, stderr=subprocess.STDOUT)
                 base = f'http://127.0.0.1:{port}'
