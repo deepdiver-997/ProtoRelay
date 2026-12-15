@@ -29,6 +29,7 @@ using pr::InboundAuthPolicy;
 // 邮件特有枚举 (不属于框架通用配置)
 enum class InboundAckMode : int {
     AFTER_PERSIST = 0, AFTER_ENQUEUE = 1, AFTER_MEMORY_ENQUEUE = 2, AFTER_DB_PUBLISH = 3,
+    AFTER_DURABLE_SPOOL = 4,
 };
 
 inline const char* inbound_ack_mode_to_string(InboundAckMode mode) {
@@ -36,6 +37,7 @@ inline const char* inbound_ack_mode_to_string(InboundAckMode mode) {
     case InboundAckMode::AFTER_ENQUEUE: return "after_enqueue";
     case InboundAckMode::AFTER_MEMORY_ENQUEUE: return "after_memory_enqueue";
     case InboundAckMode::AFTER_DB_PUBLISH: return "after_db_publish";
+    case InboundAckMode::AFTER_DURABLE_SPOOL: return "after_durable_spool";
     case InboundAckMode::AFTER_PERSIST:
     default: return "after_persist";
     }
@@ -77,12 +79,18 @@ inline InboundAuthPolicy inbound_auth_policy_from_string(const std::string& s) {
     return InboundAuthPolicy::OFF;
 }
 
+enum class SmtpSpoolRole { local_inbound, trusted_relay, authenticated_submission };
+
 // 扩展的 ListenerConfig —— 在框架基类基础上增加邮件特有字段
 struct MailListenerConfig : public pr::ListenerConfig {
     std::string spf_mode   = "off";
     std::string dkim_mode  = "off";
     std::string dmarc_mode = "off";
-    bool inbound_spool = false;
+    std::optional<InboundAckMode> inbound_ack_override;
+    SmtpSpoolRole spool_role = SmtpSpoolRole::local_inbound;
+
+    bool uses_inbound_spool() const { return inbound_ack_override == InboundAckMode::AFTER_DURABLE_SPOOL; }
+    InboundAckMode effective_ack(InboundAckMode fallback) const { return inbound_ack_override.value_or(fallback); }
 
     void show() const {
         LOG_SERVER_INFO("  [{}:{}] auth={} spf={} dkim={} dmarc={}",
@@ -97,12 +105,33 @@ struct MailListenerConfig : public pr::ListenerConfig {
         lc.port   = static_cast<uint16_t>(item.value("port", 0));
         lc.auth_policy = inbound_auth_policy_from_string(item.value("auth_policy", "off"));
         lc.advertise_starttls = item.value("advertise_starttls", true);
-        lc.inbound_spool = item.value("inbound_spool", false);
-        if (lc.inbound_spool) {
+        const bool legacy_spool = item.value("inbound_spool", false);
+        if (item.contains("inbound_ack_mode")) {
+            const auto mode = item.at("inbound_ack_mode").get<std::string>();
+            if (mode == "after_memory_enqueue") lc.inbound_ack_override = InboundAckMode::AFTER_MEMORY_ENQUEUE;
+            else if (mode == "after_db_publish") lc.inbound_ack_override = InboundAckMode::AFTER_DB_PUBLISH;
+            else if (mode == "after_durable_spool") lc.inbound_ack_override = InboundAckMode::AFTER_DURABLE_SPOOL;
+            else throw std::invalid_argument("listener inbound_ack_mode must be after_memory_enqueue, after_db_publish or after_durable_spool");
+            if (item.contains("inbound_spool") && legacy_spool != lc.uses_inbound_spool())
+                throw std::invalid_argument("listener inbound_ack_mode conflicts with inbound_spool");
+        } else if (legacy_spool) {
+            lc.inbound_ack_override = InboundAckMode::AFTER_DURABLE_SPOOL;
+        }
+        if (item.contains("spool_role")) {
+            if (!lc.uses_inbound_spool()) throw std::invalid_argument("spool_role requires after_durable_spool");
+            const auto role = item.at("spool_role").get<std::string>();
+            if (role == "trusted_relay") lc.spool_role = SmtpSpoolRole::trusted_relay;
+            else if (role == "authenticated_submission") lc.spool_role = SmtpSpoolRole::authenticated_submission;
+            else if (role != "local_inbound") throw std::invalid_argument("unknown listener spool_role");
+        }
+        if (lc.inbound_ack_override) {
             const auto type = item.value("type", std::string("tcp"));
-            if (!lc.port || item.value("port", 0) != lc.port || (type != "tcp" && type != "ssl") ||
-                item.value("auth_policy", "") != "off")
-                throw std::invalid_argument("inbound_spool listeners require TCP/TLS, a valid port and auth_policy=off");
+            if (!item.contains("port") || !item.at("port").is_number_integer() || !lc.port ||
+                item.at("port").get<uint64_t>() != lc.port || (type != "tcp" && type != "ssl"))
+                throw std::invalid_argument("listener inbound_ack_mode requires a valid TCP/TLS port");
+            const auto required = lc.spool_role == SmtpSpoolRole::authenticated_submission ? "on" : "off";
+            if (lc.uses_inbound_spool() && item.value("auth_policy", "") != required)
+                throw std::invalid_argument("inbound_spool auth_policy does not match spool_role");
         }
         lc.spf_mode   = item.value("spf_mode", "off");
         lc.dkim_mode  = item.value("dkim_mode", "off");
@@ -115,6 +144,7 @@ struct InboundSpoolConfig {
     std::string journal_root;
     std::string journal_uuid;
     std::string write_source;
+    std::string mariadb_writer_uuid;
 };
 
 // ============================================================
@@ -364,6 +394,24 @@ struct ServerConfig : public pr::ServerConfig {
         return true;
     }
 
+    bool has_inbound_ack_overrides() const {
+        for (const auto& listener : mail_listeners)
+            if (listener.inbound_ack_override) return true;
+        return false;
+    }
+
+    template<class Predicate>
+    bool any_ordinary_inbound_ack(Predicate predicate) const {
+        if (mail_listeners.empty()) return predicate(inbound_ack_mode);
+        for (const auto& listener : mail_listeners)
+            if (!listener.uses_inbound_spool() && predicate(listener.effective_ack(inbound_ack_mode))) return true;
+        return false;
+    }
+
+    bool all_ordinary_inbound_ack_wait_for_db() const {
+        return !any_ordinary_inbound_ack([](auto mode) { return !inbound_ack_waits_for_persistence(mode); });
+    }
+
     bool loadFromFile(const std::string& filename) override {
         std::ifstream config_file(filename);
         if (!config_file.is_open()) {
@@ -411,7 +459,8 @@ struct ServerConfig : public pr::ServerConfig {
             inbound_spool = InboundSpoolConfig{
                 resolve_path(filename, spool.at("journal_root").get<std::string>()),
                 spool.at("journal_uuid").get<std::string>(),
-                spool.at("write_source").get<std::string>()};
+                spool.at("write_source").get<std::string>(),
+                spool.value("mariadb_writer_uuid", std::string{})};
         }
 
         // 3. 加载邮件特有字段
@@ -508,7 +557,7 @@ struct ServerConfig : public pr::ServerConfig {
 
         inbound_ack_mode = inbound_ack_mode_from_string(
             j.value("inbound_ack_mode", std::string(inbound_ack_mode_to_string(inbound_ack_mode))));
-        if (inbound_ack_requires_queue(inbound_ack_mode) && !use_database)
+        if (any_ordinary_inbound_ack(inbound_ack_requires_queue) && !use_database)
             throw std::invalid_argument("after_memory_enqueue and after_db_publish require use_database=true");
         inbound_persist_wait_timeout_ms = j.value("inbound_persist_wait_timeout_ms", inbound_persist_wait_timeout_ms);
         inbound_mime_parse_limit_bytes = j.value("inbound_mime_parse_limit_bytes", inbound_mime_parse_limit_bytes);

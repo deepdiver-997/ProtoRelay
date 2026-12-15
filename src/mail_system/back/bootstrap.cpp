@@ -130,7 +130,7 @@ bool routed_smtp_write_config_is_safe(const ServerConfig& config) {
     return config.use_database && config.db_pool_config.achieve == "mysql" && router.shard_count == 1 &&
            (router.shards.empty() || (router.shards.front().storage_root.empty() &&
                                       router.shards.front().db_config_file.empty())) &&
-           inbound_ack_waits_for_persistence(config.inbound_ack_mode) &&
+           config.all_ordinary_inbound_ack_wait_for_db() &&
            !config.external_delivery_enabled && config.trusted_relay_networks.empty() &&
            !config.storage.local_segment.write_smtp && !config.storage.s3.split_smtp_attachments;
 }
@@ -318,7 +318,7 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
                                         !router.shards.front().db_config_file.empty()))) {
             throw std::invalid_argument("Local segments require local storage and a single main MySQL shard without overrides");
         }
-        if (segment.write_smtp && (!inbound_ack_waits_for_persistence(config.inbound_ack_mode) ||
+        if (segment.write_smtp && (!config.all_ordinary_inbound_ack_wait_for_db() ||
                                    config.external_delivery_enabled || segment.max_segment_bytes < (16ULL << 20))) {
             throw std::invalid_argument("Local segment SMTP writes require after_persist or after_db_publish, external delivery disabled, and segments of at least 16 MiB");
         }
@@ -405,7 +405,7 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
         const auto& router = config.router_config;
         if (config.storage.provider != "s3" || !main_db_pool ||
             config.db_pool_config.achieve != "mysql" ||
-            !inbound_ack_waits_for_persistence(config.inbound_ack_mode) || router.shard_count != 1 ||
+            !config.all_ordinary_inbound_ack_wait_for_db() || router.shard_count != 1 ||
             (!router.shards.empty() && (!router.shards.front().storage_root.empty() ||
                                         !router.shards.front().db_config_file.empty()))) {
             throw std::invalid_argument("S3 SMTP split writes require S3, a main MySQL DB, after_persist or after_db_publish, and a single shard without overrides");
@@ -575,9 +575,10 @@ static std::shared_ptr<pr::DBPool> build_main_db_pool(const ServerConfig& config
         try {
             auto provider = std::dynamic_pointer_cast<pr::net::IExecutorProvider>(io);
             if (!provider) throw std::runtime_error("MariaDB runtime must provide executors");
-            auto service = make_mariadb_service([provider] {
-                return pr::net::make_asio_readiness_waiter(provider->next_executor());
-            });
+            auto waiter = [provider] { return pr::net::make_asio_readiness_waiter(provider->next_executor()); };
+            const auto& pool = config.db_pool_config;
+            auto service = (pool.read_timeout_seconds || pool.write_timeout_seconds)
+                ? make_mariadb_service(pool, waiter) : make_mariadb_service(waiter);
             return MariaDBPoolFactory::get_instance().create_pool(config.db_pool_config, service);
         } catch (const std::exception& e) {
             LOG_SERVER_ERROR("Failed to create MariaDB pool: {}", e.what());

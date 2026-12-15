@@ -294,7 +294,7 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_auth(
 {
     auto* smtp = static_cast<SmtpsSession<ConnectionType>*>(session.get());
     const auto args = smtp->take_auth_input();
-    if (smtp->uses_inbound_spool()
+    if ((smtp->uses_inbound_spool() && smtp->inbound_spool_role() != SmtpSpoolRole::authenticated_submission)
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
         || smtp->uses_batched_durable_spool()
 #endif
@@ -385,7 +385,13 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_mail_from(
     {
         auto* ctx = static_cast<SmtpsContext*>(session->get_context());
         const auto& lc = ctx->listener_config;
-        auto cfg = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
+        const auto* smtp = static_cast<SmtpsSession<ConnectionType>*>(session.get());
+        const auto cfg = std::atomic_load(&smtp->get_server()->m_config);
+        if (smtp->uses_inbound_spool() && smtp->inbound_spool_role() == SmtpSpoolRole::trusted_relay &&
+            !ip_in_trusted_networks(session->get_client_ip(), cfg->trusted_relay_networks)) {
+            engine_.reply_then_settle(session, "550 5.7.1 Relay access denied", SmtpsState::WAIT_AUTH);
+            return;
+        }
 
         bool require_auth = false;
         switch (lc.auth_policy) {
@@ -425,7 +431,7 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_mail_from(
             const std::string envelope_sender = session->get_last_command_args().substr(
                 addr_start + 1, addr_end - addr_start - 1);
             const auto* smtp = static_cast<SmtpsSession<ConnectionType>*>(session.get());
-            const bool trusted_relay = !smtp->uses_inbound_spool() &&
+            const bool trusted_relay = (!smtp->uses_inbound_spool() || smtp->inbound_spool_role() == SmtpSpoolRole::trusted_relay) &&
                 ip_in_trusted_networks(session->get_client_ip(), cfg->trusted_relay_networks);
             if (cfg->reject_unauthenticated_local_sender && !ctx->is_authenticated && !trusted_relay &&
                 AccountPolicy::envelope_sender_is_local(envelope_sender, cfg->system_domain)) {
@@ -579,9 +585,26 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_rcpt_to_rcpt_to(
     auto* ctx = static_cast<SmtpsContext*>(session->get_context());
     auto* smtp = static_cast<SmtpsSession<ConnectionType>*>(session.get());
     if (smtp->uses_inbound_spool()) {
-        auto cfg = std::atomic_load(&smtp->get_server()->m_config);
-        if (ctx->is_authenticated || !AccountPolicy::recipient_allowed(recipient, cfg->system_domain, false)) {
-            engine_.reply_then_settle(session, "550 5.7.1 Relay access denied", SmtpsState::WAIT_RCPT_TO);
+        const auto cfg = std::atomic_load(&smtp->get_server()->m_config);
+        const auto role = smtp->inbound_spool_role();
+        const auto at = recipient.rfind('@');
+        const bool local = at != std::string::npos &&
+            algorithm::to_lower(recipient.substr(at + 1)) == algorithm::to_lower(cfg->system_domain);
+        const bool authorized = role == SmtpSpoolRole::authenticated_submission ? ctx->is_authenticated :
+            !ctx->is_authenticated && (role != SmtpSpoolRole::trusted_relay ||
+                ip_in_trusted_networks(session->get_client_ip(), cfg->trusted_relay_networks));
+        const char* reply = nullptr;
+        if (!authorized || (local && role == SmtpSpoolRole::trusted_relay) ||
+            (!local && (role == SmtpSpoolRole::local_inbound || !cfg->external_delivery_enabled))) {
+            reply = "550 5.7.1 Relay access denied";
+        } else if (!local) {
+            if (!repository::inbound_spool_queueable_recipient(recipient))
+                reply = "501 5.1.3 Recipient address cannot be queued";
+            else
+                reply = smtp->add_inbound_spool_relay_recipient(std::move(recipient)) ? "250 Ok" : "452 4.5.3 Too many recipients";
+        }
+        if (reply) {
+            engine_.reply_then_settle(session, reply, SmtpsState::WAIT_RCPT_TO);
             return;
         }
         auto transition = std::make_shared<typename Engine::Transition>(
@@ -930,7 +953,8 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
             const auto config = std::atomic_load(&smtp_session->get_server()->m_config);
             const auto timeout = std::chrono::milliseconds(config->inbound_persist_wait_timeout_ms);
             auto trace = smtp_session->pipeline_trace();
-            smtp_session->async_submit_mail(config->inbound_ack_mode, timeout,
+            const auto ack = smtp_session->effective_inbound_ack(config->inbound_ack_mode);
+            smtp_session->async_submit_mail(ack, timeout,
                 [session, transition, trace = std::move(trace)](SmtpSubmissionResult result) {
                     using Outcome = SmtpSubmissionOutcome;
                     if (session->is_closed()) return;
@@ -1055,7 +1079,8 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
         inbound::InboundVerifier::extract_from_header_value(ctx->header_buffer);
 
     // 规则 2：未认证非受信会话，From 头域名等于本域
-    const bool trusted_relay = !smtp_session->uses_inbound_spool() &&
+    const bool trusted_relay = (!smtp_session->uses_inbound_spool() ||
+        smtp_session->inbound_spool_role() == SmtpSpoolRole::trusted_relay) &&
         ip_in_trusted_networks(session->get_client_ip(), cfg->trusted_relay_networks);
     if (cfg->reject_unauthenticated_local_sender && !ctx->is_authenticated && !trusted_relay &&
         AccountPolicy::from_header_is_local(from_value, cfg->system_domain)) {

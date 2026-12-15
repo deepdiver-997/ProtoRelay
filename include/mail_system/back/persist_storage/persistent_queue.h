@@ -55,7 +55,8 @@ public:
     // shard for cleanup and placement of any durable outbox rows.
     SubmitOwnedMailResult submit_owned_mail(std::unique_ptr<mail> mail_data,
                                           std::optional<size_t> storage_shard = std::nullopt,
-                                          std::shared_ptr<diagnostics::SmtpPipelineTrace> trace = {});
+                                          std::shared_ptr<diagnostics::SmtpPipelineTrace> trace = {},
+                                          bool require_confirmed_commit = false);
     bool submit_mails(std::vector<mail*>& mail_list);
     // 已取消/写入失败邮件的元数据擦除（异步、值语义）：分片与 id 在调用线程从
     // mail_data 快照后投递到持久化工作池，工作阶段只持有仓库句柄和普通值，

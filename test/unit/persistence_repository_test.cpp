@@ -372,18 +372,21 @@ void non_retryable_inline_failures_preserve_the_original_snapshot() {
         assert(f.db->disconnects == (rollback_ok ? 0 : 1));
         expect_db_failure(f.output.db_failure, "insert_mail_metadata", error);
     }
-    for (bool split : {false, true}) {
+    for (int mode : {0, 1, 2}) {
         Fixture f;
+        const bool split = mode == 1;
         if (split) f.mail->body_path = "mail-split-v1/51/this-attempt";
+        f.request.options.require_confirmed_commit = mode == 2;
         f.db->use_inline_driver = true; f.db->sync_commit_ok = false;
         f.db->sync_commit_failure = deadlock; f.db->rollback_snapshot = connection_lost;
         f.db->push_sync_result(rows({{{"id", "501"}}}));
         f.start();
         assert(f.pool->checkouts == 1 && f.pool->returns == 1 && f.db->commits == 1);
         assert(f.callbacks == 1 && !f.output.success() && f.output.outbox_records.empty());
-        assert(f.output.transaction == (split ? PersistenceTransaction::commit_uncertain : PersistenceTransaction::rolled_back));
-        assert(f.db->rollbacks == (split ? 0 : 1));
+        assert(f.output.transaction == (mode ? PersistenceTransaction::commit_uncertain : PersistenceTransaction::rolled_back));
+        assert(f.db->rollbacks == (mode ? 0 : 1));
         if (split) assert(f.db->queried.back() == "SELECT id, body_path FROM mails WHERE id = ?");
+        if (mode == 2) assert(f.db->disconnects == 1 && f.db->connects == 0);
         expect_db_failure(f.output.db_failure, "commit", deadlock);
     }
 }

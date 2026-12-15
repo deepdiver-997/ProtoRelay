@@ -35,9 +35,17 @@ struct InboundDurableSpoolStatus {
     std::string error;
 };
 
-// Local journal for fully received, local-only inbound messages. The caller
-// must commit the body before staging it. Only an authoritative deduplication
-// receipt allows the spool to ask the caller to remove that record's body.
+struct InboundSpoolEnvelope {
+    repository::InboundSpoolPublication publication = repository::InboundSpoolPublication::local;
+    // Exact, ordered subsets of message.to. Together they cover the envelope.
+    std::vector<repository::InboundSpoolTarget> targets;
+    std::vector<std::string> relay_recipients;
+    std::size_t max_attempts = 8; // Pinned for relay/submission; unused by local v1.
+};
+
+// Local journal for fully received SMTP messages with pinned destinations.
+// The caller must commit the body before staging it. Only an authoritative
+// deduplication receipt allows the spool to ask the caller to remove that body.
 class InboundDurableSpool {
 public:
     using VerifyBody = std::function<bool(const std::string&, uint64_t)>;
@@ -66,7 +74,11 @@ public:
     bool try_stage(std::shared_ptr<const ::mail> message,
                    std::vector<repository::InboundSpoolTarget> targets,
                    DurableCompletion durable_completion);
-    // A pre-DATA advisory check, not a reservation for try_stage().
+    // Same ownership contract as try_stage(). Local envelopes still use v1.
+    bool try_stage_envelope(std::shared_ptr<const ::mail> message,
+                            const InboundSpoolEnvelope& envelope,
+                            DurableCompletion durable_completion);
+    // A pre-DATA advisory check, not a reservation for staging.
     bool can_admit() const;
     InboundDurableSpoolStatus status() const;
     // Stop admission, finish staged appends, and stop publication for restart.

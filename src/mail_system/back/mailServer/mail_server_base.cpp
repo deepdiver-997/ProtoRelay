@@ -40,6 +40,10 @@ bool MailServerBase::reload_config(const std::string& filename) {
             LOG_SERVER_WARN("Config reload rejected: inbound_spool is startup-only");
             return false;
         }
+        if (!same_inbound_ack_overrides(*current, replacement)) {
+            LOG_SERVER_WARN("Config reload rejected: listener inbound_ack_mode is startup-only");
+            return false;
+        }
         if (replacement.inbound_ack_mode != current->inbound_ack_mode &&
             (inbound_ack_requires_queue(current->inbound_ack_mode) ||
              inbound_ack_requires_queue(replacement.inbound_ack_mode))) {
@@ -63,13 +67,13 @@ bool MailServerBase::reload_config(const std::string& filename) {
         const auto& new_s3 = replacement.storage.s3;
         if (new_s3.split_smtp_attachments != old_s3.split_smtp_attachments ||
             new_s3.split_upload_concurrency != old_s3.split_upload_concurrency ||
-            (old_s3.split_smtp_attachments && !inbound_ack_waits_for_persistence(replacement.inbound_ack_mode))) {
+            (old_s3.split_smtp_attachments && !replacement.all_ordinary_inbound_ack_wait_for_db())) {
             LOG_SERVER_WARN("Config reload rejected: S3 split settings are startup-only and require after_persist or after_db_publish");
             return false;
         }
         if (replacement.storage.local_segment != current->storage.local_segment ||
             (current->storage.local_segment.write_smtp &&
-             (!inbound_ack_waits_for_persistence(replacement.inbound_ack_mode) ||
+             (!replacement.all_ordinary_inbound_ack_wait_for_db() ||
               replacement.external_delivery_enabled))) {
             LOG_SERVER_WARN("Config reload rejected: local segment settings are startup-only and require after_persist or after_db_publish, without external delivery");
             return false;

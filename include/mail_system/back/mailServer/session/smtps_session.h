@@ -63,7 +63,13 @@ public:
         this->session_authenticated_ = context_.is_authenticated;
     }
 
-    void set_listener_config(const ListenerConfig& lc) { context_.listener_config = lc; }
+    void set_listener_config(const ListenerConfig& lc, std::optional<InboundAckMode> ack = std::nullopt) {
+        context_.listener_config = lc;
+        listener_ack_override_ = ack;
+    }
+    InboundAckMode effective_inbound_ack(InboundAckMode fallback) const {
+        return listener_ack_override_.value_or(fallback);
+    }
 
     static void start(std::shared_ptr<SmtpsSession> self);
     static void start_after_starttls(std::shared_ptr<SmtpsSession> self);
@@ -93,10 +99,12 @@ public:
     void async_submit_mail(InboundAckMode ack_mode, std::chrono::milliseconds timeout, SubmitComplete complete);
     void set_inbound_spool(std::shared_ptr<persist_storage::InboundDurableSpool> spool,
                            std::shared_ptr<storage::IStorageProvider> writer,
-                           std::shared_ptr<persist_storage::InboundSpoolBodyBudget> budget) {
+                           std::shared_ptr<persist_storage::InboundSpoolBodyBudget> budget,
+                           SmtpSpoolRole role) {
         inbound_spool_ = std::move(spool);
         inbound_spool_writer_ = std::move(writer);
         inbound_spool_budget_ = std::move(budget);
+        inbound_spool_role_ = role;
     }
     bool reserve_inbound_spool_body() {
         if (!inbound_spool_) return true;
@@ -105,6 +113,8 @@ public:
         return inbound_spool_slot_;
     }
     bool uses_inbound_spool() const { return static_cast<bool>(inbound_spool_); }
+    SmtpSpoolRole inbound_spool_role() const { return inbound_spool_role_; }
+    bool add_inbound_spool_relay_recipient(std::string address);
     void pin_inbound_spool_recipient(std::string address, std::function<void(repository::InboundSpoolLookup)> complete);
     bool inbound_spool_allows_data() const;
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
@@ -157,6 +167,7 @@ private:
     SmtpsEvent next_event_;
     bool ignore_current_command_;
     SmtpsContext context_;
+    std::optional<InboundAckMode> listener_ack_override_;
     std::string last_command_args_;
 
     // 正文写入器。DATA 命令时创建，reset_mail_state() 时销毁；
@@ -177,8 +188,10 @@ private:
     std::shared_ptr<persist_storage::InboundDurableSpool> inbound_spool_;
     std::shared_ptr<storage::IStorageProvider> inbound_spool_writer_;
     std::shared_ptr<persist_storage::InboundSpoolBodyBudget> inbound_spool_budget_;
+    SmtpSpoolRole inbound_spool_role_ = SmtpSpoolRole::local_inbound;
     bool inbound_spool_slot_ = false;
     std::vector<repository::InboundSpoolTarget> inbound_spool_targets_;
+    std::vector<std::string> inbound_spool_relay_recipients_;
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     std::shared_ptr<persist_storage::SmtpDurableSpool> durable_spool_;
 #endif

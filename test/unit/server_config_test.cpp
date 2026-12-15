@@ -11,6 +11,7 @@
 
 #include "framework/server_config_base.h"
 #include "framework/server_config.h"   // mail_system::ServerConfig（含 outbound_* 字段）
+#include "mail_system/back/common/inbound_spool_config.h"
 
 namespace {
 
@@ -332,6 +333,62 @@ int main() {
             expect_true(!load(config, {{ack, value}, {"use_database", true}, {"db_config_file", db}}),
                         "unavailable or misspelled ACK configuration is rejected");
         }
+        const json listeners = json::array({
+            {{"port", 20525}, {"auth_policy", "off"}, {"inbound_spool", true}},
+            {{"port", 20465}, {"type", "ssl"}, {"auth_policy", "on"}, {ack, "after_memory_enqueue"}},
+            {{"port", 20587}, {"auth_policy", "on"}, {ack, "after_db_publish"}},
+            {{"port", 20252}},
+        });
+        json mixed{{ack, "after_enqueue"}, {"use_database", true}, {"db_config_file", db}, {"listeners", listeners}};
+        expect_true(load(config, mixed) && config.mail_listeners.at(0).uses_inbound_spool() &&
+                        config.mail_listeners.at(1).effective_ack(config.inbound_ack_mode) == InboundAckMode::AFTER_MEMORY_ENQUEUE &&
+                        config.mail_listeners.at(2).effective_ack(config.inbound_ack_mode) == InboundAckMode::AFTER_DB_PUBLISH &&
+                        config.mail_listeners.at(3).effective_ack(config.inbound_ack_mode) == InboundAckMode::AFTER_ENQUEUE &&
+                        !config.all_ordinary_inbound_ack_wait_for_db(), "listener ACK overrides and global fallback stay distinct");
+        mixed["listeners"][0][ack] = "after_durable_spool";
+        expect_true(load(config, mixed), "equivalent spool alias and explicit selector are accepted");
+        mixed["listeners"][0][ack] = "after_db_publish";
+        expect_true(!load(config, mixed), "conflicting listener ACK selectors are rejected");
+        mixed["listeners"] = listeners;
+        mixed["use_database"] = false;
+        expect_true(!load(config, mixed), "a listener override requires a queue even with a legacy default");
+        mixed["use_database"] = true;
+        mixed["listeners"][3]["port"] = 20465;
+        bool duplicate_rejected = false;
+        if (load(config, mixed)) {
+            try { mail_system::validate_inbound_ack_listeners(config); }
+            catch (const std::invalid_argument&) { duplicate_rejected = true; }
+        }
+        expect_true(duplicate_rejected, "listener ACKs cannot share an ambiguous bound port");
+        mixed["listeners"][1]["port"] = UINT64_MAX;
+        expect_true(!load(config, mixed), "an explicit policy rejects a port that would narrow to a valid port");
+
+        const std::string uuid(32, 'b');
+        const json relay_listener{{"port", 22525}, {"auth_policy", "off"}, {ack, "after_durable_spool"},
+                                  {"spool_role", "trusted_relay"}};
+        const json relay{{ack, "after_enqueue"}, {"use_database", true}, {"db_config_file", db},
+                         {"external_delivery_enabled", true}, {"system_domain", "relay.fixture"},
+                         {"trusted_relay_networks", json::array({"127.0.0.1"})},
+                         {"listeners", json::array({relay_listener})},
+                         {"inbound_spool", {{"journal_root", "/test-journal"}, {"journal_uuid", std::string(32, 'a')},
+                                            {"write_source", "relay-files"}, {"mariadb_writer_uuid", uuid}}},
+                         {"storage", {{"body_routing", {{"sources", json::array({
+                             {{"id", "relay-files"}, {"kind", "local_file"}, {"root", "/test-bodies"}},
+                         })}}}}}};
+        auto spool_valid = [&] {
+            try { mail_system::validate_inbound_spool_config(config); return true; }
+            catch (const std::invalid_argument&) { return false; }
+        };
+        expect_true(load(config, relay), "relay spool settings parse without provisioning resources");
+        config.db_pool_config.achieve = "mysql";
+        expect_true(!spool_valid(), "the trusted relay profile cannot use the UID32 writer by mistake");
+        config.db_pool_config.achieve = "mariadb";
+        expect_true(spool_valid(), "a MariaDB spool has a single scoped relay profile");
+        config.trusted_relay_networks = {"0.0.0.0/0"};
+        expect_true(!spool_valid(), "a durable trusted relay cannot whitelist all public IPv4 sources");
+        config.trusted_relay_networks = {"127.0.0.1"};
+        if (config.inbound_spool) config.inbound_spool->mariadb_writer_uuid.assign(32, '0');
+        expect_true(!spool_valid(), "MariaDB replay requires a nonzero provisioned writer generation");
     }
 
     std::printf("  pass=%d fail=%d\n", g_pass, g_fail);

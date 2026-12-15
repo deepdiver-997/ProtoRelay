@@ -126,17 +126,20 @@ docker cp relay-build:/build/imapsServer artifacts/linux-release/release/
 | `after_db_publish` | 正文提交成功，并确认主分片数据库发布，或确认数据库去重命中 | 外域已送达；所有其他分片的副本成功 |
 | 旧 `after_persist`（未配置时的默认） | 等待持久化结果；既接受数据库发布或去重，也兼容仅正文成功 | 每次成功都已发布到数据库 |
 | 普通无队列路径（仅旧模式允许） | 正文提交成功 | 任何数据库发布或可重放任务 |
-| 实验性 durable spool（独立开关） | 正文提交成功，待发布任务已持久化到本地日志并可在重启后重放 | 回 `250` 时数据库已发布；外域已送达 |
+| `after_durable_spool`（只可在指定 SMTP 监听器开启） | 单文件正文已提交，待发布任务已持久化到本机 journal 并可在重启后重放 | 回 `250` 时数据库已发布；外域已送达 |
+| 实验性 durable spool（独立夹具开关） | 正文及实验 journal 已提交 | 可直接用于生产环境 |
 
-新模式是显式选择：两者都要求 `use_database: true` 和普通持久化队列，`after_db_publish` 还要求各 SMTP 分片有真实数据库池。仅正文成功、数据库结果不明或超时都不能拿到严格 DB 模式的 `250`。切入或退出新模式需要重启。SMTP 启动和配置重载后输出 `SMTP inbound ACK: policy=… path=…`；其中 `after_persistence_result` 是兼容旧行为的等待路径，`after_body_commit` 和 `after_durable_spool` 只是路径标识，不是配置值。未知模式会被拒绝。**回滚到不认识新值的二进制前，先恢复原配置**，否则旧版本会把新值静默解释为 `after_persist`。
+顶层 `inbound_ack_mode` 是未覆盖监听器的普通默认；`listeners[].inbound_ack_mode` 可选表中的三个显式值。`after_memory_enqueue` 和 `after_db_publish` 要求 `use_database: true` 和普通持久化队列，后者还要求各 SMTP 分片有真实数据库池。数据库结果不明、超时或仅正文成功不能拿到严格 DB 模式的 `250`。监听器覆盖是启动期选择，TCP、隐式 TLS、STARTTLS 使用同一策略，不因换 ACK 改变认证或中继权限。启动日志输出 `SMTP inbound ACK: policy=… path=…`，混合配置还逐端口报告有效值。`after_persistence_result` 和 `after_body_commit` 只是路径标识。**回滚到不认识新值的二进制前，先恢复原配置**，包括显式端口策略；旧二进制可能忽略新键或静默使用兼容等待路径。
 
 `storage.local.commit_mode: inline / offload` 只决定在哪个执行线程完成本地正文提交，不改变确认条件。普通本地文件提交同步文件，但不额外同步父目录；整机断电时不能把 `250` 当成所有存储层都已耐久的保证。实验 spool 仍不是生产模式，内存入队也不是它的别名。有库且要求发布后再确认时，优先选择 `after_db_publish`；切换前单独演练数据库压力及超时重投。`451` 不证明一个已经开始的数据库事务最终没有提交。
 
-### 主站本地入站 spool（默认关闭）
+### 生产 spool（每个监听器默认为关闭）
 
-- 只在明确选定的本地域 SMTP 监听器设置 `inbound_spool: true`，且该监听器显式 `auth_policy: off`。同进程的其他监听器保留各自的认证和普通 ACK 路径；不把 `after_durable_spool` 写成全局 `inbound_ack_mode`。该入口不接受 AUTH 或外域中继，多个本地收件人共同受理。回 `250` 前确认正文和 journal，SQL 发布可以在之后完成。
+- 主站本地入站：指定 `inbound_ack_mode: after_durable_spool`、`auth_policy: off`，省略 `spool_role` 或设置为 `local_inbound`。旧 `inbound_spool: true` 仍是兼容写法。该入口不接受 AUTH 或外域中继。一封发给多个本地收件人的邮件共同受理。
+- 主站认证提交：指定 `inbound_ack_mode: after_durable_spool`、`spool_role: authenticated_submission`、`auth_policy: on`。保留登录、发件人和配额校验；需要外投的收件人还要求 `external_delivery_enabled: true`。本地 INBOX、外域 outbox 和回执在同一 Oracle MySQL 事务提交，不能把 `250` 当作外域送达。
+- MariaDB 边缘：仅在独立的受信中继监听器上设置 `inbound_ack_mode: after_durable_spool`、`spool_role: trusted_relay`、`auth_policy: off`。用 `trusted_relay_networks` 和防火墙限制来源，开启外投；不为该配置加 UID32。另应用 `config/sql/migration_smtp_relay_spool_mariadb.sql`，在独立中继库预置 `smtp_relay_spool_writer_identity` 的 `id=1`、唯一非零小写十六进制 `writer_uuid`，并在顶层 `inbound_spool.mariadb_writer_uuid` 指定同一值。数据库克隆或恢复不能冒用原 writer 标识跳过对账。启用前确认已停用只按旧文件路径清理的 `outbox_sweeper.py`；回收正文前必须同时确认 journal 和全部投递引用已安全。
 - 顶层 `inbound_spool` 配置包含 `journal_root`、`journal_uuid`、`write_source`。在独立的已挂载目录预先写 `.protorelay-inbound-spool-id`，内容是与配置一致、唯一且非零的 32 位小写十六进制 UUID；不要复制该标记到替换卷来绕开缺失状态。`write_source` 选择 `storage.body_routing.sources` 中具有正确 `.protorelay-store-id` 的 `local_file`，不设置全局 `smtp_write_source`。确认 SMTP/IMAP 的读源配置一致，旧正文仍可读。
-- **启用 spool 和只升级二进制是两件事。** 启用前，在唯一的 MySQL 写库审核并应用 `config/sql/migration_smtp_inbound_spool_receipts.sql`。应用账号必须能检查 UID32 触发器并读写回执和邮件事务涉及的表。确认 UID32 健康，`innodb_flush_log_at_trx_commit=1`，启用 binlog 时 `sync_binlog=1`。回执证明原事务，不随正常 EXPUNGE 删除；原 writer 身份不匹配或未确认的回执不得推进检查点。当前候选的完整 MIME 附件验收不替代 Webmail 独立附件下载验收。
+- **启用 spool 和只升级二进制是两件事。** 启用前，在唯一的写库审核并应用 `config/sql/migration_smtp_inbound_spool_receipts.sql`。应用账号必须能检查并读写回执和对应发布事务涉及的表；主站还须能检查 UID32 触发器并确认 UID32 健康。写库要求 `innodb_flush_log_at_trx_commit=1`，启用 binlog 时 `sync_binlog=1`。回执证明原事务，不随正常 EXPUNGE 或终态外投清理删除；原 writer 身份不匹配或未确认的回执不得推进检查点。完整 MIME 附件验收不替代 Webmail 独立附件下载验收。
 - 切换、关闭或回退前，先从入口停收，等正在收信和提交的会话完成，保持兼容进程继续发布。核对 `protorelay_inbound_spool_pending`、`_staged`、`_inflight`、`_uploads` 为 0，`_drained` 为 1，且没有 `_blocked` 告警。这里的后缀都接在 `protorelay_inbound_spool` 后。若有未确认的记录，不能靠重启或切回内存 ACK 跳过；先保留日志、回执和正文源，恢复原写库或核对该停滞记录。关闭进程本身不证明已排空。旧二进制无法识别引用时不能回退到它。
 - 局部故障可触发临时拒收，而不是改投或提前确认：单封正文上限 10 MiB，并限制同时写入及可用空间。独立清理仍在 SQL 或备份中被引用的正文前必须有另外的引用核对；回收 journal 段不删除已发布邮件。进程强杀和同步故障测试不等于物理掉电验收。
 

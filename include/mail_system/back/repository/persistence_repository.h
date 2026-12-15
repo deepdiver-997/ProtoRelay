@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace pr { class DBPool; }
@@ -19,12 +20,14 @@ struct PersistenceOptions {
     size_t max_attempts = 8;
     std::string reserve_owner;
     int reserve_lease_seconds = 0;
+    bool require_confirmed_commit = false;
 };
 struct InboundSpoolTarget {
     std::string address;
     uint64_t user_id = 0, mailbox_id = 0;
     uint32_t uidvalidity = 0;
 };
+enum class InboundSpoolPublication { local, relay, submission };
 struct InboundSpoolReplay {
     std::string journal_uuid;
     uint64_t sequence = 0;
@@ -32,7 +35,12 @@ struct InboundSpoolReplay {
     std::vector<InboundSpoolTarget> targets;
     // Called only after an authoritative receipt lookup misses.
     std::function<bool()> verify_body;
+    InboundSpoolPublication publication = InboundSpoolPublication::local;
+    // Local pins and relay recipients are ordered disjoint subsets of message.to.
+    std::vector<std::string> relay_recipients = {};
 };
+// Syntax supported by the outbound SMTP/MX path. Check before accepting RCPT.
+bool inbound_spool_queueable_recipient(std::string_view address) noexcept;
 struct PersistenceRequest {
     std::shared_ptr<const ::mail> message;
     PersistenceOptions options;
@@ -100,12 +108,19 @@ public:
     // Best effort metadata-only cleanup; the queue owns body/attachment files.
     virtual PersistenceEraseResult erase_metadata(const PersistenceEraseRequest&) = 0;
 };
+enum class InboundSpoolWriterBackend { mysql, mariadb };
 struct InboundSpoolWriterIdentity {
     std::string schema_name;
-    std::string server_uuid;
+    std::string server_uuid; // Oracle MySQL's @@GLOBAL.server_uuid
+    InboundSpoolWriterBackend backend = InboundSpoolWriterBackend::mysql;
+    std::string writer_generation = {}; // MariaDB's explicitly provisioned marker
 };
-// Throws on an unsupported writer or incompatible schema. Only return non-secret identity data.
-InboundSpoolWriterIdentity check_inbound_spool_database(pr::DBPool&, const std::string& expected_schema);
+// Throws on an unsupported writer or incompatible schema. Supplying a MariaDB
+// UUID selects the relay-only writer; submission selects the additional MySQL outbox gate.
+InboundSpoolWriterIdentity check_inbound_spool_database(
+    pr::DBPool&, const std::string& expected_schema,
+    std::optional<std::string> maria_relay_uuid = std::nullopt,
+    InboundSpoolPublication publication = InboundSpoolPublication::local);
 
 std::shared_ptr<IPersistenceRepository> make_sql_persistence_repository(
     std::shared_ptr<router::IShardRouter>, bool async_mailbox = false,

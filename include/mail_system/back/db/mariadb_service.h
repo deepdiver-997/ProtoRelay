@@ -6,8 +6,11 @@
 #include <mariadb/mysql.h>   // libmariadb（MariaDB Connector/C）类型与常量
 #include <atomic>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
+
+namespace pr { struct DBPoolConfig; }
 
 namespace mail_system {
 
@@ -51,8 +54,8 @@ public:
     void (*mysql_free_result)(MYSQL_RES*) = nullptr;
 
     // ---- 错误 ----
-    unsigned int (*mysql_errno)(MYSQL*) = nullptr;
-    const char* (*mysql_error)(MYSQL*) = nullptr;
+    decltype(&::mysql_errno) mysql_errno = nullptr;
+    decltype(&::mysql_sqlstate) mysql_sqlstate = nullptr;
 
     // ---- prepared statement ----
     MYSQL_STMT* (*mysql_stmt_init)(MYSQL*) = nullptr;
@@ -64,13 +67,14 @@ public:
     int (*mysql_stmt_store_result)(MYSQL_STMT*) = nullptr;
     // STMT_ATTR_UPDATE_MAX_LENGTH：store_result 预计算 max_length，
     // 结果缓冲一次到位，杜绝截断重取路径（09-06 UAF 根因）
-    int (*mysql_stmt_attr_set)(MYSQL_STMT*, enum enum_stmt_attr_type, const void*) = nullptr;
+    decltype(&::mysql_stmt_attr_set) mysql_stmt_attr_set = nullptr;
     my_bool (*mysql_stmt_bind_result)(MYSQL_STMT*, MYSQL_BIND*) = nullptr;
     int (*mysql_stmt_fetch)(MYSQL_STMT*) = nullptr;
     int (*mysql_stmt_fetch_column)(MYSQL_STMT*, MYSQL_BIND*, unsigned int, unsigned long) = nullptr;
     my_bool (*mysql_stmt_close)(MYSQL_STMT*) = nullptr;
     my_bool (*mysql_stmt_free_result)(MYSQL_STMT*) = nullptr;
-    const char* (*mysql_stmt_error)(MYSQL_STMT*) = nullptr;
+    decltype(&::mysql_stmt_errno) mysql_stmt_errno = nullptr;
+    decltype(&::mysql_stmt_sqlstate) mysql_stmt_sqlstate = nullptr;
     unsigned long long (*mysql_stmt_affected_rows)(MYSQL_STMT*) = nullptr;
 
     // ---- 工具 ----
@@ -155,6 +159,9 @@ class MariaDBConnection : public IDBConnection,
 public:
     enum class ParamType { String, Int };
     explicit MariaDBConnection(std::shared_ptr<pr::net::IReadinessWaiter> waiter = {});
+    MariaDBConnection(std::shared_ptr<pr::net::IReadinessWaiter> waiter,
+                      unsigned int connect_timeout_seconds, unsigned int read_timeout_seconds,
+                      unsigned int write_timeout_seconds);
     ~MariaDBConnection() override;
 
     void set_connection_params(const std::string& host, const std::string& user,
@@ -176,6 +183,7 @@ public:
     bool commit() override;
     bool rollback() override;
     std::string get_last_error() const override;
+    std::optional<pr::DBErrorSnapshot> last_error_snapshot() const override;
     std::string escape_string(const std::string& str) const override;
 
     // ---- 非阻塞 async（阶段 2 override） ----
@@ -206,8 +214,19 @@ private:
     std::string m_password;
     std::string m_database;
     unsigned int m_port;
+    const unsigned int m_connect_timeout_seconds;
+    const unsigned int m_read_timeout_seconds;
+    const unsigned int m_write_timeout_seconds;
     bool m_connected;
     mutable std::mutex m_mutex;
+    std::optional<pr::DBErrorSnapshot> m_last_error_snapshot;
+    const char* m_last_error_operation = nullptr; // static label, not SQL or server message
+
+    // Transaction API calls are tied to the physical session. Never resume a
+    // lost or uncertain transaction on a fresh session; discard it first.
+    enum class TransactionState { Idle, Active, NeedsRollback, Lost };
+    enum class TransactionCommand { Begin, Commit, Rollback };
+    TransactionState m_transaction = TransactionState::Idle;
 
     // 非阻塞 in-flight 守卫：连接被 FSM 链独占（ScopedConnection 持链），单飞行是
     // 结构性保证；此标志只做防御性检测（误用即记错）。
@@ -225,14 +244,28 @@ private:
     void store_stmt(const std::string& sql, MYSQL_STMT* stmt);  // 入缓存（持锁调用，超限清空）
     void clear_stmt_cache();                             // 关掉全部缓存 stmt（持锁调用）
 
-    bool ensure_driver();   // 加载 libmariadb，失败记日志
-    void init_mysql();
+    // Connection, diagnostics and transaction helpers require m_mutex.
+    bool connect_locked();
+    bool init_mysql();
+    void close_mysql();
+    bool ensure_statement_session(bool allow_connect);
+    void clear_error();
+    void capture_error(const char* operation, unsigned int native_code, const char* sqlstate);
+    void capture_connection_error(const char* operation);
+    void capture_statement_error(const char* operation, MYSQL_STMT* stmt);
+    void invalidate_session();
+    bool execute_text(const char* sql, const char* operation, bool retry_select_db);
+    std::shared_ptr<IDBResult> read_stmt_rows(MYSQL_STMT* stmt);
+    static const char* transaction_sql(TransactionCommand command);
+    bool transaction_allowed(TransactionCommand command, bool allow_connect);
+    void transaction_finished(TransactionCommand command, bool ok);
+    bool run_transaction(TransactionCommand command);
 
     // 非阻塞状态机：op 结构体 + 驱动逻辑定义在 .cpp（不暴露到头文件）。
     struct AsyncStmtOp;
     bool claim_async_op();
     void start_async_op(const std::shared_ptr<AsyncStmtOp>& op);
-    void async_transaction(const char* sql, bool (MariaDBConnection::*sync)(), ExecuteCallback cb);
+    void async_transaction(TransactionCommand command, ExecuteCallback cb);
 
     // 异步窗口的 fd 模式开关（仅在异步 op 期间 O_NONBLOCK，结束恢复阻塞）：
     // TLS + 阻塞 fd 会让 *_start/*_cont 内部 SSL_read 直接阻塞（async 退化同步），
@@ -247,6 +280,9 @@ class MariaDBService : public DBService {
 public:
     explicit MariaDBService(pr::net::ReadinessWaiterFactory waiters = {})
         : waiters_(std::move(waiters)) {}
+    // Opt in to Connector/C timeouts without changing existing service callers.
+    explicit MariaDBService(const pr::DBPoolConfig& config,
+                            pr::net::ReadinessWaiterFactory waiters = {});
     ~MariaDBService() override = default;
 
     std::shared_ptr<IDBConnection> create_connection(
@@ -256,6 +292,9 @@ public:
     std::string get_service_name() const override { return "mariadb"; }
 private:
     pr::net::ReadinessWaiterFactory waiters_;
+    const unsigned int m_connect_timeout_seconds = 5;
+    const unsigned int m_read_timeout_seconds = 0;
+    const unsigned int m_write_timeout_seconds = 0;
 };
 
 } // namespace mail_system
