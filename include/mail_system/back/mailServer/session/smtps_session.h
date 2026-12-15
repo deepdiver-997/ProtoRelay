@@ -52,9 +52,9 @@ class SmtpsSession : public pr::SessionBase<ConnectionType> {
     static constexpr size_t MAX_BODY_BYTES = 10 * 1024 * 1024;
 
 public:
-    MailServerBase* get_server() const { return static_cast<MailServerBase*>(this->m_server); }
+    TypedMailServerBase<SmtpConfig>* get_server() const { return static_cast<TypedMailServerBase<SmtpConfig>*>(this->m_server); }
     SmtpsSession(
-        MailServerBase* server,
+        TypedMailServerBase<SmtpConfig>* server,
         std::unique_ptr<ConnectionType> connection,
         std::shared_ptr<TraditionalSmtpsFsm<ConnectionType>> fsm);
 
@@ -63,12 +63,11 @@ public:
         this->session_authenticated_ = context_.is_authenticated;
     }
 
-    void set_listener_config(const ListenerConfig& lc, std::optional<InboundAckMode> ack = std::nullopt) {
+    void set_listener_config(const SmtpListenerConfig& lc) {
         context_.listener_config = lc;
-        listener_ack_override_ = ack;
     }
     InboundAckMode effective_inbound_ack(InboundAckMode fallback) const {
-        return listener_ack_override_.value_or(fallback);
+        return context_.listener_config.effective_ack(fallback);
     }
 
     static void start(std::shared_ptr<SmtpsSession> self);
@@ -167,7 +166,6 @@ private:
     SmtpsEvent next_event_;
     bool ignore_current_command_;
     SmtpsContext context_;
-    std::optional<InboundAckMode> listener_ack_override_;
     std::string last_command_args_;
 
     // 正文写入器。DATA 命令时创建，reset_mail_state() 时销毁；

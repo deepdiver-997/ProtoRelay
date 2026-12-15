@@ -17,7 +17,57 @@
 OutboundServer 嵌在 SMTP 和默认 DB 模式的 Webmail 进程，没有独立 outbound 二进制。
 升级出站边缘的 SMTP 即升级其外投内核、MX 调度、签名和租约处理。仅更新主站不能覆盖边缘。
 主站 systemd WorkingDirectory 通常为 `/opt/smtpServer`，实际入口/config 以
-`systemctl show -p ExecStart -p WorkingDirectory` 为准。独立 IMAP 配置不是 SMTP 的 listener。
+`systemctl show -p ExecStart -p WorkingDirectory` 为准。
+
+### 协议配置文件（v2）
+
+- `smtpsServer`、`imapsServer`、`pop3Server` 分别默认读取 `config/smtpsConfig.json`、
+  `config/imapsConfig.json`、`config/pop3Config.json`。用 `-c FILE` / `--config FILE` 或位置参数覆盖。
+  `webmailServer` 默认读取 `config/webmailConfig.json`，保留 `FILE [port] [doc_root]` 位置参数。
+- `mailServer` 默认分别读取上述 SMTP 和 IMAP 文件；用 `-s FILE` / `--smtp-config FILE`
+  和 `-i FILE` / `--imap-config FILE` 独立覆盖。`-s` 不改变 IMAP 路径；进程日志使用 SMTP 配置。
+  合并进程收到 `SIGHUP` 只尝试重载 SMTP；修改合并进程的 IMAP 配置要重启。
+  独立 SMTP、IMAP、POP3 可各自重载；非法配置和启动期设置变更会被拒绝，正在运行的配置保持不变。
+
+协议文件和其引用的资源文件都必须写 `"config_version": 2`。旧平铺格式和未知字段不接受；
+`config/*Config.example.json` 及对应 `*.resources.example.json` 是结构示例，不是生产配置。
+迁移现有站点时，按以下归属搬移当前有效值，不要直接用示例覆盖正在使用的文件：
+
+| 位置 | 放置内容 |
+| --- | --- |
+| 协议文件根 | `protocol`（`smtp` / `imap` / `pop3` / `webmail`）、`resources_file`、`listeners`、`perf_mode`、成对的 `snowflake_worker_id` / `snowflake_datacenter_id` |
+| `transport` | 绑定地址、I/O 后端、线程和超时、TLS 证书/私钥、日志、入侵检测；指标使用 `metrics: {enabled, port, bind_address}` |
+| `listeners[]` | 每项的 `type` / `port`；只有 SMTP 能附带 `auth_policy`、`advertise_starttls`、`inbound_ack_mode`、`spool_role` |
+| `smtp` | 显式 `inbound_ack_mode`、入站认证与中继策略、配额、`outbound`、`inbound_spool`、`storage_writer` |
+| `imap` / `webmail` | `imap.idle_poll_interval_ms`；`webmail.webmail_node_id` 以及 Webmail 自己的提交和 `outbound` 设置 |
+| 资源文件根 | `use_database`、`db_config_file`、`router_type` / `router_config_file`、`system_name` / `system_domain`、`storage`（包括正文读源与存储根） |
+
+`resources_file` 写成相对于协议文件的路径。TLS、日志、SMTP journal 和 DKIM 私钥的相对路径
+以协议文件目录为基准；DB/路由引用、邮件/附件、segment 和正文读源的相对路径以资源文件目录为基准。
+分片路由文件内部的路径和入侵检测状态/黑名单路径仍按原有工作目录语义。移动配置文件时，要重算相对路径或用原有效绝对路径，
+确保实际访问的 DB、TLS/DKIM 密钥、邮件/附件目录、正文读源 ID/挂载点和 journal 及其身份标记都不变。
+`db_config_file` / `router_config_file` 指向的底层 JSON 格式未变。同一批邮箱可共享一个资源文件，
+不必复制数据库或数据；合并进程要求 I/O 后端和实际共享的运行时资源一致，并且两组监听端口不冲突。
+`storage.local_segment.root` 是共享路径，写入开关及批量参数移到 `smtp.storage_writer.local_segment`；
+S3 分拆和正文路由写源分别移到 `smtp.storage_writer.s3` 和 `smtp.storage_writer.body_routing`。
+检索配置不携带 SMTP 写入策略或持有 SMTP 写锁。旧监听项的 `inbound_spool: true` 改为
+`inbound_ack_mode: "after_durable_spool"`，保留原 spool role 和 journal 配置。`after_enqueue` 和
+`after_persist` 仍表示原有的确认条件，不要把它们替换成 `after_memory_enqueue` 或 `after_db_publish`。
+改格式时不要顺带改变认证、中继、外投路由或存储模式。
+
+切换前，用待发布二进制逐份核对实际协议配置及其资源引用（路径仅作示例）：
+
+```bash
+./smtpsServer --check-config -c /path/to/v2/smtpsConfig.json
+./imapsServer --check-config -c /path/to/v2/imapsConfig.json
+./pop3Server --check-config -c /path/to/v2/pop3Config.json
+./webmailServer --check-config /path/to/v2/webmailConfig.json
+./mailServer --check-config -s /path/to/v2/smtpsConfig.json -i /path/to/v2/imapsConfig.json
+```
+
+`--check-config` 校验文件、引用和静态约束，不连接数据库、不绑定监听端口、不启动服务。
+检查通过不能代替切换后的 TLS、数据库、存储与投递冒烟。将版本匹配的二进制、协议配置和资源文件成套备份、切换、回滚，
+不要把旧二进制与 v2 配置混用，也不要在原文件上试改后直接发 `SIGHUP`。
 
 ## SSH 与网络不佳时的跳板
 
@@ -83,7 +133,7 @@ docker cp relay-build:/build/imapsServer artifacts/linux-release/release/
   多会话表迁移必须先停旧 Webmail 写入节点。
 - 上传到独立 release 暂存目录，先运行 `ldd` / `--version` / 校验和；不覆盖生产配置、
   数据库凭据、证书、DKIM 私钥、mail 或 attachments。不要对这些目录使用 rsync --delete。
-- 主站备份 SMTP/IMAP 后成对替换；边缘只替换 SMTP。保留上一版本用于快速回滚。
+- 主站备份并成对替换 SMTP/IMAP 的二进制与匹配配置；边缘只切换 SMTP。保留上一完整版本用于快速回滚。
 
 ### 现有主站库首次迁移至 IMAP UID32
 
@@ -124,21 +174,21 @@ docker cp relay-build:/build/imapsServer artifacts/linux-release/release/
 | --- | --- | --- |
 | `after_memory_enqueue`；旧 `after_enqueue` 有普通队列时同样早回 | 正文提交成功，待持久化任务被普通**内存队列**接收 | 数据库提交；进程崩溃或停机时重放待处理任务 |
 | `after_db_publish` | 正文提交成功，并确认主分片数据库发布，或确认数据库去重命中 | 外域已送达；所有其他分片的副本成功 |
-| 旧 `after_persist`（未配置时的默认） | 等待持久化结果；既接受数据库发布或去重，也兼容仅正文成功 | 每次成功都已发布到数据库 |
+| `after_persist`（旧配置未指定时的有效行为） | 等待持久化结果；既接受数据库发布或去重，也兼容仅正文成功 | 每次成功都已发布到数据库 |
 | 普通无队列路径（仅旧模式允许） | 正文提交成功 | 任何数据库发布或可重放任务 |
 | `after_durable_spool`（只可在指定 SMTP 监听器开启） | 单文件正文已提交，待发布任务已持久化到本机 journal 并可在重启后重放 | 回 `250` 时数据库已发布；外域已送达 |
 | 实验性 durable spool（独立夹具开关） | 正文及实验 journal 已提交 | 可直接用于生产环境 |
 
-顶层 `inbound_ack_mode` 是未覆盖监听器的普通默认；`listeners[].inbound_ack_mode` 可选表中的三个显式值。`after_memory_enqueue` 和 `after_db_publish` 要求 `use_database: true` 和普通持久化队列，后者还要求各 SMTP 分片有真实数据库池。数据库结果不明、超时或仅正文成功不能拿到严格 DB 模式的 `250`。监听器覆盖是启动期选择，TCP、隐式 TLS、STARTTLS 使用同一策略，不因换 ACK 改变认证或中继权限。启动日志输出 `SMTP inbound ACK: policy=… path=…`，混合配置还逐端口报告有效值。`after_persistence_result` 和 `after_body_commit` 只是路径标识。**回滚到不认识新值的二进制前，先恢复原配置**，包括显式端口策略；旧二进制可能忽略新键或静默使用兼容等待路径。
+`smtp.inbound_ack_mode` 必填，是未覆盖监听器的普通默认；SMTP 的 `listeners[].inbound_ack_mode` 可设 `after_memory_enqueue`、`after_db_publish` 或 `after_durable_spool`。`after_memory_enqueue` 和 `after_db_publish` 要求资源文件中 `use_database: true` 和普通持久化队列，后者还要求各 SMTP 分片有真实数据库池。数据库结果不明、超时或仅正文成功不能拿到严格 DB 模式的 `250`。监听器覆盖是启动期选择，TCP、隐式 TLS、STARTTLS 使用同一策略，不因换 ACK 改变认证或中继权限。启动日志输出 `SMTP inbound ACK: policy=… path=…`，混合配置还逐端口报告有效值。`after_persistence_result` 和 `after_body_commit` 只是路径标识。**回滚到不认识新值的二进制前，先恢复原配置**，包括显式端口策略；旧二进制可能忽略新键或静默使用兼容等待路径。
 
 `storage.local.commit_mode: inline / offload` 只决定在哪个执行线程完成本地正文提交，不改变确认条件。普通本地文件提交同步文件，但不额外同步父目录；整机断电时不能把 `250` 当成所有存储层都已耐久的保证。实验 spool 仍不是生产模式，内存入队也不是它的别名。有库且要求发布后再确认时，优先选择 `after_db_publish`；切换前单独演练数据库压力及超时重投。`451` 不证明一个已经开始的数据库事务最终没有提交。
 
 ### 生产 spool（每个监听器默认为关闭）
 
-- 主站本地入站：指定 `inbound_ack_mode: after_durable_spool`、`auth_policy: off`，省略 `spool_role` 或设置为 `local_inbound`。旧 `inbound_spool: true` 仍是兼容写法。该入口不接受 AUTH 或外域中继。一封发给多个本地收件人的邮件共同受理。
+- 主站本地入站：指定 `inbound_ack_mode: after_durable_spool`、`auth_policy: off`，省略 `spool_role` 或设置为 `local_inbound`。旧监听器上的 `inbound_spool: true` 不接受，迁移时用显式 `inbound_ack_mode: after_durable_spool`。该入口不接受 AUTH 或外域中继。一封发给多个本地收件人的邮件共同受理。
 - 主站认证提交：指定 `inbound_ack_mode: after_durable_spool`、`spool_role: authenticated_submission`、`auth_policy: on`。保留登录、发件人和配额校验；需要外投的收件人还要求 `external_delivery_enabled: true`。本地 INBOX、外域 outbox 和回执在同一 Oracle MySQL 事务提交，不能把 `250` 当作外域送达。
-- MariaDB 边缘：仅在独立的受信中继监听器上设置 `inbound_ack_mode: after_durable_spool`、`spool_role: trusted_relay`、`auth_policy: off`。用 `trusted_relay_networks` 和防火墙限制来源，开启外投；不为该配置加 UID32。另应用 `config/sql/migration_smtp_relay_spool_mariadb.sql`，在独立中继库预置 `smtp_relay_spool_writer_identity` 的 `id=1`、唯一非零小写十六进制 `writer_uuid`，并在顶层 `inbound_spool.mariadb_writer_uuid` 指定同一值。数据库克隆或恢复不能冒用原 writer 标识跳过对账。启用前确认已停用只按旧文件路径清理的 `outbox_sweeper.py`；回收正文前必须同时确认 journal 和全部投递引用已安全。
-- 顶层 `inbound_spool` 配置包含 `journal_root`、`journal_uuid`、`write_source`。在独立的已挂载目录预先写 `.protorelay-inbound-spool-id`，内容是与配置一致、唯一且非零的 32 位小写十六进制 UUID；不要复制该标记到替换卷来绕开缺失状态。`write_source` 选择 `storage.body_routing.sources` 中具有正确 `.protorelay-store-id` 的 `local_file`，不设置全局 `smtp_write_source`。确认 SMTP/IMAP 的读源配置一致，旧正文仍可读。
+- MariaDB 边缘：仅在独立的受信中继监听器上设置 `inbound_ack_mode: after_durable_spool`、`spool_role: trusted_relay`、`auth_policy: off`。用 `trusted_relay_networks` 和防火墙限制来源，开启外投；不为该配置加 UID32。另应用 `config/sql/migration_smtp_relay_spool_mariadb.sql`，在独立中继库预置 `smtp_relay_spool_writer_identity` 的 `id=1`、唯一非零小写十六进制 `writer_uuid`，并在 `smtp.inbound_spool.mariadb_writer_uuid` 指定同一值。数据库克隆或恢复不能冒用原 writer 标识跳过对账。启用前确认已停用只按旧文件路径清理的 `outbox_sweeper.py`；回收正文前必须同时确认 journal 和全部投递引用已安全。
+- `smtp.inbound_spool` 配置包含 `journal_root`、`journal_uuid`、`write_source`。在独立的已挂载目录预先写 `.protorelay-inbound-spool-id`，内容是与配置一致、唯一且非零的 32 位小写十六进制 UUID；不要复制该标记到替换卷来绕开缺失状态。`write_source` 选择 `storage.body_routing.sources` 中具有正确 `.protorelay-store-id` 的 `local_file`，不设置 `smtp.storage_writer.body_routing.smtp_write_source`。确认 SMTP/IMAP 的读源配置一致，旧正文仍可读。
 - **启用 spool 和只升级二进制是两件事。** 启用前，在唯一的写库审核并应用 `config/sql/migration_smtp_inbound_spool_receipts.sql`。应用账号必须能检查并读写回执和对应发布事务涉及的表；主站还须能检查 UID32 触发器并确认 UID32 健康。写库要求 `innodb_flush_log_at_trx_commit=1`，启用 binlog 时 `sync_binlog=1`。回执证明原事务，不随正常 EXPUNGE 或终态外投清理删除；原 writer 身份不匹配或未确认的回执不得推进检查点。完整 MIME 附件验收不替代 Webmail 独立附件下载验收。
 - 切换、关闭或回退前，先从入口停收，等正在收信和提交的会话完成，保持兼容进程继续发布。核对 `protorelay_inbound_spool_pending`、`_staged`、`_inflight`、`_uploads` 为 0，`_drained` 为 1，且没有 `_blocked` 告警。这里的后缀都接在 `protorelay_inbound_spool` 后。若有未确认的记录，不能靠重启或切回内存 ACK 跳过；先保留日志、回执和正文源，恢复原写库或核对该停滞记录。关闭进程本身不证明已排空。旧二进制无法识别引用时不能回退到它。
 - 局部故障可触发临时拒收，而不是改投或提前确认：单封正文上限 10 MiB，并限制同时写入及可用空间。独立清理仍在 SQL 或备份中被引用的正文前必须有另外的引用核对；回收 journal 段不删除已发布邮件。进程强杀和同步故障测试不等于物理掉电验收。
@@ -146,7 +196,7 @@ docker cp relay-build:/build/imapsServer artifacts/linux-release/release/
 ## 原子替换、冒烟与回滚
 
 1. **暂存。** 两站分别核对成品 `sha256sum -c`、`ldd` 和 `--version`，备份当前可执行文件并
-   核对指纹。边缘只替换 SMTP，确认运行库及 MariaDB 连接兼容。保留原配置、私钥、正文和附件。
+   核对指纹。边缘只替换 SMTP，确认运行库及 MariaDB 连接兼容。备份原协议配置及资源引用，保留私钥、正文和附件。
 2. **排空并停服。** 先从入口暂停接收新的 SMTP 事务（让上游暂缓或重试，不返回成功），保持进程
    运行，等现有 SMTP 会话结束及持久化队列归零。启用指标时核对
    `protorelay_queue_depth` 和 `protorelay_queue_inflight` 均为 0；未启用指标时，须用可核验的
@@ -156,12 +206,13 @@ docker cp relay-build:/build/imapsServer artifacts/linux-release/release/
 3. **按站点替换。** 切换前确认是否有 IMAP 看门狗或定时器会重启服务；暂停会干预窗口的定时器，
    记下原状态，并在验证条件仍有效后恢复。主站 `systemctl stop smtpserver imapserver`，
    边缘只停 `smtpserver`，确认目标进程均已退出。将已校验的文件准备在与目标相同的文件系统，
-   用 `mv` 替换正式路径，再启动对应单元。不要直接 `cp` 覆盖正在执行的 inode。
+   成套切换已校验的二进制和匹配配置，再启动对应单元。同一文件系统用 `mv` 替换，
+   不要直接 `cp` 覆盖正在执行的 inode。
 4. **冒烟后恢复入口。** 核对 systemd 状态、进程版本、监听及日志。验证 SMTP EHLO、465/587
    TLS+AUTH、IMAPS 登录/SELECT/FETCH、旧 UID 不变及新信落库；边缘检查队列领取、静态路由、
    外域实际送达和 DKIM 验签。逐站验证，不把两站同时停下。
-5. **回滚。** 未改 schema 的升级若冒烟失败，继续暂停入口，排空再停服，从已核对的备份复制到
-   同文件系统的临时路径，原子 `mv` 回正式路径，启动上一个已验证版本并复查。若本次同时做了
+5. **回滚。** 若冒烟失败，继续暂停入口，排空再停服，将上一版本的二进制及匹配的配置、资源文件
+   或配置引用一起恢复，再启动并复查。若本次同时做了
    UID32 首次迁移，上一个版本必须支持 UID32，不能把二进制回滚当作数据库回滚。
 
 从 `93e79c3f` 到 `b130e81` 不涉及 schema 变更，主站继续使用现有 UID32 状态，不需运行迁移脚本。

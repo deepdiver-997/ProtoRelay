@@ -10,6 +10,7 @@
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace pr {
@@ -20,6 +21,12 @@ struct DBPoolConfig {
         unsigned int port = 3306;
         size_t weight = 1;
         bool enabled = true;
+
+        bool operator==(const NodeConfig& other) const {
+            return std::tie(name, host, user, password, database, port, weight, enabled) ==
+                   std::tie(other.name, other.host, other.user, other.password, other.database,
+                            other.port, other.weight, other.enabled);
+        }
     };
 
     std::string achieve, host, user, password, database, initialize_script;
@@ -39,6 +46,18 @@ struct DBPoolConfig {
     // Zero leaves the corresponding client-library default unchanged.
     unsigned int read_timeout_seconds = 0;
     unsigned int write_timeout_seconds = 0;
+
+    bool operator==(const DBPoolConfig& other) const {
+        return std::tie(achieve, host, user, password, database, initialize_script, port,
+                        initial_pool_size, max_pool_size, connection_timeout, idle_timeout,
+                        validation_interval, distributed_node_retry_interval, nodes,
+                        read_timeout_seconds, write_timeout_seconds) ==
+               std::tie(other.achieve, other.host, other.user, other.password, other.database,
+                        other.initialize_script, other.port, other.initial_pool_size, other.max_pool_size,
+                        other.connection_timeout, other.idle_timeout, other.validation_interval,
+                        other.distributed_node_retry_interval, other.nodes,
+                        other.read_timeout_seconds, other.write_timeout_seconds);
+    }
 
     void show() const {
         LOG_DATABASE_INFO("DBPoolConfig: achieve={} host={} user={} db={} port={}"
@@ -61,7 +80,12 @@ struct DBPoolConfig {
         if (!f.is_open()) { LOG_DATABASE_ERROR("Failed to open config file: {}", filename); return false; }
         nlohmann::json j; f >> j;
         if (j.is_discarded()) { LOG_DATABASE_ERROR("Failed to parse config file: {}", filename); return false; }
+        return loadFromJson(j, filename);
+    }
 
+    // A caller with a parsed leaf can reuse these defaults and path semantics
+    // without opening the file again. filename is the original leaf location.
+    bool loadFromJson(const nlohmann::json& j, const std::string& filename) {
         achieve          = j.value("achieve", achieve);
         host             = j.value("host", host);
         user             = j.value("user", user);

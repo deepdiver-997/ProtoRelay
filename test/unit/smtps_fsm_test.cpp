@@ -7,7 +7,7 @@
 #include "mail_system/back/mailServer/fsm/smtps/traditional_smtps_fsm.tpp"
 #include "mail_system/back/mailServer/session/smtps_session.tpp"
 #include "framework/session_base.tpp"
-#include "framework/server_config.h"
+#include "mail_system/back/server_config.h"
 #include "framework/thread_pool/io_thread_pool.h"
 #include "framework/thread_pool/worker_thread_pool.h"
 #include "mail_system/back/persist_storage/persistent_queue.h"
@@ -42,7 +42,8 @@ namespace pq = persist_storage;
 // 读取持久化队列；若 server 不是真正的 SmtpsServer，该向下转型是未定义行为，
 // 会在构造时读越界垃圾指针（曾导致间歇性 SIGBUS/SIGSEGV）。
 struct TestServer : SmtpsServer {
-    TestServer(const ServerConfig& c,
+    using SmtpsServer::publish_typed_config;
+    TestServer(const SmtpConfig& c,
                std::shared_ptr<pr::ThreadPoolBase> io,
                std::shared_ptr<pr::ThreadPoolBase> w,
                std::shared_ptr<router::IShardRouter> r)
@@ -57,7 +58,7 @@ struct FsmTestFixture {
     std::shared_ptr<pq::PersistentQueue> persist_q;
     std::shared_ptr<TestServer> server;
     std::shared_ptr<TraditionalSmtpsFsm<MockConnection>> fsm;
-    ServerConfig cfg;
+    SmtpConfig cfg;
 
     FsmTestFixture() {
         Logger::get_instance().init("smtps_fsm_test.log", 0, 1, pr::LogLevel::debug, false, true);
@@ -89,8 +90,6 @@ struct FsmTestFixture {
         cfg.use_database       = false;
         cfg.inbound_ack_mode   = InboundAckMode::AFTER_ENQUEUE;
         cfg.system_domain      = "test.local";
-        cfg.mail_storage_path  = test_support::temp_path("smtps_fsm_test_mail");
-        cfg.attachment_storage_path = test_support::temp_path("smtps_fsm_test_att");
         cfg.storage.local.mail_path       = test_support::temp_path("smtps_fsm_test_mail");
         cfg.storage.local.attachment_path = test_support::temp_path("smtps_fsm_test_att");
 
@@ -173,7 +172,7 @@ struct FsmTestFixture {
             server.get(), std::move(conn_u),
             fsm);
 
-        ListenerConfig lc;
+        SmtpListenerConfig lc;
         lc.type       = ListenerType::TCP;
         lc.port       = 25;
         lc.auth_policy = auth_policy;
@@ -638,13 +637,13 @@ TEST(rcpt_trusted_networks_malformed_entries_skipped) {
         for (size_t pos = 0; (pos = s.find(sub, pos)) != std::string::npos; pos += sub.size()) ++n;
         return n;
     };
-    auto base = std::atomic_load(&fx.server->m_config);
+    auto base = fx.server->typed_config_snapshot();
 
     // 只有坏条目：外部收件人必须仍被拒 → 没有任何条目被误解析成信任
     {
-        ServerConfig c = *base;
+        SmtpConfig c = *base;
         c.trusted_relay_networks = {"10.0.0.0/", "192.168.0.0/x", "garbage", "10.0.0.0/99", "/8"};
-        std::atomic_store(&fx.server->m_config, std::make_shared<ServerConfig>(c));
+        fx.server->publish_typed_config(std::make_shared<SmtpConfig>(c));
 
         auto h = fx.make_session(
             "EHLO test\r\n"
@@ -657,9 +656,9 @@ TEST(rcpt_trusted_networks_malformed_entries_skipped) {
 
     // 坏条目后面跟一个覆盖 127.0.0.1（mock 客户端 IP）的好条目：必须放行 → 两个 250 Ok、无 550
     {
-        ServerConfig c = *base;
+        SmtpConfig c = *base;
         c.trusted_relay_networks = {"10.0.0.0/", "garbage", "127.0.0.0/8"};
-        std::atomic_store(&fx.server->m_config, std::make_shared<ServerConfig>(c));
+        fx.server->publish_typed_config(std::make_shared<SmtpConfig>(c));
 
         auto h = fx.make_session(
             "EHLO test\r\n"
@@ -671,7 +670,7 @@ TEST(rcpt_trusted_networks_malformed_entries_skipped) {
         assert(count(w, "250 Ok") == 2);   // MAIL FROM + RCPT TO（信任中继放行）
     }
 
-    std::atomic_store(&fx.server->m_config, base);   // 还原，后续用例共用 fixture
+    fx.server->publish_typed_config(base);   // 还原，后续用例共用 fixture
     std::cout << "  [PASS] rcpt_trusted_networks_malformed_entries_skipped" << std::endl;
 }
 
@@ -902,7 +901,7 @@ TEST(starttls) {
         fx.server.get(), std::move(conn_u),
         fx.fsm);
 
-    ListenerConfig lc;
+    SmtpListenerConfig lc;
     lc.auth_policy = InboundAuthPolicy::OFF;
     session->set_listener_config(lc);
     session->set_current_state(static_cast<int>(SmtpsState::INIT));
@@ -996,13 +995,13 @@ TEST(multiple_transactions) {
     assert(wait_until([&] { return fx.persist_q->inflight_count() == 0; }));
     auto receiver = std::make_shared<RecordingRepository>();
     fx.persist_q->set_persistence_repository(receiver);
-    auto saved_config = std::atomic_load(&fx.server->m_config);
-    auto cfg = std::make_shared<ServerConfig>(*saved_config);
+    auto saved_config = fx.server->typed_config_snapshot();
+    auto cfg = std::make_shared<SmtpConfig>(*saved_config);
     cfg->perf_mode = false;
     cfg->inbound_ack_mode = InboundAckMode::AFTER_PERSIST;
     cfg->inbound_spf_mode = cfg->inbound_dkim_mode = "off";
     cfg->inbound_dmarc_mode = "on";
-    std::atomic_store(&fx.server->m_config, cfg);
+    fx.server->publish_typed_config(cfg);
     auto previous_dns = std::exchange(fx.server->m_dnsResolver, std::make_shared<test::MockDnsResolver>());
     auto dns = std::static_pointer_cast<test::MockDnsResolver>(fx.server->m_dnsResolver);
     dns->set_mode(test::MockDnsResolver::Mode::Manual);
@@ -1043,7 +1042,7 @@ TEST(multiple_transactions) {
     assert(wait_until([&] { return fx.persist_q->inflight_count() == 0; }));
     fx.persist_q->set_persistence_repository(repository::make_sql_persistence_repository(fx.router));
     fx.server->m_dnsResolver = std::move(previous_dns);
-    std::atomic_store(&fx.server->m_config, saved_config);
+    fx.server->publish_typed_config(saved_config);
     std::cout << "  [PASS] multiple_transactions (two independent metadata and DMARC results)" << std::endl;
 }
 
@@ -1193,10 +1192,10 @@ TEST(local_sender_mail_from_rejected) {
 TEST(local_sender_trusted_relay_exempt) {
     // trusted_relay_networks 命中客户端 IP（mock=127.0.0.1）→ 本域信封发件人放行
     // （边缘 MTA 收主站出站邮件的豁免路径）
-    auto base = std::atomic_load(&fx.server->m_config);
-    ServerConfig c = *base;
+    auto base = fx.server->typed_config_snapshot();
+    SmtpConfig c = *base;
     c.trusted_relay_networks = {"127.0.0.0/8"};
-    std::atomic_store(&fx.server->m_config, std::make_shared<ServerConfig>(c));
+    fx.server->publish_typed_config(std::make_shared<SmtpConfig>(c));
 
     auto h = fx.make_session(
         "EHLO test\r\n"
@@ -1205,7 +1204,7 @@ TEST(local_sender_trusted_relay_exempt) {
     fx.start(h);
     assert(wait_for_response(h, "250 Ok"));
 
-    std::atomic_store(&fx.server->m_config, base);   // 还原，后续用例共用 fixture
+    fx.server->publish_typed_config(base);   // 还原，后续用例共用 fixture
     std::cout << "  [PASS] local_sender_trusted_relay_exempt" << std::endl;
 }
 
@@ -1286,11 +1285,11 @@ TEST(auth_from_match_accepted_at_data_end) {
 
 TEST(policy_toggle_restores_old_behavior) {
     // 两个开关置 false → 恢复旧行为：未认证非受信的本域信封/From 头均照旧入队
-    auto base = std::atomic_load(&fx.server->m_config);
-    ServerConfig c = *base;
+    auto base = fx.server->typed_config_snapshot();
+    SmtpConfig c = *base;
     c.reject_unauthenticated_local_sender = false;
     c.enforce_authenticated_from_match = false;
-    std::atomic_store(&fx.server->m_config, std::make_shared<ServerConfig>(c));
+    fx.server->publish_typed_config(std::make_shared<SmtpConfig>(c));
 
     // 规则 1 关：本域信封发件人放行
     auto h = fx.make_session(
@@ -1317,7 +1316,7 @@ TEST(policy_toggle_restores_old_behavior) {
     assert(wait_for_response(h2, "250 OK"));
     assert(fx.server->mails_accepted_total_.load() == mails_accepted_before + 1);
 
-    std::atomic_store(&fx.server->m_config, base);   // 还原，后续用例共用 fixture
+    fx.server->publish_typed_config(base);   // 还原，后续用例共用 fixture
     std::cout << "  [PASS] policy_toggle_restores_old_behavior" << std::endl;
 }
 

@@ -60,7 +60,7 @@ struct Pop3Server::LockSweeper : std::enable_shared_from_this<LockSweeper> {
     }
 };
 
-Pop3Server::Pop3Server(const ServerConfig& config,
+Pop3Server::Pop3Server(const Pop3Config& config,
      std::shared_ptr<pr::ThreadPoolBase> ioThreadPool,
       std::shared_ptr<pr::ThreadPoolBase> workerThreadPool,
        std::shared_ptr<router::IShardRouter> shardRouter)
@@ -79,7 +79,7 @@ Pop3Server::~Pop3Server() {
 }
 
 void Pop3Server::start() {
-    pr::TcpServerBase<Pop3Session<pr::TcpConnection>, Pop3Session<pr::SslConnection>, MailServerBase>::start();
+    pr::TcpServerBase<Pop3Session<pr::TcpConnection>, Pop3Session<pr::SslConnection>, TypedMailServerBase<Pop3Config>>::start();
     start_lock_sweeper();
 }
 
@@ -87,7 +87,7 @@ void Pop3Server::stop(pr::ServerState state) {
     // Mark stopped immediately; cancel on the owning executor. A queued expiry
     // cannot access a destroyed server or start another maintenance task.
     if (auto sweeper = std::move(m_lock_sweeper)) sweeper->stop();
-    pr::TcpServerBase<Pop3Session<pr::TcpConnection>, Pop3Session<pr::SslConnection>, MailServerBase>::stop(state);
+    pr::TcpServerBase<Pop3Session<pr::TcpConnection>, Pop3Session<pr::SslConnection>, TypedMailServerBase<Pop3Config>>::stop(state);
 }
 
 void Pop3Server::start_lock_sweeper() {
@@ -119,7 +119,7 @@ std::shared_ptr<Pop3Session<pr::SslConnection>> Pop3Server::make_ssl_session(
 }
 
 bool Pop3Server::should_reject_connection(std::string& reason, const std::string&) const {
-    auto cfg = std::atomic_load(&m_config);
+    auto cfg = typed_config_snapshot();
     if (cfg->maxConnections > 0 &&
         active_connections_.load(std::memory_order_relaxed) >= cfg->maxConnections) {
         reason = "max connections reached";

@@ -18,14 +18,20 @@ std::shared_ptr<net::IExecutor> ServerBase::get_executor() const {
 ServerBase::ServerBase(const Config& config,
                        std::shared_ptr<ThreadPoolBase> ioThreadPool,
                        std::shared_ptr<ThreadPoolBase> workerThreadPool)
+    : ServerBase(ApplicationConfig{}, config, std::move(ioThreadPool), std::move(workerThreadPool)) {
+    framework_config_ = std::make_shared<const Config>(config);
+}
+
+ServerBase::ServerBase(ApplicationConfig, const Config& config,
+                       std::shared_ptr<ThreadPoolBase> ioThreadPool,
+                       std::shared_ptr<ThreadPoolBase> workerThreadPool)
     : m_ioThreadPool(std::move(ioThreadPool)),
-      m_workerThreadPool(std::move(workerThreadPool)),
-      framework_config_(std::make_shared<Config>(config)) {
+      m_workerThreadPool(std::move(workerThreadPool)) {
     if (!m_ioThreadPool || !m_workerThreadPool)
         throw std::invalid_argument("ServerBase: IO and worker runtimes are required");
     if (!m_ioThreadPool->is_running() || !m_workerThreadPool->is_running())
         throw std::invalid_argument("ServerBase: thread pools must be started before construction");
-    apply_intrusion_config();
+    apply_intrusion_config(config);
     LOG_SERVER_INFO("Server initialized with {} listener(s)", config.listeners.size());
     m_state = ServerState::Paused;
 }
@@ -67,8 +73,8 @@ void ServerBase::start_metrics_server() {
             std::move(provider),
             cfg->metrics_port, cfg->metrics_bind_address,
             [this]() -> std::string {
-                if (m_configFilePath.empty()) return "config file path not set";
-                return reload_config(m_configFilePath) ? "OK" : "reload failed";
+                if (config_file_path().empty()) return "config file path not set";
+                return reload_config() ? "OK" : "reload failed";
             },
             [this]() { refresh_metrics(); });
         m_metricsServer->start();
@@ -136,30 +142,50 @@ bool ServerBase::validate_reload_structure(const Config& replacement) const {
     return true;
 }
 
+void ServerBase::set_config_file_path(std::string path) {
+    std::lock_guard lock(config_reload_mutex_);
+    config_file_path_.swap(path);
+}
+
+std::string ServerBase::config_file_path() const {
+    std::lock_guard lock(config_reload_mutex_);
+    return config_file_path_;
+}
+
+bool ServerBase::reload_config() {
+    std::lock_guard lock(config_reload_mutex_);
+    return !config_file_path_.empty() && reload_config_locked(config_file_path_);
+}
+
 bool ServerBase::reload_config(const std::string& json_file) {
-    m_configFilePath = json_file;
-    Config replacement = *config_snapshot();
-    if (!replacement.loadFromFile(json_file) || !validate_reload_structure(replacement)) return false;
-    std::atomic_store(&framework_config_, std::make_shared<Config>(std::move(replacement)));
-    Logger::get_instance().set_level(Logger::string_to_level(config_snapshot()->log_level));
-    apply_intrusion_config();
-    LOG_SERVER_INFO("Config reloaded: log_level={}", config_snapshot()->log_level);
+    std::lock_guard lock(config_reload_mutex_);
+    auto path = json_file;
+    if (!reload_config_locked(path)) return false;
+    config_file_path_.swap(path);
     return true;
 }
 
-void ServerBase::apply_intrusion_config() {
-    auto cfg = config_snapshot();
+bool ServerBase::reload_config_locked(const std::string& json_file) {
+    Config replacement = *config_snapshot();
+    if (!replacement.loadFromFile(json_file) || !validate_reload_structure(replacement)) return false;
+    auto snapshot = std::make_shared<const Config>(std::move(replacement));
+    apply_intrusion_config(*snapshot);
+    Logger::get_instance().set_level(Logger::string_to_level(snapshot->log_level));
+    std::atomic_store(&framework_config_, snapshot);
+    LOG_SERVER_INFO("Config reloaded: log_level={}", snapshot->log_level);
+    return true;
+}
+
+void ServerBase::apply_intrusion_config() { apply_intrusion_config(*config_snapshot()); }
+
+void ServerBase::apply_intrusion_config(const Config& config) {
+    const auto* cfg = &config;
     auto& d = m_intrusionDetector;
-    d.set_enabled(cfg->intrusion_detection_enabled);
-    d.set_ban_threshold(cfg->intrusion_ban_threshold);
-    d.set_fail_window_sec(cfg->intrusion_fail_window_sec);
-    d.set_ban_duration_sec(cfg->intrusion_ban_duration_sec);
-    d.set_persist_interval(cfg->intrusion_persist_interval_sec);
-    d.set_persist_dirty_threshold(cfg->intrusion_persist_dirty_threshold);
-    d.set_max_records(static_cast<size_t>(cfg->intrusion_max_records));
-    d.set_whitelist(cfg->ip_whitelist);
-    if (!cfg->ip_blacklist_file.empty()) d.set_blacklist_file(cfg->ip_blacklist_file);
-    d.set_data_file(cfg->intrusion_data_file);
+    d.apply({cfg->intrusion_detection_enabled,
+             static_cast<size_t>(cfg->intrusion_max_records), cfg->intrusion_ban_threshold,
+             cfg->intrusion_fail_window_sec, cfg->intrusion_ban_duration_sec,
+             cfg->intrusion_persist_interval_sec, cfg->intrusion_persist_dirty_threshold,
+             cfg->ip_whitelist, cfg->ip_blacklist_file, cfg->intrusion_data_file});
     // 封禁记录跨重启：仅首次应用时从 data_file 恢复，热重载不覆盖内存态
     if (!m_intrusion_restored) {
         d.restore();

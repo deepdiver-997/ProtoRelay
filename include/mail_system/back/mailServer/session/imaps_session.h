@@ -22,9 +22,9 @@ namespace mail_system {
 template <typename ConnectionType>
 class ImapsSession : public pr::SessionBase<ConnectionType> {
 public:
-    MailServerBase* get_server() const { return static_cast<MailServerBase*>(this->m_server); }
+    TypedMailServerBase<ImapConfig>* get_server() const { return static_cast<TypedMailServerBase<ImapConfig>*>(this->m_server); }
     ImapsSession(
-        MailServerBase* server,
+        TypedMailServerBase<ImapConfig>* server,
         std::unique_ptr<ConnectionType> connection,
         std::shared_ptr<TraditionalImapsFsm<ConnectionType>> fsm);
 

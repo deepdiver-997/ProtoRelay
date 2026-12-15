@@ -2,65 +2,73 @@
 #define MAIL_SYSTEM_STORAGE_CONFIG_H
 
 #include "framework/storage/local_storage_runtime.h"
+#include "mail_system/back/config_json.h"
 #include "mail_system/back/storage/routed_mail_body_locator.h"
-#include <algorithm>
-#include <cstddef>
-#include <cstdint>
-#include <initializer_list>
-#include <limits>
 #include <optional>
-#include <stdexcept>
-#include <string>
-#include <string_view>
+#include <tuple>
 #include <unordered_set>
 #include <utility>
-#include <vector>
-#include <nlohmann/json.hpp>
 
-namespace mail_system {
-namespace storage {
+namespace mail_system::storage {
 
-// === 各后端的专属配置 ===
 struct LocalStorageConfig {
     std::string mail_path;
     std::string attachment_path;
-    // Startup-only, shared by the main local provider and all local shards.
+    // Shared by the main local provider and all local shards, including IMAP APPEND.
     pr::LocalStorageRuntimeConfig runtime_config;
+
+    bool operator==(const LocalStorageConfig& other) const noexcept {
+        return mail_path == other.mail_path && attachment_path == other.attachment_path &&
+               runtime_config == other.runtime_config;
+    }
 };
 
-struct LocalSegmentExperimentConfig {
+struct LocalSegmentReaderConfig {
     std::string root;
-    bool write_smtp = false;
-    std::size_t max_batch_records = 16;
-    std::uint64_t max_segment_bytes = 64ULL * 1024 * 1024;
-    std::size_t batch_wait_ms = 2;
-
-    bool operator!=(const LocalSegmentExperimentConfig& other) const noexcept {
-        return root != other.root || write_smtp != other.write_smtp ||
-               max_batch_records != other.max_batch_records || max_segment_bytes != other.max_segment_bytes ||
-               batch_wait_ms != other.batch_wait_ms;
-    }
+    bool operator==(const LocalSegmentReaderConfig& other) const noexcept { return root == other.root; }
 };
 
 struct S3StorageConfig {
     std::string endpoint = "http://127.0.0.1:9000";
-    std::string bucket   = "protorelay";
+    std::string bucket = "protorelay";
     std::string access_key = "minioadmin";
     std::string secret_key = "minioadmin";
-    std::string region     = "us-east-1";
-    uint32_t timeout_ms    = 5000;
-    bool use_path_style    = true;
-    // 流式写入的整对象内存缓冲上限（open_write 攒到 commit 一次上传）。
+    std::string region = "us-east-1";
+    uint32_t timeout_ms = 5000;
+    bool use_path_style = true;
+    // Applies to common provider writes as well as reads of routed split mail.
     uint64_t max_write_buffer_bytes = 64ull * 1024 * 1024;
-    bool split_smtp_attachments = false;
-    std::size_t split_upload_concurrency = 4;
 
     bool operator==(const S3StorageConfig& other) const noexcept {
-        return endpoint == other.endpoint && bucket == other.bucket && access_key == other.access_key &&
-               secret_key == other.secret_key && region == other.region && timeout_ms == other.timeout_ms &&
-               use_path_style == other.use_path_style && max_write_buffer_bytes == other.max_write_buffer_bytes &&
-               split_smtp_attachments == other.split_smtp_attachments &&
-               split_upload_concurrency == other.split_upload_concurrency;
+        return std::tie(endpoint, bucket, access_key, secret_key, region, timeout_ms,
+                        use_path_style, max_write_buffer_bytes) ==
+               std::tie(other.endpoint, other.bucket, other.access_key, other.secret_key, other.region,
+                        other.timeout_ms, other.use_path_style, other.max_write_buffer_bytes);
+    }
+
+    static S3StorageConfig from_json(const config_json::Json& json, const std::string& path, bool routed) {
+        using namespace config_json;
+        fields(json, path, {"endpoint", "bucket", "access_key", "secret_key", "region", "timeout_ms",
+                            "use_path_style", "max_write_buffer_bytes"});
+        S3StorageConfig s3;
+        if (routed) {
+            s3.endpoint = nonempty(json, "endpoint", path);
+            s3.bucket = nonempty(json, "bucket", path);
+            s3.access_key = nonempty(json, "access_key", path);
+            s3.secret_key = nonempty(json, "secret_key", path);
+            bounded(json, "timeout_ms", path, s3.timeout_ms, 1, 120000);
+            bounded(json, "max_write_buffer_bytes", path, s3.max_write_buffer_bytes, 1, 1ULL << 30);
+        } else {
+            read(json, "endpoint", path, s3.endpoint);
+            read(json, "bucket", path, s3.bucket);
+            read(json, "access_key", path, s3.access_key);
+            read(json, "secret_key", path, s3.secret_key);
+            read(json, "timeout_ms", path, s3.timeout_ms);
+            read(json, "max_write_buffer_bytes", path, s3.max_write_buffer_bytes);
+        }
+        read(json, "region", path, s3.region);
+        read(json, "use_path_style", path, s3.use_path_style);
+        return s3;
     }
 };
 
@@ -68,90 +76,67 @@ struct BodySourceConfig {
     std::string id;
     MailBodySourceKind kind = MailBodySourceKind::local_file;
     std::string root;
-    LocalSegmentExperimentConfig local_segment;
     S3StorageConfig s3;
 
     bool operator==(const BodySourceConfig& other) const noexcept {
-        return id == other.id && kind == other.kind && root == other.root &&
-               !(local_segment != other.local_segment) && s3 == other.s3;
+        return id == other.id && kind == other.kind && root == other.root && s3 == other.s3;
     }
 };
 
 struct BodyRoutingConfig {
     std::vector<BodySourceConfig> sources;
-    std::string smtp_write_source;  // Empty means legacy SMTP writes.
 
-    bool operator==(const BodyRoutingConfig& other) const {
-        return sources == other.sources && smtp_write_source == other.smtp_write_source;
-    }
+    bool operator==(const BodyRoutingConfig& other) const { return sources == other.sources; }
     bool operator!=(const BodyRoutingConfig& other) const { return !(*this == other); }
 
     void validate() const {
-        if (sources.empty())
-            throw std::invalid_argument("storage.body_routing.sources must not be empty");
+        using namespace config_json;
+        const std::string path = "storage.body_routing.sources";
+        if (sources.empty()) fail(path, "must not be empty");
         std::unordered_set<std::string> ids;
-        for (const auto& source : sources) {
+        for (size_t i = 0; i < sources.size(); ++i) {
+            const auto& source = sources[i];
+            const auto entry = index(path, i);
             if (!valid_mail_body_store_id(source.id) || !ids.insert(source.id).second)
-                throw std::invalid_argument("storage.body_routing source IDs must be valid and unique");
+                fail(entry + ".id", "source IDs must be valid and unique");
             switch (source.kind) {
             case MailBodySourceKind::local_segment:
-                if (!source.local_segment.max_batch_records || source.local_segment.max_batch_records > 128 ||
-                    !source.local_segment.max_segment_bytes || source.local_segment.max_segment_bytes > (1ULL << 30) ||
-                    !source.local_segment.batch_wait_ms || source.local_segment.batch_wait_ms > 100)
-                    throw std::invalid_argument("invalid storage.body_routing local_segment limits");
-                [[fallthrough]];
             case MailBodySourceKind::local_file:
                 if (source.root.empty() || source.root.front() != '/' || source.root.find('\0') != std::string::npos)
-                    throw std::invalid_argument("storage.body_routing source root must resolve to an absolute directory");
+                    fail(entry + ".root", "must resolve to an absolute directory");
                 break;
             case MailBodySourceKind::s3_split:
-                validate_s3(source.s3);
+                validate_s3(source.s3, entry + ".s3");
                 break;
             default:
-                throw std::invalid_argument("invalid storage.body_routing source kind");
+                fail(entry + ".kind", "invalid source kind");
             }
         }
-        if (!smtp_write_source.empty() && !ids.count(smtp_write_source))
-            throw std::invalid_argument("storage.body_routing.smtp_write_source must name a configured source");
     }
 
-    static BodyRoutingConfig from_json(const nlohmann::json& json, const std::string& base_dir) {
-        require_fields(json, {"sources", "smtp_write_source"});
-        if (!json.contains("sources") || !json.at("sources").is_array())
-            throw std::invalid_argument("storage.body_routing.sources must be an array");
+    static BodyRoutingConfig from_json(const config_json::Json& json, const std::string& base_dir) {
+        using namespace config_json;
+        const std::string path = "storage.body_routing";
+        fields(json, path, {"sources"});
+        const auto& entries = array(require(json, "sources", path), path + ".sources");
         BodyRoutingConfig config;
-        if (json.contains("smtp_write_source"))
-            config.smtp_write_source = required_string(json, "smtp_write_source");
-
-        for (const auto& entry : json.at("sources")) {
-            if (!entry.is_object())
-                throw std::invalid_argument("storage.body_routing source must be an object");
+        for (size_t i = 0; i < entries.size(); ++i) {
+            const auto& entry = entries[i];
+            const auto source_path = index(path + ".sources", i);
+            if (!entry.is_object()) fail(source_path, "expected object");
             BodySourceConfig source;
-            source.id = required_string(entry, "id");
-            const auto kind = required_string(entry, "kind");
-            if (kind == "local_file") {
-                require_fields(entry, {"id", "kind", "root"});
-                source.kind = MailBodySourceKind::local_file;
-            } else if (kind == "local_segment") {
-                require_fields(entry, {"id", "kind", "root", "max_batch_records", "max_segment_bytes", "batch_wait_ms"});
-                source.kind = MailBodySourceKind::local_segment;
-                auto& segment = source.local_segment;
-                segment.max_batch_records = positive_limit(entry, "max_batch_records", segment.max_batch_records, 128);
-                segment.max_segment_bytes = positive_limit(entry, "max_segment_bytes", segment.max_segment_bytes, 1ULL << 30);
-                segment.batch_wait_ms = positive_limit(entry, "batch_wait_ms", segment.batch_wait_ms, 100);
+            source.id = nonempty(entry, "id", source_path);
+            const auto kind = nonempty(entry, "kind", source_path);
+            if (kind == "local_file" || kind == "local_segment") {
+                fields(entry, source_path, {"id", "kind", "root"});
+                source.kind = kind == "local_file" ? MailBodySourceKind::local_file : MailBodySourceKind::local_segment;
+                source.root = resolve(base_dir, nonempty(entry, "root", source_path), source_path + ".root");
             } else if (kind == "s3_split") {
-                require_fields(entry, {"id", "kind", "s3"});
+                fields(entry, source_path, {"id", "kind", "s3"});
                 source.kind = MailBodySourceKind::s3_split;
-                if (!entry.contains("s3"))
-                    throw std::invalid_argument("storage.body_routing s3_split source requires s3 options");
-                source.s3 = parse_s3(entry.at("s3"));
+                source.s3 = S3StorageConfig::from_json(require(entry, "s3", source_path), source_path + ".s3", true);
             } else {
-                throw std::invalid_argument("invalid storage.body_routing source kind");
-            }
-            if (source.kind != MailBodySourceKind::s3_split) {
-                source.root = required_string(entry, "root");
-                if (source.root.front() != '/' && !base_dir.empty())
-                    source.root = base_dir + "/" + source.root;
+                fail(source_path + ".kind", "invalid source kind");
             }
             config.sources.push_back(std::move(source));
         }
@@ -160,55 +145,7 @@ struct BodyRoutingConfig {
     }
 
 private:
-    // Report only known field names; neither keys nor values from untrusted
-    // config (notably S3 credentials) belong in startup/reload errors.
-    static void require_fields(const nlohmann::json& json, std::initializer_list<std::string_view> allowed) {
-        if (!json.is_object())
-            throw std::invalid_argument("storage.body_routing configuration must be an object");
-        for (auto it = json.begin(); it != json.end(); ++it) {
-            if (std::find(allowed.begin(), allowed.end(), std::string_view(it.key())) == allowed.end())
-                throw std::invalid_argument("unknown storage.body_routing option");
-        }
-    }
-
-    static std::string required_string(const nlohmann::json& json, const char* field) {
-        const auto it = json.find(field);
-        if (it == json.end() || !it->is_string() || it->get_ref<const std::string&>().empty())
-            throw std::invalid_argument(std::string("invalid or missing storage.body_routing option: ") + field);
-        return it->get<std::string>();
-    }
-
-    static std::uint64_t positive_limit(const nlohmann::json& json, const char* field,
-                                        std::uint64_t fallback, std::uint64_t max) {
-        const auto it = json.find(field);
-        if (it == json.end()) return fallback;
-        if (!it->is_number_integer() || (!it->is_number_unsigned() && it->get<std::int64_t>() < 1) ||
-            it->get<std::uint64_t>() < 1 || it->get<std::uint64_t>() > max)
-            throw std::invalid_argument(std::string("invalid storage.body_routing option: ") + field);
-        return it->get<std::uint64_t>();
-    }
-
-    static S3StorageConfig parse_s3(const nlohmann::json& json) {
-        require_fields(json, {"endpoint", "bucket", "access_key", "secret_key", "region", "timeout_ms",
-                              "use_path_style", "max_write_buffer_bytes", "split_upload_concurrency"});
-        S3StorageConfig s3;
-        s3.endpoint = required_string(json, "endpoint");
-        s3.bucket = required_string(json, "bucket");
-        s3.access_key = required_string(json, "access_key");
-        s3.secret_key = required_string(json, "secret_key");
-        if (json.contains("region")) s3.region = required_string(json, "region");
-        if (json.contains("use_path_style")) {
-            const auto& value = json.at("use_path_style");
-            if (!value.is_boolean()) throw std::invalid_argument("invalid storage.body_routing s3.use_path_style");
-            s3.use_path_style = value.get<bool>();
-        }
-        s3.timeout_ms = static_cast<std::uint32_t>(positive_limit(json, "timeout_ms", s3.timeout_ms, 120000));
-        s3.max_write_buffer_bytes = positive_limit(json, "max_write_buffer_bytes", s3.max_write_buffer_bytes, 1ULL << 30);
-        s3.split_upload_concurrency = positive_limit(json, "split_upload_concurrency", s3.split_upload_concurrency, 32);
-        return s3;
-    }
-
-    static void validate_s3(const S3StorageConfig& s3) {
+    static void validate_s3(const S3StorageConfig& s3, const std::string& path) {
         const auto printable = [](std::string_view value) {
             return !value.empty() && std::all_of(value.begin(), value.end(), [](unsigned char c) {
                 return c > 0x20 && c < 0x7f;
@@ -221,171 +158,248 @@ private:
         const auto slash = endpoint.find('/');
         const auto host = endpoint.substr(0, slash);
         if (!printable(endpoint) || host.empty() || endpoint.find_first_of("@?#\\%") != std::string_view::npos ||
-            (slash != std::string_view::npos && endpoint.find_first_not_of('/', slash) != std::string_view::npos) ||
-            s3.bucket.size() < 3 || s3.bucket.size() > 63 ||
-            s3.bucket.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-") != std::string::npos ||
-            !printable(s3.access_key) || s3.access_key.find_first_of("/,") != std::string::npos ||
-            !printable(s3.secret_key) || !printable(s3.region) ||
-            s3.region.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string::npos ||
-            !s3.timeout_ms || s3.timeout_ms > 120000 ||
-            !s3.max_write_buffer_bytes || s3.max_write_buffer_bytes > (1ULL << 30) ||
-            !s3.split_upload_concurrency || s3.split_upload_concurrency > 32)
-            throw std::invalid_argument("invalid storage.body_routing s3 options");
+            (slash != std::string_view::npos && endpoint.find_first_not_of('/', slash) != std::string_view::npos))
+            config_json::fail(path + ".endpoint", "invalid S3 endpoint");
+        if (s3.bucket.size() < 3 || s3.bucket.size() > 63 ||
+            s3.bucket.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789.-") != std::string::npos)
+            config_json::fail(path + ".bucket", "invalid S3 bucket");
+        if (!printable(s3.access_key) || s3.access_key.find_first_of("/,") != std::string::npos)
+            config_json::fail(path + ".access_key", "invalid S3 access key");
+        if (!printable(s3.secret_key)) config_json::fail(path + ".secret_key", "invalid S3 secret key");
+        if (!printable(s3.region) || s3.region.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string::npos)
+            config_json::fail(path + ".region", "invalid S3 region");
+        if (!s3.timeout_ms || s3.timeout_ms > 120000) config_json::fail(path + ".timeout_ms", "integer out of range");
+        if (!s3.max_write_buffer_bytes || s3.max_write_buffer_bytes > (1ULL << 30))
+            config_json::fail(path + ".max_write_buffer_bytes", "integer out of range");
     }
 };
 
 struct HdfsStorageConfig {
-    std::string endpoint    = "http://127.0.0.1:9870";
-    std::string base_path   = "/mail-system";
-    std::string user        = "hdfs";
-    uint32_t timeout_ms     = 5000;
-    size_t replication      = 1;
-    // 同 S3StorageConfig::max_write_buffer_bytes。
+    std::string endpoint = "http://127.0.0.1:9870";
+    std::string base_path = "/mail-system";
+    std::string user = "hdfs";
+    uint32_t timeout_ms = 5000;
+    size_t replication = 1;
     uint64_t max_write_buffer_bytes = 64ull * 1024 * 1024;
+
+    bool operator==(const HdfsStorageConfig& other) const noexcept {
+        return std::tie(endpoint, base_path, user, timeout_ms, replication, max_write_buffer_bytes) ==
+               std::tie(other.endpoint, other.base_path, other.user, other.timeout_ms, other.replication,
+                        other.max_write_buffer_bytes);
+    }
 };
 
 struct DistributedStorageConfig {
     std::vector<std::string> roots;
     size_t replica_count = 1;
+
+    bool operator==(const DistributedStorageConfig& other) const {
+        return roots == other.roots && replica_count == other.replica_count;
+    }
 };
 
-// === 统一存储配置 ===
 enum class StorageProviderType { Local, Null, S3, HdfsWeb, Distributed };
 
 inline StorageProviderType provider_type_from_string(const std::string& s) {
     if (s == "distributed") return StorageProviderType::Distributed;
-    if (s == "hdfs_web")    return StorageProviderType::HdfsWeb;
-    if (s == "null")        return StorageProviderType::Null;
-    if (s == "s3")          return StorageProviderType::S3;
+    if (s == "hdfs_web") return StorageProviderType::HdfsWeb;
+    if (s == "null") return StorageProviderType::Null;
+    if (s == "s3") return StorageProviderType::S3;
     return StorageProviderType::Local;
 }
 
 struct StorageConfig {
-    std::string provider = "local";  // "local" | "null" | "s3" | "hdfs_web" | "distributed"
-
+    std::string provider = "local";
     LocalStorageConfig local;
-    LocalSegmentExperimentConfig local_segment;
+    LocalSegmentReaderConfig local_segment;
     S3StorageConfig s3;
     HdfsStorageConfig hdfs;
     DistributedStorageConfig distributed;
     std::optional<BodyRoutingConfig> body_routing;
 
-    static StorageConfig from_json(const nlohmann::json& j, const std::string& base_dir = "") {
+    bool operator==(const StorageConfig& other) const {
+        return std::tie(provider, local, local_segment, s3, hdfs, distributed, body_routing) ==
+               std::tie(other.provider, other.local, other.local_segment, other.s3, other.hdfs,
+                        other.distributed, other.body_routing);
+    }
+    bool operator!=(const StorageConfig& other) const { return !(*this == other); }
+
+    static StorageConfig from_json(const config_json::Json& json, const std::string& base_dir = "") {
+        using namespace config_json;
+        const std::string path = "storage";
+        fields(json, path, {"provider", "local", "local_segment", "s3", "hdfs", "distributed", "body_routing"});
         StorageConfig cfg;
-        cfg.provider = j.value("provider", cfg.provider);
+        read(json, "provider", path, cfg.provider);
+        if (cfg.provider != "local" && cfg.provider != "null" && cfg.provider != "s3" &&
+            cfg.provider != "hdfs_web" && cfg.provider != "distributed")
+            fail("storage.provider", "invalid provider");
 
-        auto resolve = [&](const std::string& path) {
-            if (path.empty() || path[0] == '/' || base_dir.empty()) return path;
-            return base_dir + "/" + path;
-        };
-
-        if (j.contains("local")) {
-            auto& l = j["local"];
-            cfg.local.mail_path       = resolve(l.value("mail_path", ""));
-            cfg.local.attachment_path = resolve(l.value("attachment_path", ""));
+        if (json.contains("local")) {
+            const auto& l = json.at("local");
+            const std::string p = "storage.local";
+            fields(l, p, {"mail_path", "attachment_path", "commit_mode", "commit_threads",
+                          "max_pending_commits", "max_pending_commit_bytes"});
+            read(l, "mail_path", p, cfg.local.mail_path);
+            read(l, "attachment_path", p, cfg.local.attachment_path);
+            cfg.local.mail_path = resolve(base_dir, cfg.local.mail_path, p + ".mail_path");
+            cfg.local.attachment_path = resolve(base_dir, cfg.local.attachment_path, p + ".attachment_path");
             auto& runtime = cfg.local.runtime_config;
-            const auto mode = l.value("commit_mode", std::string("offload"));
+            std::string mode = "offload";
+            read(l, "commit_mode", p, mode);
             if (mode == "offload") runtime.commit_mode = pr::LocalCommitMode::Offload;
             else if (mode == "inline") runtime.commit_mode = pr::LocalCommitMode::Inline;
-            else throw std::invalid_argument("storage.local.commit_mode must be 'inline' or 'offload'");
-
-            // json::get<unsigned>() silently wraps negative integers. Validate the
-            // JSON type and range before conversion, including size_t on 32-bit.
-            auto positive_limit = [&](const char* field, uint64_t fallback, uint64_t maximum) {
-                if (!l.contains(field)) return fallback;
-                const auto& value = l.at(field);
-                if (!value.is_number_integer() ||
-                    (!value.is_number_unsigned() && value.get<int64_t>() <= 0))
-                    throw std::invalid_argument(std::string("storage.local.") + field +
-                                                " must be a positive integer");
-                const auto number = value.get<uint64_t>();
-                if (number == 0 || number > maximum)
-                    throw std::invalid_argument(std::string("storage.local.") + field +
-                                                " is out of range");
-                return number;
-            };
-            runtime.commit_threads = static_cast<size_t>(positive_limit(
-                "commit_threads", runtime.commit_threads, std::numeric_limits<size_t>::max()));
-            runtime.max_pending_commits = static_cast<size_t>(positive_limit(
-                "max_pending_commits", runtime.max_pending_commits, std::numeric_limits<size_t>::max()));
-            runtime.max_pending_commit_bytes = positive_limit(
-                "max_pending_commit_bytes", runtime.max_pending_commit_bytes,
-                std::numeric_limits<uint64_t>::max());
+            else fail(p + ".commit_mode", "expected inline or offload");
+            bounded(l, "commit_threads", p, runtime.commit_threads, 1, std::numeric_limits<size_t>::max());
+            bounded(l, "max_pending_commits", p, runtime.max_pending_commits, 1, std::numeric_limits<size_t>::max());
+            bounded(l, "max_pending_commit_bytes", p, runtime.max_pending_commit_bytes, 1,
+                    std::numeric_limits<uint64_t>::max());
             runtime.validate();
         }
-
-        if (j.contains("local_segment")) {
-            const auto& segment = j.at("local_segment");
-            auto& experiment = cfg.local_segment;
-            experiment.root = resolve(segment.at("root").get<std::string>());
-            if (experiment.root.empty() || experiment.root.front() != '/')
-                throw std::invalid_argument("storage.local_segment.root must resolve to an absolute directory");
-            experiment.write_smtp = segment.value("write_smtp", false);
-            auto limit = [&](const char* field, std::uint64_t fallback, std::uint64_t max) {
-                if (!segment.contains(field)) return fallback;
-                const auto& value = segment.at(field);
-                if (!value.is_number_integer() ||
-                    (!value.is_number_unsigned() && value.get<std::int64_t>() <= 0) ||
-                    value.get<std::uint64_t>() == 0 || value.get<std::uint64_t>() > max)
-                    throw std::invalid_argument(std::string("invalid storage.local_segment.") + field);
-                return value.get<std::uint64_t>();
-            };
-            experiment.max_batch_records = static_cast<std::size_t>(limit("max_batch_records", experiment.max_batch_records, 128));
-            experiment.max_segment_bytes = limit("max_segment_bytes", experiment.max_segment_bytes, 1ULL << 30);
-            experiment.batch_wait_ms = static_cast<std::size_t>(limit("batch_wait_ms", experiment.batch_wait_ms, 100));
+        if (json.contains("local_segment")) {
+            const auto& segment = json.at("local_segment");
+            const std::string p = "storage.local_segment";
+            fields(segment, p, {"root"});
+            cfg.local_segment.root = resolve(base_dir, nonempty(segment, "root", p), p + ".root");
+            if (cfg.local_segment.root.front() != '/') fail(p + ".root", "must resolve to an absolute directory");
         }
-
-        if (j.contains("s3")) {
-            auto& s = j["s3"];
-            cfg.s3.endpoint       = s.value("endpoint", cfg.s3.endpoint);
-            cfg.s3.bucket         = s.value("bucket", cfg.s3.bucket);
-            cfg.s3.access_key     = s.value("access_key", cfg.s3.access_key);
-            cfg.s3.secret_key     = s.value("secret_key", cfg.s3.secret_key);
-            cfg.s3.region         = s.value("region", cfg.s3.region);
-            cfg.s3.timeout_ms     = s.value("timeout_ms", cfg.s3.timeout_ms);
-            cfg.s3.use_path_style = s.value("use_path_style", cfg.s3.use_path_style);
-            cfg.s3.split_smtp_attachments = s.value("split_smtp_attachments", cfg.s3.split_smtp_attachments);
-            if (s.contains("split_upload_concurrency")) {
-                const auto& value = s.at("split_upload_concurrency");
-                if (!value.is_number_integer() ||
-                    (!value.is_number_unsigned() && value.get<int64_t>() < 1) ||
-                    value.get<uint64_t>() < 1 || value.get<uint64_t>() > 32)
-                    throw std::invalid_argument("storage.s3.split_upload_concurrency must be an integer from 1 to 32");
-                cfg.s3.split_upload_concurrency = value.get<std::size_t>();
-            }
-            cfg.s3.max_write_buffer_bytes = s.value("max_write_buffer_bytes",
-                                                    cfg.s3.max_write_buffer_bytes);
+        if (json.contains("s3")) cfg.s3 = S3StorageConfig::from_json(json.at("s3"), "storage.s3", false);
+        if (json.contains("hdfs")) {
+            const auto& h = json.at("hdfs");
+            const std::string p = "storage.hdfs";
+            fields(h, p, {"endpoint", "base_path", "user", "timeout_ms", "replication", "max_write_buffer_bytes"});
+            read(h, "endpoint", p, cfg.hdfs.endpoint);
+            read(h, "base_path", p, cfg.hdfs.base_path);
+            read(h, "user", p, cfg.hdfs.user);
+            read(h, "timeout_ms", p, cfg.hdfs.timeout_ms);
+            read(h, "replication", p, cfg.hdfs.replication);
+            read(h, "max_write_buffer_bytes", p, cfg.hdfs.max_write_buffer_bytes);
         }
-
-        if (j.contains("hdfs")) {
-            auto& h = j["hdfs"];
-            cfg.hdfs.endpoint    = h.value("endpoint", cfg.hdfs.endpoint);
-            cfg.hdfs.base_path   = h.value("base_path", cfg.hdfs.base_path);
-            cfg.hdfs.user        = h.value("user", cfg.hdfs.user);
-            cfg.hdfs.timeout_ms  = h.value("timeout_ms", cfg.hdfs.timeout_ms);
-            cfg.hdfs.replication = h.value("replication", cfg.hdfs.replication);
-            cfg.hdfs.max_write_buffer_bytes = h.value("max_write_buffer_bytes",
-                                                      cfg.hdfs.max_write_buffer_bytes);
-        }
-
-        if (j.contains("distributed")) {
-            auto& d = j["distributed"];
-            cfg.distributed.replica_count = d.value("replica_count", cfg.distributed.replica_count);
-            if (d.contains("roots") && d["roots"].is_array()) {
-                for (auto& r : d["roots"]) {
-                    std::string p = resolve(r.get<std::string>());
-                    if (!p.empty()) cfg.distributed.roots.push_back(p);
-                }
+        if (json.contains("distributed")) {
+            const auto& d = json.at("distributed");
+            const std::string p = "storage.distributed";
+            fields(d, p, {"roots", "replica_count"});
+            read(d, "replica_count", p, cfg.distributed.replica_count);
+            read(d, "roots", p, cfg.distributed.roots);
+            for (size_t i = 0; i < cfg.distributed.roots.size(); ++i) {
+                auto& root = cfg.distributed.roots[i];
+                const auto root_path = index(p + ".roots", i);
+                root = resolve(base_dir, root, root_path);
+                if (root.empty()) fail(root_path, "expected nonempty path");
             }
         }
-
-        if (j.contains("body_routing"))
-            cfg.body_routing = BodyRoutingConfig::from_json(j.at("body_routing"), base_dir);
-
+        if (json.contains("body_routing"))
+            cfg.body_routing = BodyRoutingConfig::from_json(json.at("body_routing"), base_dir);
         return cfg;
     }
 };
 
-} // namespace storage
-} // namespace mail_system
+struct SegmentWriterLimits {
+    size_t max_batch_records = 16;
+    uint64_t max_segment_bytes = 64ULL * 1024 * 1024;
+    size_t batch_wait_ms = 2;
+
+    bool operator==(const SegmentWriterLimits& other) const noexcept {
+        return std::tie(max_batch_records, max_segment_bytes, batch_wait_ms) ==
+               std::tie(other.max_batch_records, other.max_segment_bytes, other.batch_wait_ms);
+    }
+
+    void read_json(const config_json::Json& json, const std::string& path) {
+        config_json::bounded(json, "max_batch_records", path, max_batch_records, 1, 128);
+        config_json::bounded(json, "max_segment_bytes", path, max_segment_bytes, 1, 1ULL << 30);
+        config_json::bounded(json, "batch_wait_ms", path, batch_wait_ms, 1, 100);
+    }
+
+    void validate(const std::string& path) const {
+        if (!max_batch_records || max_batch_records > 128)
+            config_json::fail(path + ".max_batch_records", "integer out of range");
+        if (!max_segment_bytes || max_segment_bytes > (1ULL << 30))
+            config_json::fail(path + ".max_segment_bytes", "integer out of range");
+        if (!batch_wait_ms || batch_wait_ms > 100)
+            config_json::fail(path + ".batch_wait_ms", "integer out of range");
+    }
+};
+
+struct SmtpStorageWriterConfig {
+    struct LocalSegment : SegmentWriterLimits {
+        bool write_smtp = false;
+        bool operator==(const LocalSegment& other) const noexcept {
+            return write_smtp == other.write_smtp && SegmentWriterLimits::operator==(other);
+        }
+    } local_segment;
+    struct S3 {
+        bool split_smtp_attachments = false;
+        size_t split_upload_concurrency = 4;
+        bool operator==(const S3& other) const noexcept {
+            return split_smtp_attachments == other.split_smtp_attachments &&
+                   split_upload_concurrency == other.split_upload_concurrency;
+        }
+    } s3;
+    struct BodyRouting {
+        std::string smtp_write_source;  // Empty means no ordinary routed SMTP writer.
+        SegmentWriterLimits local_segment;
+        size_t split_upload_concurrency = 4;
+        bool operator==(const BodyRouting& other) const noexcept {
+            return smtp_write_source == other.smtp_write_source && local_segment == other.local_segment &&
+                   split_upload_concurrency == other.split_upload_concurrency;
+        }
+    } body_routing;
+
+    bool operator==(const SmtpStorageWriterConfig& other) const {
+        return local_segment == other.local_segment && s3 == other.s3 && body_routing == other.body_routing;
+    }
+    bool operator!=(const SmtpStorageWriterConfig& other) const { return !(*this == other); }
+
+    void validate(const StorageConfig& storage) const {
+        local_segment.validate("smtp.storage_writer.local_segment");
+        body_routing.local_segment.validate("smtp.storage_writer.body_routing.local_segment");
+        if (!s3.split_upload_concurrency || s3.split_upload_concurrency > 32)
+            config_json::fail("smtp.storage_writer.s3.split_upload_concurrency", "integer out of range");
+        if (!body_routing.split_upload_concurrency || body_routing.split_upload_concurrency > 32)
+            config_json::fail("smtp.storage_writer.body_routing.split_upload_concurrency", "integer out of range");
+        if (local_segment.write_smtp && storage.local_segment.root.empty())
+            config_json::fail("smtp.storage_writer.local_segment", "requires storage.local_segment.root");
+        const auto& id = body_routing.smtp_write_source;
+        if (!id.empty() && (!storage.body_routing || std::none_of(storage.body_routing->sources.begin(),
+                storage.body_routing->sources.end(), [&](const BodySourceConfig& source) { return source.id == id; })))
+            config_json::fail("smtp.storage_writer.body_routing.smtp_write_source", "must name a configured source");
+    }
+
+    static SmtpStorageWriterConfig from_json(const config_json::Json& json) {
+        using namespace config_json;
+        const std::string path = "smtp.storage_writer";
+        fields(json, path, {"local_segment", "s3", "body_routing"});
+        SmtpStorageWriterConfig result;
+        if (json.contains("local_segment")) {
+            const auto& segment = json.at("local_segment");
+            const auto p = path + ".local_segment";
+            fields(segment, p, {"write_smtp", "max_batch_records", "max_segment_bytes", "batch_wait_ms"});
+            read(segment, "write_smtp", p, result.local_segment.write_smtp);
+            result.local_segment.read_json(segment, p);
+        }
+        if (json.contains("s3")) {
+            const auto& s3 = json.at("s3");
+            const auto p = path + ".s3";
+            fields(s3, p, {"split_smtp_attachments", "split_upload_concurrency"});
+            read(s3, "split_smtp_attachments", p, result.s3.split_smtp_attachments);
+            bounded(s3, "split_upload_concurrency", p, result.s3.split_upload_concurrency, 1, 32);
+        }
+        if (json.contains("body_routing")) {
+            const auto& routing = json.at("body_routing");
+            const auto p = path + ".body_routing";
+            fields(routing, p, {"smtp_write_source", "local_segment", "split_upload_concurrency"});
+            if (routing.contains("smtp_write_source"))
+                result.body_routing.smtp_write_source = nonempty(routing, "smtp_write_source", p);
+            bounded(routing, "split_upload_concurrency", p, result.body_routing.split_upload_concurrency, 1, 32);
+            if (routing.contains("local_segment")) {
+                const auto& segment = routing.at("local_segment");
+                const auto segment_path = p + ".local_segment";
+                fields(segment, segment_path, {"max_batch_records", "max_segment_bytes", "batch_wait_ms"});
+                result.body_routing.local_segment.read_json(segment, segment_path);
+            }
+        }
+        return result;
+    }
+};
+
+} // namespace mail_system::storage
 #endif

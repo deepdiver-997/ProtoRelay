@@ -262,6 +262,9 @@ make -j$(nproc)
 
 ## 测试运行
 
+邮件入口只接受 v2 协议配置及其 `resources_file`。先按[配置迁移说明](docs/build-deploy/operations.md#协议配置文件v2)
+准备本地配置，再用 `./build/smtpsServer --check-config -c config/smtpsConfig.json` 离线校验。
+
 ### 冒烟测试（Python cl.py，支持 TLS/AUTH）
 ```bash
 # 启动服务器

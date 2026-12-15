@@ -173,7 +173,7 @@ void TcpServerBase<TcpSession, SslSession, Base>::handoff_starttls(
     ListenerConfig listener;
     if (auto found = m_listener_configs.find(connection->get_local_port()); found != m_listener_configs.end())
         listener = found->second;
-    // Preserve listener authentication policy and trace across the handoff.
+    // Preserve the originating listener endpoint and trace across the handoff.
     auto tls = transport_->upgrade_tls(take_connection_transport(std::move(connection)));
     if (!tls) throw std::runtime_error("network backend returned an empty TLS connection");
     auto session = make_ssl_session(std::make_unique<SslConnection>(std::move(tls)), listener);

@@ -37,13 +37,17 @@ import smtplib
 import socket
 import subprocess
 import sys
+from pathlib import Path
 import tempfile
 import time
 import traceback
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mail_config_fixture import read_server_config, write_server_config
+
 
 SERVER_BIN_DEFAULT = './build/smtpsServer'
-CONFIG_TEMPLATE   = 'config/smtpsConfig.json'   # 生产模板，承载完整字段
+CONFIG_TEMPLATE   = 'config/smtpsConfig.example.json'
 
 # 高端口，避免 sudo；10025/10026 避开系统服务
 A_PORT = 10025
@@ -204,66 +208,41 @@ def teardown_local_dns():
 
 def load_config(template, proj_root, listeners, system_domain, outbound_cfg,
                  use_database, mail_path, db_config_path):
-    """基于生产模板构造一份 smtpsServer 配置。"""
-    src = os.path.join(proj_root, template)
-    with open(src) as f:
-        cfg = json.load(f)
-
-    # 重写 listeners 为单端口
-    cfg['listeners'] = listeners
-
-    cfg['system_domain'] = system_domain
-    cfg['use_database']  = use_database
-    cfg['perf_mode']     = True       # 跳过 SPF/DKIM/DMARC/DNSBL，性能模式
-    cfg['metrics_enabled'] = False
-    cfg['inbound_spf_mode']   = 'off'
-    cfg['inbound_dkim_mode']  = 'off'
-    cfg['inbound_dmarc_mode'] = 'off'
-    cfg['dnsbl_enabled']      = False
-    cfg['intrusion_detection_enabled'] = False
-    cfg['inbound_auth_policy'] = 'off'
-    cfg['log_level']  = 'info'
-    cfg['log_to_console'] = True
-    cfg['log_to_file']    = False
-    cfg['maxMessageSize'] = 10485760
-    cfg['maxConnections'] = 1000
-    cfg['io_thread_count']   = 2
-    cfg['worker_thread_count'] = 2
-    cfg['connection_timeout'] = 60
-
-    # 存储：local 或 null
+    """基于 v2 模板构造一份隔离的 smtpsServer 配置。"""
+    cfg, resources = read_server_config(os.path.join(proj_root, template))
+    cfg.update(listeners=listeners, perf_mode=True)
+    cfg['transport'].update(address='127.0.0.1', metrics={'enabled': False}, intrusion_detection_enabled=False,
+                            log_level='info', log_to_console=True, log_to_file=False, maxMessageSize=10485760,
+                            maxConnections=1000, io_thread_count=2, worker_thread_count=2, connection_timeout=60)
+    cfg['smtp'].update(inbound_spf_mode='off', inbound_dkim_mode='off', inbound_dmarc_mode='off',
+                       dnsbl_enabled=False, inbound_auth_policy='off',
+                       external_delivery_enabled=outbound_cfg is not None)
+    resources.update(system_domain=system_domain, use_database=use_database)
+    if use_database:
+        resources['db_config_file'] = db_config_path
+    else:
+        resources.pop('db_config_file', None)
     if mail_path is None:
-        cfg['storage'] = {'provider': 'null'}
+        resources['storage'] = {'provider': 'null'}
     else:
         os.makedirs(mail_path, exist_ok=True)
-        cfg['storage'] = {'provider': 'local', 'local': {
-            'mail_path': mail_path,
-            'attachment_path': os.path.join(mail_path, 'att'),
-        }}
-
-    # DB 配置：use_database=true 时必填
-    if use_database:
-        cfg['db_config_file'] = db_config_path
-
-    # 顶层 outbound 块（嵌套 JSON 风格 — 测试 server_config.h 解析路径）
+        resources['storage'] = {'provider': 'local', 'local': {
+            'mail_path': mail_path, 'attachment_path': os.path.join(mail_path, 'att')}}
     if outbound_cfg is not None:
-        cfg['outbound'] = outbound_cfg
+        cfg['smtp']['outbound'] = outbound_cfg
+    else:
+        cfg['smtp']['outbound'] = {'dkim': {'enabled': False}}
+    return cfg, resources
 
-    return cfg
 
-
-def start_server(server_bin, cfg, proj_root):
+def start_server(server_bin, fixture, proj_root):
     """写 cfg 到临时文件，subprocess.Popen 启 server，返回 (proc, cfg_path, log_path)。"""
+    cfg, resources = fixture
     tmpdir = tempfile.mkdtemp(prefix='outbound_relay_')
     cfg_path = os.path.join(tmpdir, 'config.json')
     log_path = os.path.join(tmpdir, 'server.log')
-    # 用 log_to_file 强制 server 把日志写到文件（而不是 PIPE）
-    cfg['log_to_console'] = False
-    cfg['log_to_file']    = True
-    cfg['log_file']       = log_path
-
-    with open(cfg_path, 'w') as f:
-        json.dump(cfg, f)
+    cfg['transport'].update(log_to_console=False, log_to_file=True, log_file=log_path)
+    write_server_config(cfg_path, cfg, resources)
 
     # 把 stdout/stderr 同样丢到 .stdout（避免 PIPE buffer 满时阻塞）
     stdout_path = os.path.join(tmpdir, 'server.stdout')

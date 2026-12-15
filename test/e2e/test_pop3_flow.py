@@ -17,46 +17,22 @@ POP3 E2E 流程测试 — TCP-only（不依赖 DB）
   python test/e2e/test_pop3_flow.py [--server ./build/pop3Server] [--keep-temp]
 """
 
-import argparse, json, os, re, signal, socket, subprocess, sys, tempfile, time
+import argparse, os, re, signal, socket, subprocess, sys, tempfile, time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mail_config_fixture import read_server_config, write_server_config
 
 
-def load_json(path):
-    with open(path) as f:
-        return json.load(f)
-
-
-def make_temp_config(base_cfg, proj_root, overrides):
-    """复制 base_cfg 到临时 cfg，覆盖监听/日志/metrics；禁用 DB。"""
-    import copy
-    cfg = copy.deepcopy(base_cfg)
-    cfg.update(overrides)
-    cfg['perf_mode'] = False
-    cfg['use_database'] = False
-    cfg['metrics_enabled'] = True
-    cfg['metrics_bind_address'] = '127.0.0.1'
-    cfg['log_to_console'] = False
-    for k in ('certFile', 'keyFile', 'dhFile'):
-        if cfg.get(k) and not os.path.isabs(cfg[k]):
-            # The repository keeps certificates next to the config directory;
-            # both "<root>/<value>" (smtpsConfig) and "<root>/config/<value>"
-            # (imapsConfig/pop3Config) styles must resolve.
-            candidates = [os.path.join(proj_root, cfg[k]),
-                          os.path.join(proj_root, 'config', cfg[k])]
-            cfg[k] = next((p for p in candidates if os.path.exists(p)), candidates[0])
-    if cfg.get('db_config_file') and not os.path.isabs(cfg['db_config_file']):
-        cfg['db_config_file'] = os.path.join(proj_root, cfg['db_config_file'])
-    return cfg
-
-
-def start_server(bin_path, cfg, mail_dir, proj_root):
+def start_server(bin_path, cfg, resources, mail_dir, proj_root):
     os.makedirs(mail_dir, exist_ok=True)
-    cfg['storage'] = {'provider': 'local', 'local': {
-        'mail_path': mail_dir, 'attachment_path': os.path.join(mail_dir, 'att')}}
-    cfg['log_file'] = os.path.join(mail_dir, 'server.log')
-    tmpdir = os.path.dirname(mail_dir)
-    config_file = os.path.join(tmpdir, 'config.json')
-    with open(config_file, 'w') as f:
-        json.dump(cfg, f)
+    resources.update(system_domain='test.local', use_database=False, storage={'provider': 'local', 'local': {
+        'mail_path': mail_dir, 'attachment_path': os.path.join(mail_dir, 'att')}})
+    resources.pop('db_config_file', None)
+    cfg['transport']['log_file'] = os.path.join(mail_dir, 'server.log')
+    tmpdir = mail_dir
+    config_file = os.path.join(mail_dir, 'config.json')
+    write_server_config(config_file, cfg, resources)
     proc = subprocess.Popen(
         [bin_path, '-c', config_file],
         cwd=proj_root,
@@ -142,7 +118,7 @@ def cmd(s, payload, multiline=False):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--server', default='./build/pop3Server')
-    parser.add_argument('--config', default='config/pop3Config.json')
+    parser.add_argument('--config', default='config/pop3Config.example.json')
     parser.add_argument('--listener-port', type=int, default=10110)
     parser.add_argument('--metrics-port', type=int, default=19090)
     parser.add_argument('--backend', choices=('asio', 'native'), default='asio')
@@ -152,24 +128,20 @@ def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     proj_root = os.path.normpath(os.path.join(script_dir, '..', '..'))
     server_bin = os.path.join(proj_root, args.server)
-    base_cfg = load_json(os.path.join(proj_root, args.config))
+    cfg, resources = read_server_config(os.path.join(proj_root, args.config))
     if not os.path.exists(server_bin):
         print(f"ERROR: {server_bin} not found. Build first."); sys.exit(1)
 
     mail_dir = tempfile.mkdtemp(prefix='pop3_e2e_')
-    cfg = make_temp_config(base_cfg, proj_root, {
-        'listeners': [{'type': 'tcp', 'port': args.listener_port, 'auth_policy': 'off'}],
-        'system_domain': 'test.local',
-        'address': '127.0.0.1',
-        'io_backend': args.backend,
-        'metrics_port': args.metrics_port,
-    })
+    cfg.update(perf_mode=False, listeners=[{'type': 'tcp', 'port': args.listener_port}])
+    cfg['transport'].update(address='127.0.0.1', io_backend=args.backend, log_to_console=False,
+                            metrics={'enabled': True, 'port': args.metrics_port, 'bind_address': '127.0.0.1'})
 
     proc = None
     passed, failed, skipped = [], [], []
     try:
         print(f"Starting pop3Server on :{args.listener_port} (metrics :{args.metrics_port}, backend={args.backend}, no DB)...")
-        proc, tmp = start_server(server_bin, cfg, mail_dir, proj_root)
+        proc, tmp = start_server(server_bin, cfg, resources, mail_dir, proj_root)
 
         # ============ 1. 协议流程 ============
         s = socket.create_connection(('127.0.0.1', args.listener_port), timeout=5)

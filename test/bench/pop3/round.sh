@@ -15,7 +15,7 @@
 #   MAILS          每轮 RETR 1:N（默认 5）
 #   LOCK_CLEANUP   轮间清 pop3_session_lock（默认 1）。压测客户端跑完不发 QUIT
 #                  直接关 socket，锁要等心跳清扫（~5min）；不清则后续轮全 IN-USE。
-#                  DB 连接参数读 CONFIG 的 db_config_file，密码经 MYSQL_PWD 环境传
+#                  DB 连接参数读 CONFIG 引用的资源文件里的 db_config_file，密码经 MYSQL_PWD 环境传
 #   CLEAR_LOCKS_NOW=1  只清锁退出（不做基准）
 #
 # 注意: 请用独立测试库；登录属 bcrypt 校验，首登 rehash 已在 warmup 覆盖。
@@ -37,18 +37,18 @@ LOCK_CLEANUP="${LOCK_CLEANUP:-1}"
 
 [[ -x "$SERVER" && -x "$CLIENT" ]] || { echo "缺二进制: 先 ./build.sh Release" >&2; exit 1; }
 
-eval "$(python3 - "$CONFIG" <<'PY'
-import json, os, shlex, sys
-c = json.load(open(os.path.abspath(sys.argv[1])))
+settings="$(python3 - "$ROOT/test" "$CONFIG" <<'PY'
+import shlex, sys
+sys.path.insert(0, sys.argv[1])
+from mail_config_fixture import read_server_config
+c, resources = read_server_config(sys.argv[2])
 port = next(l["port"] for l in c["listeners"] if l.get("type") == "tcp")
-dbf = c.get("db_config_file") or ""
-if dbf and not os.path.isabs(dbf):
-    dbf = os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])), dbf)
 print("PORT=" + shlex.quote(str(port)))
-print("DB_CONFIG=" + shlex.quote(dbf))
-print("USE_DB=" + shlex.quote("1" if c.get("use_database") else "0"))
+print("DB_CONFIG=" + shlex.quote(resources.get("db_config_file") or ""))
+print("USE_DB=" + shlex.quote("1" if resources.get("use_database") else "0"))
 PY
 )"
+eval "$settings"
 echo "POP3 round: config=$CONFIG port=$PORT users=[$USERS] db=$DB_CONFIG"
 [[ "$USE_DB" == 1 || -z "$DB_CONFIG" ]] || true
 if [[ "$USE_DB" != 1 ]]; then

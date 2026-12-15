@@ -1,0 +1,37 @@
+{
+  "config_version": 2,
+  "protocol": "imap",
+  "transport": {
+    "address": "127.0.0.1",
+    "certFile": "crt/server.crt",
+    "keyFile": "crt/server.key",
+    "maxMessageSize": 10485760,
+    "maxConnections": 1000,
+    "io_thread_count": 2,
+    "worker_thread_count": 2,
+    "connection_timeout": 30,
+    "read_timeout": 10,
+    "write_timeout": 10,
+    "max_auth_attempts": 3,
+    "log_level": "warn",
+    "log_to_console": false,
+    "log_to_file": true,
+    "log_file": "/tmp/protorelay_test_imap.log",
+    "intrusion_detection_enabled": false,
+    "metrics": {
+      "enabled": false
+    }
+  },
+  "listeners": [
+    {
+      "type": "tcp",
+      "port": 1414
+    },
+    {
+      "type": "ssl",
+      "port": 8993
+    }
+  ],
+  "resources_file": "imaps_test.resources.example.json",
+  "perf_mode": true
+}

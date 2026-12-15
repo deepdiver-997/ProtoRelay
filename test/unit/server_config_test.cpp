@@ -1,396 +1,403 @@
 #include "test_temp_dir.h"
-// pr::ServerConfig 基类测试：JSON 加载、校验规则、监听器工具函数。
-//
-// 这是框架级配置基类，SMTP/IMAP 的 ServerConfig 都继承它。
-// 校验规则直接影响启动时是否接受配置，错放一个端口/证书就起不来服务。
-#undef NDEBUG
-#include <cassert>
-#include <cstdio>
-#include <string>
-#include <nlohmann/json.hpp>
-
 #include "framework/server_config_base.h"
-#include "framework/server_config.h"   // mail_system::ServerConfig（含 outbound_* 字段）
 #include "mail_system/back/common/inbound_spool_config.h"
+#include "mail_system/back/server_config.h"
+
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <type_traits>
+#include <nlohmann/json.hpp>
 
 namespace {
 
+using nlohmann::json;
 using pr::ListenerConfig;
 using pr::ListenerType;
-using pr::ServerConfig;
+using mail_system::ImapConfig;
+using mail_system::InboundAckMode;
+using mail_system::Pop3Config;
+using mail_system::SmtpConfig;
+using mail_system::WebmailConfig;
+
+static_assert(std::is_base_of_v<pr::ServerConfig, mail_system::MailConfig>);
+static_assert(std::is_base_of_v<mail_system::SubmissionConfig, SmtpConfig>);
+static_assert(std::is_base_of_v<mail_system::SubmissionConfig, WebmailConfig>);
+static_assert(!std::is_base_of_v<mail_system::SubmissionConfig, ImapConfig>);
+static_assert(!std::is_base_of_v<mail_system::SubmissionConfig, Pop3Config>);
 
 int g_pass = 0, g_fail = 0;
-void expect_true(bool c, const char* what) {
-    if (c) { g_pass++; }
-    else { g_fail++; std::printf("  FAIL %s\n", what); }
+void expect_true(bool condition, const char* what) {
+    if (condition) ++g_pass;
+    else { ++g_fail; std::printf("  FAIL %s\n", what); }
+}
+
+struct Fixture {
+    std::filesystem::path root = std::filesystem::absolute(test_support::temp_root());
+    std::filesystem::path envelope = root / "server.json";
+    std::filesystem::path resources = root / "resource-dir" / "resources.json";
+    static constexpr const char* secret = "literal-that-must-never-be-logged";
+
+    Fixture() {
+        std::filesystem::create_directories(resources.parent_path());
+        write(resources, {{"config_version", 2}});
+    }
+
+    static void write(const std::filesystem::path& path, const json& value) {
+        std::ofstream(path) << value;
+    }
+    static json server(const std::string& protocol) {
+        json value = {{"config_version", 2}, {"protocol", protocol}, {"transport", json::object()},
+                      {"resources_file", "resource-dir/resources.json"},
+                      {"listeners", json::array({{{"type", "tcp"}, {"port", 20525}}})}};
+        if (protocol == "smtp") value[protocol]["inbound_ack_mode"] = "after_persist";
+        return value;
+    }
+    template<class Config>
+    bool load(Config& config, const json& value) const {
+        write(envelope, value);
+        return config.loadFromFile(envelope.string());
+    }
+    template<class Config>
+    bool rejects(Config& config, const json& value, const std::string& path) const {
+        write(envelope, value);
+        return rejects_file(config, path);
+    }
+    template<class Config>
+    bool rejects_file(Config& config, const std::string& path) const {
+        try {
+            (void)config.loadFromFile(envelope.string());
+        } catch (const std::invalid_argument& error) {
+            const std::string message = error.what();
+            return message.find(path + ":") == 0 && message.find(secret) == std::string::npos &&
+                   message.find(root.string()) == std::string::npos;
+        }
+        return false;
+    }
+};
+
+void test_framework() {
+    expect_true(std::string(pr::listener_type_to_string(ListenerType::SSL)) == "ssl", "SSL -> ssl");
+    expect_true(std::string(pr::listener_type_to_string(ListenerType::TCP)) == "tcp", "TCP -> tcp");
+    expect_true(pr::listener_type_from_string("ssl") == ListenerType::SSL, "ssl -> SSL");
+    expect_true(pr::listener_type_from_string("bogus") == ListenerType::TCP, "framework unknown type defaults to TCP");
+
+    pr::ServerConfig c;
+    expect_true(c.address == "0.0.0.0" && c.io_backend == "asio" && c.enable_tls1_3 && c.listeners.empty() &&
+                c.maxMessageSize == 1024 * 1024 && c.maxConnections == 1000 && c.max_auth_attempts == 3 &&
+                c.log_level == "info", "framework defaults");
+    expect_true(!c.validate(), "framework rejects absent listeners");
+    const json input{{"address", "127.0.0.1"}, {"io_backend", "native"}, {"maxMessageSize", 2048},
+                     {"max_auth_attempts", 5}, {"enable_tls1_3", false}, {"certFile", "certs/test.pem"},
+                     {"listeners", json::array({{{"port", 25}}, {{"type", "ssl"}, {"port", 465}}, {{"port", 0}}})}};
+    expect_true(c.loadFromJson(input, "/srv/base") && c.listeners.size() == 2 && c.address == "127.0.0.1" &&
+                c.io_backend == "native" && c.maxMessageSize == 2048 && c.max_auth_attempts == 5 &&
+                !c.enable_tls1_3, "framework loads transport and filters port 0");
+    expect_true(c.certFile == "/srv/certs/test.pem" &&
+                pr::ServerConfig::resolve_path("/srv/base/config.json", "certs/test.pem") == "/srv/base/certs/test.pem",
+                "framework retains its path API behavior");
+    const auto listeners = c.listener_map();
+    expect_true(listeners.size() == 2 && listeners.at(25).type == ListenerType::TCP &&
+                c.find_listener(465) && c.find_listener(465)->type == ListenerType::SSL && !c.find_listener(123),
+                "framework looks up listeners by bound port");
+#ifdef USE_SSL
+    expect_true(!c.validate(), "framework TLS listeners need a cert and key");
+    c.keyFile = "/srv/key.pem";
+#endif
+    expect_true(c.validate(), "framework parsed listeners pass validation");
+    c.io_thread_count = 0;
+    expect_true(!c.validate(), "framework rejects zero I/O threads");
+    c.io_thread_count = 1;
+    c.read_timeout = 0;
+    expect_true(!c.validate(), "framework rejects zero read timeout");
+}
+
+void test_envelopes(const Fixture& f) {
+    ImapConfig imap;
+    Pop3Config pop3;
+    WebmailConfig webmail;
+    mail_system::MailConfig untyped;
+    auto baseline = Fixture::server("imap");
+    baseline["transport"] = {{"certFile", "certs/test.pem"}, {"keyFile", "certs/test.key"}, {"max_auth_attempts", 5},
+                             {"metrics", {{"enabled", true}, {"port", 22091}, {"bind_address", "127.0.0.1"}}}};
+    baseline["listeners"][0]["type"] = "ssl";
+    baseline["imap"]["idle_poll_interval_ms"] = 350;
+    Fixture::write(f.resources, {{"config_version", 2}, {"system_domain", "fixture.test"},
+                  {"storage", {{"local", {{"mail_path", "messages"}, {"commit_mode", "inline"},
+                                          {"commit_threads", 3}, {"max_pending_commits", 7},
+                                          {"max_pending_commit_bytes", 4096}}}}}});
+    expect_true(f.load(imap, baseline) && imap.validate() && imap.listeners.size() == 1 &&
+                imap.listeners[0].type == ListenerType::SSL && imap.idle_poll_interval_ms == 350 &&
+                imap.max_auth_attempts == 5 && imap.metrics_enabled && imap.metrics_port == 22091 &&
+                imap.certFile == (f.root / "certs/test.pem").string() && imap.system_domain == "fixture.test" &&
+                imap.storage.local.mail_path == (f.resources.parent_path() / "messages").string() &&
+                imap.storage.local.runtime_config.commit_mode == pr::LocalCommitMode::Inline &&
+                imap.storage.local.runtime_config.max_pending_commit_bytes == 4096,
+                "IMAP reads scoped transport, IDLE, shared storage, and APPEND runtime");
+    expect_true(!untyped.loadFromFile(f.envelope.string()) && !untyped.loadFromJson(baseline, ""),
+                "the mail common base cannot parse a protocol-less snapshot");
+    expect_true(f.rejects(pop3, baseline, "config.protocol"), "wrong protocol is diagnosed before checking its section");
+    expect_true(f.rejects(pop3, Fixture::server("imap"), "config.protocol"), "protocol must match the concrete type");
+
+    auto wrong = baseline;
+    wrong["listeners"][0]["auth_policy"] = "on";
+    expect_true(f.rejects(imap, wrong, "listeners[0]"), "retrieval listener rejects SMTP auth policy");
+    wrong = baseline;
+    wrong["transport"]["listeners"] = baseline["listeners"];
+    expect_true(f.rejects(imap, wrong, "transport"), "listeners must be at the envelope root");
+    wrong = baseline;
+    wrong["transport"]["idle_poll_interval_ms"] = 300;
+    expect_true(f.rejects(imap, wrong, "transport"), "IMAP IDLE cannot be configured in transport");
+    wrong = baseline;
+    wrong["transport"]["metrics"]["port"] = 65536;
+    expect_true(f.rejects(imap, wrong, "transport.metrics.port"), "nested metrics port cannot narrow or wrap");
+    wrong = baseline;
+    wrong["transport"]["metrics_enabled"] = false;
+    expect_true(f.rejects(imap, wrong, "transport"), "flat metrics aliases are rejected");
+    wrong = baseline;
+    wrong["imap"][Fixture::secret] = Fixture::secret;
+    expect_true(f.rejects(imap, wrong, "imap"), "unknown secret-bearing keys and values are not echoed");
+    wrong = baseline;
+    wrong["config_version"] = 1;
+    expect_true(f.rejects(imap, wrong, "config.config_version"), "wrong version rejected");
+    expect_true(f.rejects(imap, json{{"address", "127.0.0.1"}}, "config.config_version"), "legacy flat config rejected");
+    std::ofstream(f.envelope) << "{\"" << Fixture::secret << "\": " << Fixture::secret << "}";
+    expect_true(f.rejects_file(imap, "config"), "malformed JSON errors redact the input literal");
+    expect_true(imap.idle_poll_interval_ms == 350 && imap.system_domain == "fixture.test",
+                "failed loads do not mutate the existing snapshot");
+    baseline["imap"]["idle_poll_interval_ms"] = 5;
+    expect_true(f.load(imap, baseline) && imap.idle_poll_interval_ms == 200, "IMAP IDLE keeps lower clamp");
+    baseline["imap"]["idle_poll_interval_ms"] = 100000;
+    expect_true(f.load(imap, baseline) && imap.idle_poll_interval_ms == 60000, "IMAP IDLE keeps upper clamp");
+    expect_true(f.load(pop3, Fixture::server("pop3")) && pop3.validate(), "POP3 does not require an empty section");
+    wrong = Fixture::server("pop3");
+    wrong["pop3"]["idle_poll_interval_ms"] = 350;
+    expect_true(f.rejects(pop3, wrong, "pop3"), "POP3 rejects IMAP-only fields");
+
+    const json outbound{{"helo_domain", "mx.fixture.test"}, {"ports", {2525, 465}},
+                        {"dkim", {{"enabled", true}, {"private_key_file", "keys/fixture.pem"}}},
+                        {"static_routes", {{"b.local", {{"host", "127.0.0.1"}, {"port", 10026}}}}},
+                        {"default_route", {{"host", "127.0.0.1"}, {"port", 10025}}}};
+    auto web = Fixture::server("webmail");
+    web["webmail"] = {{"outbound", outbound}, {"webmail_node_id", 17}, {"external_delivery_enabled", false},
+                      {"smtp_daily_send_limit", 4}, {"inbound_persist_wait_timeout_ms", 21}, {"persist_max_inflight_mails", 7}};
+    expect_true(f.load(webmail, web) && webmail.validate() && webmail.webmail_node_id == 17 &&
+                !webmail.external_delivery_enabled && webmail.smtp_daily_send_limit == 4 &&
+                webmail.inbound_persist_wait_timeout_ms == 21 && webmail.persist_max_inflight_mails == 7 &&
+                webmail.outbound_static_routes.at("b.local").port == 10026 &&
+                webmail.outbound_default_route.port == 10025 && webmail.outbound_ports == std::vector<uint16_t>{2525, 465} &&
+                webmail.outbound_dkim_private_key_file == (f.root / "keys/fixture.pem").string(),
+                "webmail loads shared submission, route, DKIM, and persistence fields");
+    web["webmail"]["inbound_ack_mode"] = "after_enqueue";
+    expect_true(f.rejects(webmail, web, "webmail"), "webmail rejects SMTP ACK policy");
+    web["webmail"].erase("inbound_ack_mode");
+    web["webmail"]["webmail_node_id"] = 1024;
+    expect_true(f.rejects(webmail, web, "webmail.webmail_node_id"), "webmail node id is bounded");
+    expect_true(f.load(webmail, Fixture::server("webmail")) && webmail.webmail_node_id == 1 &&
+                webmail.outbound_static_routes.empty(), "webmail reload uses defaults, not stale optional values");
+}
+
+void test_resources(const Fixture& f) {
+    ImapConfig config;
+    auto server = Fixture::server("imap");
+    json resources{{"config_version", 2}, {"use_database", true}, {"db_config_file", "db.json"},
+                   {"router_config_file", "router.json"}};
+    const auto db = f.resources.parent_path() / "db.json";
+    const auto router = f.resources.parent_path() / "router.json";
+    const auto shard = f.root / "shard.json";
+    Fixture::write(f.resources, resources);
+    expect_true(f.rejects(config, server, "resources.db_config_file"), "referenced DB must exist");
+    std::ofstream(db) << "{\"password\": " << Fixture::secret << "}";
+    expect_true(f.rejects(config, server, "resources.db_config_file"), "malformed DB leaf does not leak parser text");
+    std::ofstream(db) << "{} trailing " << Fixture::secret;
+    expect_true(f.rejects(config, server, "resources.db_config_file"), "DB leaves reject trailing non-JSON bytes");
+    Fixture::write(db, {{"database", "fixture"}, {"initialize_script", "init.sql"}, {"leaf_extension", true}});
+    expect_true(f.rejects(config, server, "resources.router_config_file"), "referenced router must exist");
+    Fixture::write(router, json::array({Fixture::secret}));
+    expect_true(f.rejects(config, server, "resources.router_config_file"), "malformed router leaf fails closed");
+    Fixture::write(router, {{"type", "static"}, {"shards", json::array({{{"db_config_file", shard.string()}}})}});
+    expect_true(f.rejects(config, server, "resources.router_config_file.shards[0].db_config_file"),
+                "referenced shard DB must exist");
+    Fixture::write(shard, {{"database", "shard_fixture"}});
+    expect_true(f.load(config, server) && config.use_database && config.db_pool_config.database == "fixture" &&
+                config.db_pool_config.initialize_script == (db.parent_path() / "init.sql").string() &&
+                config.router_config.type == "static" && config.router_config.shards.at(0).db_pool_config &&
+                config.router_config.shards.at(0).db_pool_config->database == "shard_fixture",
+                "leaf formats still load and each shard DB is ready before bootstrap");
+    const auto snapshot = config.router_config;
+    Fixture::write(shard, {{"database", "reloaded_fixture"}});
+    expect_true(f.load(config, server) && config.router_config != snapshot,
+                "router snapshot equality includes DB identity behind unmodified leaf paths");
+
+    resources["config_version"] = 3;
+    Fixture::write(f.resources, resources);
+    expect_true(f.rejects(config, server, "resources.config_version"), "resource file has an independent version check");
+    server["resources_file"] = std::string(Fixture::secret) + ".json";
+    expect_true(f.rejects(config, server, "config.resources_file"), "resource reference failures redact target filenames");
+}
+
+void test_snowflake(const Fixture& f) {
+    Fixture::write(f.resources, {{"config_version", 2}});
+    auto baseline = Fixture::server("imap");
+    ImapConfig config;
+    Pop3Config peer;
+    expect_true(!config.snowflake_identity_explicit, "Snowflake defaults to implicit (0, 0)");
+    constexpr const char* worker = "snowflake_worker_id";
+    constexpr const char* datacenter = "snowflake_datacenter_id";
+    baseline[worker] = 0;
+    baseline[datacenter] = 31;
+    expect_true(f.load(config, baseline) && config.snowflake_identity() == std::make_pair(uint16_t{0}, uint16_t{31}),
+                "Snowflake accepts both boundary values");
+    peer.inherit_snowflake_identity(config);
+    expect_true(!peer.snowflake_identity_explicit && peer.snowflake_identity() == config.snowflake_identity(),
+                "omitted Snowflake identity inherits a peer's values");
+    auto wrong = baseline;
+    wrong.erase(datacenter);
+    expect_true(f.rejects(config, wrong, "config.snowflake_worker_id/config.snowflake_datacenter_id"),
+                "both Snowflake fields must be set together");
+    for (const auto& value : {json(-1), json(32), json(65536), json(1.0), json(true), json("1"),
+                              json(nullptr), json::object(), json::parse("18446744073709551615")}) {
+        wrong = baseline;
+        wrong[worker] = value;
+        expect_true(f.rejects(config, wrong, "config.snowflake_worker_id"), "invalid Snowflake values rejected");
+    }
+    expect_true(config.snowflake_identity_explicit && config.snowflake_identity() == peer.snowflake_identity(),
+                "failed parsing does not partially change Snowflake identity");
+    baseline[datacenter] = 0;
+    expect_true(f.load(config, baseline) && config.snowflake_identity_explicit, "explicit (0,0) remains distinct");
+    config.inherit_snowflake_identity(peer);
+    expect_true(config.snowflake_datacenter_id == 0, "explicit identity is not overwritten by its peer");
+    expect_true(f.load(config, Fixture::server("imap")) && !config.snowflake_identity_explicit,
+                "omitting both identity fields on reload restores defaults");
+}
+
+void test_smtp(const Fixture& f) {
+    SmtpConfig smtp;
+    auto input = Fixture::server("smtp");
+    constexpr const char* ack = "inbound_ack_mode";
+    expect_true(f.load(smtp, input) && smtp.validate() && smtp.inbound_ack_mode == InboundAckMode::AFTER_PERSIST,
+                "explicit persistence ACK accepted");
+    input["smtp"][ack] = "after_enqueue";
+    expect_true(f.load(smtp, input) && smtp.inbound_ack_mode == InboundAckMode::AFTER_ENQUEUE,
+                "explicit legacy enqueue keeps working without a database");
+    input["smtp"].erase(ack);
+    expect_true(f.rejects(smtp, input, "smtp.inbound_ack_mode"), "SMTP must explicitly select an ACK policy");
+    input["smtp"][ack] = "after_memory_enqueue";
+    expect_true(f.rejects(smtp, input, "smtp.inbound_ack_mode"), "memory enqueue requires the DB queue");
+    input["smtp"][ack] = "after_db_publish";
+    expect_true(f.rejects(smtp, input, "smtp.inbound_ack_mode"), "DB publish requires the DB queue");
+    Fixture::write(f.resources.parent_path() / "smtp-db.json", {{"achieve", "mariadb"}});
+    json resources{{"config_version", 2}, {"use_database", true}, {"db_config_file", "smtp-db.json"},
+                   {"storage", {{"body_routing", {{"sources", json::array({
+                       {{"id", "relay-files"}, {"kind", "local_file"}, {"root", "bodies"}}
+                   })}}}}}};
+    Fixture::write(f.resources, resources);
+    for (const auto mode : {InboundAckMode::AFTER_MEMORY_ENQUEUE, InboundAckMode::AFTER_DB_PUBLISH}) {
+        input["smtp"][ack] = mail_system::inbound_ack_mode_to_string(mode);
+        expect_true(f.load(smtp, input) && smtp.inbound_ack_mode == mode, "explicit queue ACK round-trips with DB");
+    }
+    input["smtp"][ack] = "after_durable_spool";
+    expect_true(f.rejects(smtp, input, "smtp.inbound_ack_mode"), "durable spool is listener-only");
+    input["smtp"][ack] = "after_enqueue";
+    input["listeners"] = json::array({{{"port", 20525}, {"auth_policy", "off"}, {"advertise_starttls", false},
+                                      {ack, "after_durable_spool"}, {"spool_role", "trusted_relay"}},
+                                     {{"port", 20587}, {"auth_policy", "on"}, {ack, "after_db_publish"}},
+                                     {{"port", 20252}}});
+    input["smtp"]["inbound_spool"] = {{"journal_root", "journal"}, {"journal_uuid", std::string(32, 'a')},
+                                      {"write_source", "relay-files"}, {"mariadb_writer_uuid", std::string(32, 'b')}};
+    input["smtp"]["trusted_relay_networks"] = {"127.0.0.1"};
+    expect_true(f.load(smtp, input) && smtp.validate() && smtp.smtp_listeners.size() == smtp.listeners.size() &&
+                smtp.smtp_listeners[0].uses_inbound_spool() && !smtp.smtp_listeners[0].advertise_starttls &&
+                smtp.smtp_listeners[1].effective_ack(smtp.inbound_ack_mode) == InboundAckMode::AFTER_DB_PUBLISH &&
+                smtp.smtp_listeners[2].effective_ack(smtp.inbound_ack_mode) == InboundAckMode::AFTER_ENQUEUE &&
+                smtp.smtp_listeners[1].auth_policy == mail_system::InboundAuthPolicy::ON &&
+                !smtp.all_ordinary_inbound_ack_wait_for_db() && smtp.inbound_spool &&
+                smtp.inbound_spool->journal_root == (f.root / "journal").string(),
+                "SMTP listener ACK overrides, auth, STARTTLS and global fallbacks remain distinct");
+    auto spool_valid = [&] {
+        try { mail_system::validate_inbound_spool_config(smtp); return true; }
+        catch (const std::invalid_argument&) { return false; }
+    };
+    expect_true(spool_valid(), "a MariaDB spool has a single scoped relay profile");
+    smtp.db_pool_config.achieve = "mysql";
+    expect_true(!spool_valid(), "the relay profile cannot use the mailbox writer by mistake");
+    smtp.db_pool_config.achieve = "mariadb";
+    smtp.trusted_relay_networks = {"0.0.0.0/0"};
+    expect_true(!spool_valid(), "a durable relay cannot trust all public IPv4 sources");
+    smtp.trusted_relay_networks = {"127.0.0.1"};
+    if (smtp.inbound_spool) smtp.inbound_spool->mariadb_writer_uuid.assign(32, '0');
+    expect_true(smtp.inbound_spool && !spool_valid(), "MariaDB replay requires a nonzero writer generation");
+
+    auto wrong = input;
+    wrong["listeners"][0]["inbound_spool"] = true;
+    expect_true(f.rejects(smtp, wrong, "listeners[0]"), "legacy boolean spool alias rejected");
+    wrong = input;
+    wrong["listeners"][0]["spf_mode"] = "off";
+    expect_true(f.rejects(smtp, wrong, "listeners[0]"), "no-op per-listener verification key rejected");
+    wrong = input;
+    wrong["listeners"][0]["auth_policy"] = "on";
+    expect_true(f.rejects(smtp, wrong, "listeners[0].auth_policy"), "spool role requires matching explicit auth");
+    wrong = input;
+    wrong["listeners"][1]["port"] = UINT64_MAX;
+    expect_true(f.rejects(smtp, wrong, "listeners[1].port"), "overflowing listener port rejected");
+    wrong["listeners"][1]["port"] = 20525;
+    expect_true(f.rejects(smtp, wrong, "listeners[1].port"), "duplicate listener port rejected");
+    wrong = input;
+    wrong["smtp"]["outbound_ports"] = {2525};
+    expect_true(f.rejects(smtp, wrong, "smtp"), "flat outbound aliases rejected");
+
+    input = Fixture::server("smtp");
+    input["smtp"]["storage_writer"] = {{"body_routing", {{"smtp_write_source", "relay-files"}}},
+                                       {"s3", {{"split_upload_concurrency", 16}}}};
+    expect_true(f.load(smtp, input) && smtp.storage_writer.body_routing.smtp_write_source == "relay-files" &&
+                smtp.storage_writer.s3.split_upload_concurrency == 16 && smtp.storage.body_routing->sources.size() == 1,
+                "SMTP writer selects from the shared read registry without owning provider fields");
+    wrong = input;
+    wrong["smtp"]["storage_writer"]["body_routing"]["smtp_write_source"] = "unknown";
+    expect_true(f.rejects(smtp, wrong, "smtp.storage_writer.body_routing.smtp_write_source"), "unknown write source rejected");
+    wrong = input;
+    wrong["smtp"]["storage_writer"]["s3"]["split_upload_concurrency"] = 33;
+    expect_true(f.rejects(smtp, wrong, "smtp.storage_writer.s3.split_upload_concurrency"), "SMTP split concurrency bounded");
+    ImapConfig imap;
+    expect_true(f.load(imap, Fixture::server("imap")) && imap.storage == smtp.storage,
+                "SMTP and retrieval share the same provider and read registry snapshot");
+    resources["storage"]["body_routing"]["smtp_write_source"] = "relay-files";
+    Fixture::write(f.resources, resources);
+    expect_true(f.rejects(imap, Fixture::server("imap"), "storage.body_routing") &&
+                f.rejects(smtp, input, "storage.body_routing"), "shared storage rejects embedded SMTP writer options");
+}
+
+void test_storage_runtime() {
+    using mail_system::storage::StorageConfig;
+    const auto defaults = StorageConfig::from_json(json::object()).local.runtime_config;
+    expect_true(defaults.commit_mode == pr::LocalCommitMode::Offload && defaults.commit_threads == 2 &&
+                defaults.max_pending_commits == 64 && defaults.max_pending_commit_bytes == 64ull * 1024 * 1024,
+                "common storage keeps bounded offload defaults");
+    auto rejected = [](const char* field, const json& value) {
+        try { (void)StorageConfig::from_json({{"local", {{field, value}}}}); }
+        catch (const std::invalid_argument&) { return true; }
+        return false;
+    };
+    expect_true(rejected("commit_mode", "bogus") && rejected("commit_mode", false), "invalid commit modes rejected");
+    for (const char* field : {"commit_threads", "max_pending_commits", "max_pending_commit_bytes"}) {
+        for (const auto& value : {json(0), json(-1), json(1.5), json(true), json("2"), json(nullptr),
+                                  json::parse("18446744073709551616")})
+            expect_true(rejected(field, value), "invalid or overflowing local storage limits rejected");
+    }
 }
 
 } // namespace
 
 int main() {
     std::printf("server_config_test\n");
-
-    // 1. 监听器类型字符串互转
-    expect_true(pr::listener_type_to_string(ListenerType::SSL) == std::string("ssl"),
-                "SSL -> ssl");
-    expect_true(pr::listener_type_to_string(ListenerType::TCP) == std::string("tcp"),
-                "TCP -> tcp");
-    expect_true(pr::listener_type_from_string("ssl") == ListenerType::SSL,
-                "ssl -> SSL");
-    expect_true(pr::listener_type_from_string("tcp") == ListenerType::TCP,
-                "tcp -> TCP");
-    expect_true(pr::listener_type_from_string("bogus") == ListenerType::TCP,
-                "unknown type defaults to TCP");
-
-    // 2. 默认值
-    {
-        ServerConfig c;
-        expect_true(c.address == "0.0.0.0", "default address");
-        expect_true(c.io_backend == "asio", "default Asio backend");
-        expect_true(c.maxMessageSize == 1024 * 1024, "default maxMessageSize 1MB");
-        expect_true(c.maxConnections == 1000, "default maxConnections");
-        expect_true(c.max_auth_attempts == 3, "default max_auth_attempts");
-        expect_true(c.enable_tls1_3, "tls1.3 on by default");
-        expect_true(c.log_level == "info", "default log_level");
-        expect_true(c.listeners.empty(), "default no listeners");
-    }
-
-    // 3. loadFromJson：完整字段解析
-    {
-        ServerConfig c;
-        nlohmann::json j = {
-            {"address", "127.0.0.1"},
-            {"io_backend", "native"},
-            {"maxMessageSize", 2048},
-            {"maxConnections", 500},
-            {"connection_timeout", 120},
-            {"read_timeout", 30},
-            {"write_timeout", 20},
-            {"max_auth_attempts", 5},
-            {"log_level", "debug"},
-            {"log_to_console", false},
-            {"enable_tls1_3", false},
-            {"certFile", "certs/cert.pem"},
-            {"listeners", {
-                {{"type", "tcp"}, {"port", 25}, {"advertise_starttls", false}},
-                {{"type", "ssl"}, {"port", 465}},
-                {{"type", "ssl"}, {"port", 0}}       // port 0 应被过滤
-            }}
-        };
-        expect_true(c.loadFromJson(j, "/srv/base"), "loadFromJson returns true");
-        expect_true(c.address == "127.0.0.1", "address parsed");
-        expect_true(c.io_backend == "native", "native backend parsed");
-        expect_true(c.maxMessageSize == 2048, "maxMessageSize parsed");
-        expect_true(c.max_auth_attempts == 5, "max_auth_attempts parsed");
-        expect_true(c.log_level == "debug", "log_level parsed");
-        expect_true(!c.enable_tls1_3, "tls1.3 flag parsed");
-        expect_true(c.listeners.size() == 2, "port 0 listener filtered out");
-        expect_true(c.listeners[0].type == ListenerType::TCP &&
-                    c.listeners[0].port == 25, "tcp listener parsed");
-        expect_true(c.listeners[1].type == ListenerType::SSL &&
-                    c.listeners[1].port == 465, "ssl listener parsed");
-        expect_true(!c.listeners[0].advertise_starttls, "advertise_starttls=false parsed");
-        expect_true(c.listeners[1].advertise_starttls, "advertise_starttls defaults true");
-        // 相对路径解析：resolve_path 把 base_dir 当「文件路径」取其 parent 再拼相对路径
-        // （loadFromFile 传进来的其实是目录 → 存在 off-by-one，这里记录实际行为：
-        //  base_dir=/srv/base 时解析到 /srv/certs/... 而非 /srv/base/certs/...）
-        expect_true(c.certFile == "/srv/certs/cert.pem", "relative path resolved vs base_dir(parent)");
-        // resolve_path 的直接契约：第一个参数是文件路径时，相对路径相对其目录解析
-        expect_true(ServerConfig::resolve_path("/srv/base/config.json", "certs/cert.pem")
-                    == "/srv/base/certs/cert.pem", "resolve_path resolves vs config file dir");
-        expect_true(ServerConfig::resolve_path("/x", "").empty(), "empty relative path -> empty");
-    }
-
-    // 4. loadFromJson：缺失字段保默认
-    {
-        ServerConfig c;
-        expect_true(c.loadFromJson(nlohmann::json{{"listeners", nlohmann::json::array()}},
-                                   ""), "empty listeners json ok");
-        expect_true(c.max_auth_attempts == 3, "missing field keeps default");
-        expect_true(c.address == "0.0.0.0", "missing address keeps default");
-        expect_true(c.io_backend == "asio", "missing backend keeps Asio default");
-        expect_true(ListenerConfig().advertise_starttls, "advertise_starttls defaults true");
-    }
-
-    // 5. listener_map / find_listener
-    {
-        ServerConfig c;
-        c.listeners = {ListenerConfig(ListenerType::TCP, 25),
-                       ListenerConfig(ListenerType::SSL, 465)};
-        auto m = c.listener_map();
-        expect_true(m.size() == 2, "listener_map size");
-        expect_true(m.count(25) == 1 && m[25].type == ListenerType::TCP, "map has port 25");
-        expect_true(m.count(465) == 1 && m[465].type == ListenerType::SSL, "map has port 465");
-        const ListenerConfig* lc = c.find_listener(465);
-        expect_true(lc && lc->port == 465 && lc->type == ListenerType::SSL,
-                    "find_listener hits");
-        expect_true(c.find_listener(999) == nullptr, "find_listener misses");
-    }
-
-    // 6. validate 规则
-    {
-        ServerConfig c;    // 空 listeners
-        expect_true(!c.validate(), "empty listeners rejected");
-
-        ServerConfig c2;
-        c2.listeners.push_back(ListenerConfig(ListenerType::TCP, 0));   // port 0
-        expect_true(!c2.validate(), "zero port rejected");
-
-        ServerConfig c3;
-        c3.listeners.push_back(ListenerConfig(ListenerType::TCP, 25));
-        c3.io_thread_count = 0;
-        expect_true(!c3.validate(), "zero io_thread_count rejected");
-
-        ServerConfig c4;
-        c4.listeners.push_back(ListenerConfig(ListenerType::TCP, 25));
-        c4.read_timeout = 0;
-        expect_true(!c4.validate(), "zero read_timeout rejected");
-
-        ServerConfig c5;
-        c5.listeners.push_back(ListenerConfig(ListenerType::TCP, 25));
-        expect_true(c5.validate(), "valid tcp-only config accepted");
-    }
-
-#ifdef USE_SSL
-    // 7. SSL 监听器缺证书 → 校验失败（仅 USE_SSL 构建下成立）
-    {
-        ServerConfig c;
-        c.listeners.push_back(ListenerConfig(ListenerType::SSL, 465));
-        expect_true(!c.validate(), "ssl listener without certs rejected");
-
-        ServerConfig c2;
-        c2.listeners.push_back(ListenerConfig(ListenerType::SSL, 465));
-        c2.certFile = "/srv/cert.pem";
-        c2.keyFile  = "/srv/key.pem";
-        expect_true(c2.validate(), "ssl listener with certs accepted");
-    }
-#endif
-
-    // 8. outbound.default_route (catch-all 兜底路由) + static_routes 解析
-    //    派生 mail_system::ServerConfig 的完整解析入口是 loadFromFile（基类 loadFromJson
-    //    只解析 framework 层字段）。用临时 JSON 文件走 loadFromFile 验证 outbound 块。
-    {
-        auto dir = test_support::temp_root() / "pr_cfg_default_route_test";
-        std::filesystem::create_directories(dir);
-        auto cfg = dir / "ob.json";
-        nlohmann::json j = {
-            {"outbound", {
-                {"helo_domain", "mx2.scut.email"},
-                {"static_routes", {{"b.local", {{"host", "127.0.0.1"}, {"port", 10026}}}}},
-                {"default_route", {{"host", "107.174.127.252"}, {"port", 25}}}
-            }}
-        };
-        { std::ofstream o(cfg); o << j.dump(); }
-        mail_system::ServerConfig c;
-        expect_true(c.loadFromFile(cfg.string()), "loadFromFile returns true (outbound config)");
-        expect_true(c.outbound_helo_domain == "mx2.scut.email", "helo_domain parsed");
-        expect_true(c.outbound_default_route.host == "107.174.127.252" &&
-                    c.outbound_default_route.port == 25, "default_route parsed");
-        auto it = c.outbound_static_routes.find("b.local");
-        expect_true(it != c.outbound_static_routes.end() &&
-                    it->second.host == "127.0.0.1" && it->second.port == 10026,
-                    "static_routes still parsed alongside default_route");
-        std::filesystem::remove_all(dir);
-    }
-
-    // 9. storage.local runtime defaults and strict startup-only JSON fields.
-    {
-        using mail_system::storage::StorageConfig;
-        const auto defaults = StorageConfig::from_json(nlohmann::json::object());
-        const auto& runtime = defaults.local.runtime_config;
-        expect_true(runtime.commit_mode == pr::LocalCommitMode::Offload,
-                    "local commits default to offload");
-        expect_true(runtime.commit_threads == 2 && runtime.max_pending_commits == 64 &&
-                    runtime.max_pending_commit_bytes == 64ull * 1024 * 1024,
-                    "bounded local runtime defaults");
-        const auto parsed = StorageConfig::from_json({{"local", {
-            {"mail_path", "mail"}, {"attachment_path", "attachments"},
-            {"commit_mode", "inline"}, {"commit_threads", 3},
-            {"max_pending_commits", 7}, {"max_pending_commit_bytes", 4096}}}}, "/base");
-        expect_true(parsed.local.mail_path == "/base/mail" &&
-                    parsed.local.attachment_path == "/base/attachments",
-                    "local paths still resolve with runtime fields");
-        expect_true(parsed.local.runtime_config.commit_mode == pr::LocalCommitMode::Inline &&
-                    parsed.local.runtime_config.commit_threads == 3 &&
-                    parsed.local.runtime_config.max_pending_commits == 7 &&
-                    parsed.local.runtime_config.max_pending_commit_bytes == 4096,
-                    "explicit local runtime settings parsed");
-        const auto offload = StorageConfig::from_json({{"local", {{"commit_mode", "offload"}}}});
-        expect_true(offload.local.runtime_config == runtime, "explicit offload equals defaults");
-
-        auto rejected = [&](const char* field, const nlohmann::json& value) {
-            try {
-                (void)StorageConfig::from_json({{"local", {{field, value}}}});
-                return false;
-            } catch (const std::exception&) { return true; }
-        };
-        for (const auto& value : {nlohmann::json("bogus"), nlohmann::json(""),
-                                  nlohmann::json("OFFLOAD"), nlohmann::json(0),
-                                  nlohmann::json(false), nlohmann::json(nullptr)})
-            expect_true(rejected("commit_mode", value), "invalid local commit mode rejected");
-        for (const char* field : {"commit_threads", "max_pending_commits", "max_pending_commit_bytes"}) {
-            for (const auto& value : {nlohmann::json(0), nlohmann::json(-1),
-                                      nlohmann::json(1.5), nlohmann::json(true),
-                                      nlohmann::json("2"), nlohmann::json(nullptr),
-                                      nlohmann::json::parse("18446744073709551616")})
-                expect_true(rejected(field, value), "invalid/overflowing local runtime limit rejected");
-            // Inline remains bounded configuration, not an excuse to accept zeros.
-            bool inline_zero_rejected = false;
-            try {
-                (void)StorageConfig::from_json({{"local", {{"commit_mode", "inline"}, {field, 0}}}});
-            } catch (const std::exception&) { inline_zero_rejected = true; }
-            expect_true(inline_zero_rejected, "inline rejects zero local runtime limits too");
-        }
-
-        auto path = test_support::temp_root() / "local-runtime-config.json";
-        { std::ofstream output(path); output << nlohmann::json{{"storage", {{"local", {
-            {"commit_mode", "inline"}, {"commit_threads", 3},
-            {"max_pending_commits", 7}, {"max_pending_commit_bytes", 4096}}}}}}; }
-        mail_system::ServerConfig config;
-        expect_true(config.loadFromFile(path.string()) &&
-                    config.storage.local.runtime_config == parsed.local.runtime_config,
-                    "server file loader preserves local runtime configuration");
-    }
-
-    // 10. Snowflake identity is optional, but both top-level IDs must be valid.
-    {
-        using nlohmann::json;
-        constexpr const char* worker = "snowflake_worker_id";
-        constexpr const char* datacenter = "snowflake_datacenter_id";
-        const auto path = test_support::temp_path("snowflake-config.json");
-        mail_system::ServerConfig config;
-        auto load = [&](const json& value) {
-            { std::ofstream output(path); output << value; }
-            try {
-                return config.loadFromFile(path);
-            } catch (const std::invalid_argument&) {
-                return false;
-            }
-        };
-
-        expect_true(config.snowflake_identity() == std::make_pair(uint16_t{0}, uint16_t{0}) &&
-                    !config.snowflake_identity_explicit, "Snowflake defaults to implicit (0, 0)");
-        expect_true(load({{worker, 0}, {datacenter, 31}}) && config.snowflake_identity_explicit &&
-                    config.snowflake_worker_id == 0 && config.snowflake_datacenter_id == 31,
-                    "Snowflake fields accept and preserve both boundary values");
-        auto inherited = mail_system::ServerConfig{};
-        inherited.inherit_snowflake_identity(config);
-        expect_true(inherited.snowflake_identity() == config.snowflake_identity() &&
-                    !inherited.snowflake_identity_explicit, "omitted identity inherits its peer's values");
-        expect_true(!load({{worker, 0}}) && !load({{datacenter, 31}}),
-                    "both Snowflake fields are required when either is present");
-        for (const auto& value : {json(-1), json(32), json(65536), json(1.0), json(true),
-                                  json("1"), json(nullptr), json::array(), json::object(),
-                                  json::parse("18446744073709551615"),
-                                  json::parse("18446744073709551616")}) {
-            expect_true(!load({{worker, value}, {datacenter, 0}}), "invalid Snowflake worker ID rejected");
-            expect_true(!load({{worker, 0}, {datacenter, value}}), "invalid Snowflake datacenter ID rejected");
-        }
-        expect_true(config.snowflake_identity() == inherited.snowflake_identity(),
-                    "failed parsing does not partially change identity");
-        expect_true(load({{worker, 0}, {datacenter, 0}}) && config.snowflake_identity_explicit,
-                    "explicit (0, 0) is distinct from an omitted identity");
-        config.inherit_snowflake_identity(inherited);
-        expect_true(config.snowflake_datacenter_id == 0, "explicit identity is not overwritten by its peer");
-        expect_true(load({{worker, 31}, {datacenter, 0}}) && load(json::object()) &&
-                    config.snowflake_identity() == std::make_pair(uint16_t{0}, uint16_t{0}) &&
-                    !config.snowflake_identity_explicit, "omitting both fields restores the file's default");
-    }
-
-    // Explicit ACK policies round-trip without changing the legacy defaults.
-    {
-        using mail_system::InboundAckMode;
-        using nlohmann::json;
-        constexpr const char* ack = "inbound_ack_mode";
-        const auto path = test_support::temp_path("smtp-ack-config.json");
-        const auto db = test_support::temp_path("smtp-ack-db-config.json");
-        std::ofstream(db) << "{}";
-        auto load = [&](mail_system::ServerConfig& config, const json& value) {
-            { std::ofstream output(path); output << value; }
-            try { return config.loadFromFile(path); }
-            catch (const std::exception&) { return false; }
-        };
-        mail_system::ServerConfig config;
-        expect_true(load(config, json::object()) && config.inbound_ack_mode == InboundAckMode::AFTER_PERSIST,
-                    "omitted ACK mode preserves the legacy default");
-        expect_true(load(config, {{ack, "after_enqueue"}}) && config.inbound_ack_mode == InboundAckMode::AFTER_ENQUEUE,
-                    "legacy enqueue still parses without a database");
-        const std::pair<const char*, InboundAckMode> modes[] = {
-            {"after_memory_enqueue", InboundAckMode::AFTER_MEMORY_ENQUEUE},
-            {"after_db_publish", InboundAckMode::AFTER_DB_PUBLISH},
-        };
-        for (auto [name, mode] : modes) {
-            expect_true(!load(config, {{ack, name}, {"use_database", false}}), "explicit ACK requires a queue");
-            expect_true(load(config, {{ack, name}, {"use_database", true}, {"db_config_file", db}}) &&
-                        config.inbound_ack_mode == mode &&
-                        std::string(mail_system::inbound_ack_mode_to_string(mode)) == name,
-                        "explicit ACK policy round-trips");
-            expect_true(load(config, {{"db_config_file", db}}) && config.inbound_ack_mode == mode,
-                        "omitting ACK mode on reload retains the explicit policy");
-        }
-        for (const auto& value : {json("after_body_commit"), json("after_durable_spool"),
-                                  json("after_db_publsh"), json(""), json(false), json(nullptr)}) {
-            expect_true(!load(config, {{ack, value}, {"use_database", true}, {"db_config_file", db}}),
-                        "unavailable or misspelled ACK configuration is rejected");
-        }
-        const json listeners = json::array({
-            {{"port", 20525}, {"auth_policy", "off"}, {"inbound_spool", true}},
-            {{"port", 20465}, {"type", "ssl"}, {"auth_policy", "on"}, {ack, "after_memory_enqueue"}},
-            {{"port", 20587}, {"auth_policy", "on"}, {ack, "after_db_publish"}},
-            {{"port", 20252}},
-        });
-        json mixed{{ack, "after_enqueue"}, {"use_database", true}, {"db_config_file", db}, {"listeners", listeners}};
-        expect_true(load(config, mixed) && config.mail_listeners.at(0).uses_inbound_spool() &&
-                        config.mail_listeners.at(1).effective_ack(config.inbound_ack_mode) == InboundAckMode::AFTER_MEMORY_ENQUEUE &&
-                        config.mail_listeners.at(2).effective_ack(config.inbound_ack_mode) == InboundAckMode::AFTER_DB_PUBLISH &&
-                        config.mail_listeners.at(3).effective_ack(config.inbound_ack_mode) == InboundAckMode::AFTER_ENQUEUE &&
-                        !config.all_ordinary_inbound_ack_wait_for_db(), "listener ACK overrides and global fallback stay distinct");
-        mixed["listeners"][0][ack] = "after_durable_spool";
-        expect_true(load(config, mixed), "equivalent spool alias and explicit selector are accepted");
-        mixed["listeners"][0][ack] = "after_db_publish";
-        expect_true(!load(config, mixed), "conflicting listener ACK selectors are rejected");
-        mixed["listeners"] = listeners;
-        mixed["use_database"] = false;
-        expect_true(!load(config, mixed), "a listener override requires a queue even with a legacy default");
-        mixed["use_database"] = true;
-        mixed["listeners"][3]["port"] = 20465;
-        bool duplicate_rejected = false;
-        if (load(config, mixed)) {
-            try { mail_system::validate_inbound_ack_listeners(config); }
-            catch (const std::invalid_argument&) { duplicate_rejected = true; }
-        }
-        expect_true(duplicate_rejected, "listener ACKs cannot share an ambiguous bound port");
-        mixed["listeners"][1]["port"] = UINT64_MAX;
-        expect_true(!load(config, mixed), "an explicit policy rejects a port that would narrow to a valid port");
-
-        const std::string uuid(32, 'b');
-        const json relay_listener{{"port", 22525}, {"auth_policy", "off"}, {ack, "after_durable_spool"},
-                                  {"spool_role", "trusted_relay"}};
-        const json relay{{ack, "after_enqueue"}, {"use_database", true}, {"db_config_file", db},
-                         {"external_delivery_enabled", true}, {"system_domain", "relay.fixture"},
-                         {"trusted_relay_networks", json::array({"127.0.0.1"})},
-                         {"listeners", json::array({relay_listener})},
-                         {"inbound_spool", {{"journal_root", "/test-journal"}, {"journal_uuid", std::string(32, 'a')},
-                                            {"write_source", "relay-files"}, {"mariadb_writer_uuid", uuid}}},
-                         {"storage", {{"body_routing", {{"sources", json::array({
-                             {{"id", "relay-files"}, {"kind", "local_file"}, {"root", "/test-bodies"}},
-                         })}}}}}};
-        auto spool_valid = [&] {
-            try { mail_system::validate_inbound_spool_config(config); return true; }
-            catch (const std::invalid_argument&) { return false; }
-        };
-        expect_true(load(config, relay), "relay spool settings parse without provisioning resources");
-        config.db_pool_config.achieve = "mysql";
-        expect_true(!spool_valid(), "the trusted relay profile cannot use the UID32 writer by mistake");
-        config.db_pool_config.achieve = "mariadb";
-        expect_true(spool_valid(), "a MariaDB spool has a single scoped relay profile");
-        config.trusted_relay_networks = {"0.0.0.0/0"};
-        expect_true(!spool_valid(), "a durable trusted relay cannot whitelist all public IPv4 sources");
-        config.trusted_relay_networks = {"127.0.0.1"};
-        if (config.inbound_spool) config.inbound_spool->mariadb_writer_uuid.assign(32, '0');
-        expect_true(!spool_valid(), "MariaDB replay requires a nonzero provisioned writer generation");
-    }
-
+    const Fixture fixture;
+    test_framework();
+    test_envelopes(fixture);
+    test_resources(fixture);
+    test_snowflake(fixture);
+    test_smtp(fixture);
+    test_storage_runtime();
     std::printf("  pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

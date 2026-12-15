@@ -2,7 +2,6 @@
 #define TRADITIONAL_IMAPS_FSM_TPP
 
 #include <exception>
-#include "framework/server_base.h"   // config_snapshot() 的完整类型（idle_poll_interval_ms）
 #include "mail_system/back/storage/mail_object_key_layout.h"
 #include "mail_system/back/storage/routed_mail_body_provider.h"
 #include "mail_system/back/mailServer/imaps_server.h"
@@ -289,7 +288,7 @@ void TraditionalImapsFsm<ConnectionType>::start_auth_verify(
 {
     // 自动补 @domain（兼容只传本地部分的客户端）
     if (!username.empty() && username.find('@') == std::string::npos) {
-        auto config = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
+        auto config = static_cast<ImapsSession<ConnectionType>*>(session.get())->get_server()->typed_config_snapshot();
         username += "@" + config->system_domain;
         LOG_IMAP_DEBUG("Auto-domain applied: {}@{}", username, config->system_domain);
     }
@@ -1667,7 +1666,7 @@ void TraditionalImapsFsm<ConnectionType>::handle_starttls(
                 LOG_IMAP_ERROR("Error sending STARTTLS response: {}", ec.message());
                 return;
             }
-            auto server = static_cast<ImapsServer*>(static_cast<MailServerBase*>(self->get_server()));
+            auto server = static_cast<ImapsServer*>(self->get_server());
             auto trace = self->take_trace_buffer();   // 交接给 TLS 会话，延续对话记录
             server->handoff_starttls(self->release_connection(), std::move(trace));
         }
@@ -2522,8 +2521,8 @@ void TraditionalImapsFsm<ConnectionType>::handle_idle(
             if (!ctx) return;
 
             // 轮询间隔：会话存活期间配置不变，这里读一次即可
-            if (auto server = s->get_server()) {
-                if (auto cfg = server->config_snapshot()) {
+            if (auto server = static_cast<ImapsSession<ConnectionType>*>(s.get())->get_server()) {
+                if (auto cfg = server->typed_config_snapshot()) {
                     ctx->idle_poll_interval_ms =
                         static_cast<int>(cfg->idle_poll_interval_ms);
                 }

@@ -18,6 +18,9 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mail_config_fixture import resources_config, server_config, write_server_config
+
 
 ROOT = Path(__file__).resolve().parents[2]
 SQL_DIR = ROOT / "config/sql"
@@ -226,18 +229,22 @@ def check_bootstrap(db, filename):
 @contextmanager
 def mail_server(db, binary, port):
     cfg = db.temp / f"{binary}.json"
-    cfg.write_text(json.dumps({
-        "address": "127.0.0.1", "system_domain": "uid.test", "use_database": True,
-        "db_config_file": str(db.temp / "db.json"), "metrics_enabled": False,
-        "listeners": [{"type": "tcp", "port": port, "auth_policy": "off", "advertise_starttls": False}],
-        "io_thread_count": 2, "worker_thread_count": 2, "perf_mode": True,
-        "external_delivery_enabled": False, "dnsbl_enabled": False, "intrusion_detection_enabled": False,
-        "inbound_auth_policy": "off", "inbound_spf_mode": "off", "inbound_dkim_mode": "off",
-        "inbound_dmarc_mode": "off", "persist_min_available_memory_mb": 0,
-        "log_to_console": True, "log_to_file": False,
-        "storage": {"provider": "local", "local": {"mail_path": str(db.temp / "mail"),
-                                                      "attachment_path": str(db.temp / "attachments")}},
-    }))
+    protocol = 'smtp' if binary == 'smtpsServer' else 'imap'
+    listener = dict(type='tcp', port=port)
+    options = None
+    if protocol == 'smtp':
+        listener.update(auth_policy='off', advertise_starttls=False)
+        options = dict(inbound_ack_mode='after_persist', external_delivery_enabled=False, dnsbl_enabled=False,
+                       inbound_auth_policy='off', inbound_spf_mode='off', inbound_dkim_mode='off',
+                       inbound_dmarc_mode='off', persist_min_available_memory_mb=0)
+    config = server_config(protocol, [listener], perf_mode=True, options=options,
+                           transport=dict(address='127.0.0.1', metrics={'enabled': False},
+                                          io_thread_count=2, worker_thread_count=2, intrusion_detection_enabled=False,
+                                          log_to_console=True, log_to_file=False))
+    resources = resources_config(system_domain='uid.test', use_database=True, db_config_file=str(db.temp / 'db.json'),
+                                 storage={'provider': 'local', 'local': {'mail_path': str(db.temp / 'mail'),
+                                          'attachment_path': str(db.temp / 'attachments')}})
+    write_server_config(cfg, config, resources)
     log_path = db.temp / f"{binary}.log"
     with log_path.open("w") as log:
         server = subprocess.Popen([str(ROOT / "build" / binary), "-c", str(cfg)],

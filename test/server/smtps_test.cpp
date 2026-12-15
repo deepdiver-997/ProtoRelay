@@ -1,6 +1,6 @@
 #include "mail_system/back/mailServer/smtps_server.h"
 #include "mail_system/back/cli/help_text.h"
-#include "mail_system/back/bootstrap.h"
+#include "startup_config.h"
 #include "mail_system/back/common/logger.h"
 #include <iostream>
 #include <memory>
@@ -24,6 +24,7 @@ struct CliOptions {
     std::string config_path = kDefaultConfigPath;
     bool show_help = false;
     bool show_version = false;
+    bool check_config = false;
 };
 
 bool parse_cli_options(int argc, char* argv[], CliOptions& options, std::string& error) {
@@ -45,6 +46,10 @@ bool parse_cli_options(int argc, char* argv[], CliOptions& options, std::string&
             return true;
         }
 
+        if (arg == "--check-config") {
+            options.check_config = true;
+            continue;
+        }
         if (arg == "-c" || arg == "--config") {
             if (i + 1 >= argc || argv[i + 1] == nullptr) {
                 error = "Missing config path after " + arg;
@@ -107,10 +112,10 @@ int main(int argc, char* argv[]) {
     pthread_sigmask(SIG_BLOCK, &g_sigset, nullptr);
 
     #ifdef GNU_LINUX
-    std::cout << "Remember to execute 'sudo setcap 'cap_net_bind_service=+ep' " << argv[0] << "' to allow binding to privileged ports without running as root." << std::endl;
+    if (!options.check_config) std::cout << "Remember to execute 'sudo setcap 'cap_net_bind_service=+ep' " << argv[0] << "' to allow binding to privileged ports without running as root." << std::endl;
     #endif
 
-    std::cout << "ProtoRelay starting..." << std::endl;
+    if (!options.check_config) std::cout << "ProtoRelay starting..." << std::endl;
 
     bootstrap::ShutdownScope shutdown;
     shutdown.add_server(g_server);
@@ -118,35 +123,23 @@ int main(int argc, char* argv[]) {
         std::string config_path = options.config_path;
 
         // 加载配置
-        ServerConfig config;
-        if (!config.loadFromFile(config_path)) {
-            std::cerr << "Failed to load config file: " << config_path << std::endl;
-            return 1;
+        auto config = cli::load_startup_config<SmtpConfig>(config_path);
+        if (options.check_config) {
+            std::cout << "Config OK: " << config_path << '\n';
+            return 0;
         }
 
         algorithm::initialize_snowflake_generator(config.snowflake_worker_id, config.snowflake_datacenter_id);
 
         // Initialize logger from config so runtime log path/level are respected.
-        Logger::get_instance().init(
-            config.log_file,
-            1024 * 1024 * 5,
-            3,
-            Logger::string_to_level(config.log_level),
-            config.log_to_console,
-            config.log_to_file
-        );
+        cli::initialize_startup_logging(config);
         LOG_SERVER_INFO("Loaded config file: {}", config_path);
-        std::cout << "config:\n";
-        config.show();
-        std::cout << std::endl;
 
         // 创建服务器
-        mail_system::bootstrap::Options bootstrap_options;
-        bootstrap_options.enable_routed_smtp_writes = true;
-        auto res = mail_system::bootstrap::assemble(config, bootstrap_options);
+        auto res = bootstrap::assemble(config);
         shutdown.add_resources(res);
         g_server = std::make_unique<SmtpsServer>(config, res.io_pool, res.worker_pool, res.shard_router);
-        g_server->m_configFilePath = config_path;
+        g_server->set_config_file_path(config_path);
 
         // 启动服务器
         g_server->start();
@@ -160,7 +153,7 @@ int main(int argc, char* argv[]) {
             sigwait(&g_sigset, &sig);
             if (sig == SIGHUP) {
                 LOG_SERVER_INFO("SIGHUP reload");
-                g_server->reload_config(g_server->m_configFilePath);
+                g_server->reload_config();
                 continue;
             }
             break;  // SIGINT / SIGTERM

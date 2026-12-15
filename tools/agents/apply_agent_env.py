@@ -4,11 +4,11 @@
 只改 worktree 内的文件，绝不碰 hub：
   config/db_config.json                    database → AGENT_DB
   config/smtpsConfig.json / imapsConfig.json / pop3Config.json / webmailConfig.json
-  test/config/smtps_test.json / imaps_test.json
-      listeners[].port、metrics_port、metrics.port   按下面的端口映射表平移到独占端口段
-      log_file、storage.local.mail_path/attachment_path  以 /tmp/ 开头的改到 AGENT_TMP_ROOT 下
-      address 0.0.0.0 → 127.0.0.1（agent 的服务只在本机回环可见）
-  outbound.* 是外发目标端口，绝不改。
+      仅处理 v2：listeners[].port、transport.metrics.port 平移到独占端口段，
+      transport.address 改为回环；/tmp/ 下的日志和存储移动到 AGENT_TMP_ROOT。
+      若需改写 resources_file，写独立 worktree 副本，保留原资源文件。
+  test/config/ 下的测试配置由 setup_test_env.py 生成。
+  smtp.outbound / webmail.outbound 是外发目标，绝不改。
 
 映射表（标准/测试端口 → .agent-env 字段）：
   2525→SMTP_TCP  8465→SMTP_SSL  8587→SMTP_SUBMISSION  1414→IMAP_TCP  8993→IMAP_SSL
@@ -21,6 +21,7 @@
 import argparse
 import json
 import os
+from pathlib import Path
 import sys
 
 PORT_MAP = {
@@ -47,8 +48,6 @@ SERVER_CONFIGS = [
     "config/imapsConfig.json",
     "config/pop3Config.json",
     "config/webmailConfig.json",
-    "test/config/smtps_test.json",
-    "test/config/imaps_test.json",
 ]
 DB_CONFIGS = ["config/db_config.json"]
 
@@ -90,24 +89,37 @@ def remap_tmp_path(value, env, changes, where):
 
 
 def patch_server_config(cfg, env, changes):
-    if cfg.get("address") == "0.0.0.0":
-        cfg["address"] = "127.0.0.1"
-        changes.append("address: 0.0.0.0 → 127.0.0.1")
-    for i, lst in enumerate(cfg.get("listeners") or []):
-        if isinstance(lst, dict) and isinstance(lst.get("port"), int):
-            lst["port"] = remap_port(lst["port"], env, changes, f"listeners[{i}].port")
-    if isinstance(cfg.get("metrics_port"), int):
-        cfg["metrics_port"] = remap_port(cfg["metrics_port"], env, changes, "metrics_port")
-    metrics = cfg.get("metrics")
-    if isinstance(metrics, dict) and isinstance(metrics.get("port"), int) and metrics["port"] != 0:
-        metrics["port"] = remap_port(metrics["port"], env, changes, "metrics.port")
-    if "log_file" in cfg:
-        cfg["log_file"] = remap_tmp_path(cfg["log_file"], env, changes, "log_file")
-    local = (cfg.get("storage") or {}).get("local")
-    if isinstance(local, dict):
-        for k in ("mail_path", "attachment_path"):
-            if k in local:
-                local[k] = remap_tmp_path(local[k], env, changes, f"storage.local.{k}")
+    transport = cfg["transport"]
+    if transport.get("address", "0.0.0.0") in ("0.0.0.0", "::"):
+        transport["address"] = "127.0.0.1"
+        changes.append("transport.address: bind only to 127.0.0.1")
+    for i, listener in enumerate(cfg["listeners"]):
+        listener["port"] = remap_port(listener["port"], env, changes, f"listeners[{i}].port")
+    metrics = transport.get("metrics", {})
+    if metrics.get("enabled"):
+        metrics["port"] = remap_port(metrics.get("port", 9090), env, changes, "transport.metrics.port")
+        if metrics.get("bind_address", "127.0.0.1") not in ("127.0.0.1", "::1", "localhost"):
+            metrics["bind_address"] = "127.0.0.1"
+            changes.append("transport.metrics.bind_address: bind only to 127.0.0.1")
+    if "log_file" in transport:
+        transport["log_file"] = remap_tmp_path(transport["log_file"], env, changes, "transport.log_file")
+    spool = cfg.get("smtp", {}).get("inbound_spool", {})
+    if "journal_root" in spool:
+        spool["journal_root"] = remap_tmp_path(spool["journal_root"], env, changes, "smtp.inbound_spool.journal_root")
+
+
+def patch_resources(resources, env, changes):
+    storage = resources.get("storage", {})
+    local = storage.get("local", {})
+    for key in ("mail_path", "attachment_path"):
+        if key in local:
+            local[key] = remap_tmp_path(local[key], env, changes, f"storage.local.{key}")
+    segment = storage.get("local_segment", {})
+    if "root" in segment:
+        segment["root"] = remap_tmp_path(segment["root"], env, changes, "storage.local_segment.root")
+    for index, source in enumerate(storage.get("body_routing", {}).get("sources", [])):
+        if "root" in source:
+            source["root"] = remap_tmp_path(source["root"], env, changes, f"storage.body_routing.sources[{index}].root")
 
 
 def patch_db_config(cfg, env, changes):
@@ -140,6 +152,61 @@ def process(root, rel, env, patch, dry_run):
     return True
 
 
+def inside_worktree(root, path):
+    resolved = path.resolve()
+    if not resolved.is_relative_to(root):
+        raise ValueError("referenced file is outside this worktree")
+    return resolved
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def process_server(root, rel, env, dry_run):
+    path = inside_worktree(root, root / rel)
+    if not path.is_file():
+        return False
+    cfg = read_json(path)
+    if cfg.get("config_version") != 2:
+        print(f"  [!] {rel}: legacy config left untouched; migrate to version 2 before starting the server")
+        return False
+    resources_path = inside_worktree(root, path.parent / cfg["resources_file"])
+    resources = read_json(resources_path)
+    if resources.get("config_version") != 2:
+        raise ValueError("expected version 2 resources")
+    changes = []
+    patch_server_config(cfg, env, changes)
+    resource_changes = []
+    patch_resources(resources, env, resource_changes)
+    if resources.get("use_database"):
+        db_path = inside_worktree(root, resources_path.parent / resources["db_config_file"])
+        process(root, db_path.relative_to(root), env, patch_db_config, dry_run)
+    if resource_changes:
+        # Keep the same resource base directory so relative references do not move.
+        output = path.with_name(path.stem + "_resources_local.json")
+        if output.parent != resources_path.parent:
+            output = resources_path.with_name(path.stem + "_resources_local.json")
+        output = inside_worktree(root, output)
+        cfg["resources_file"] = os.path.relpath(output, path.parent)
+        if not dry_run:
+            write_json(output, resources)
+        changes.extend(resource_changes)
+    if not changes:
+        print(f"  [=] {rel} (无需改动)")
+        return False
+    print(f"  [~] {rel}")
+    for change in changes:
+        print(f"        {change}")
+    if not dry_run:
+        write_json(path, cfg)
+    return True
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("worktree", help="worktree 根目录")
@@ -147,7 +214,7 @@ def main():
     ap.add_argument("--dry-run", action="store_true", help="只打印不写")
     a = ap.parse_args()
 
-    root = os.path.abspath(a.worktree)
+    root = Path(a.worktree).resolve()
     env_path = a.env or os.path.join(root, ".agent-env")
     if not os.path.isdir(root):
         print(f"worktree 不存在: {root}", file=sys.stderr)
@@ -168,8 +235,12 @@ def main():
         if process(root, rel, env, patch_db_config, a.dry_run):
             touched.append(rel)
     for rel in SERVER_CONFIGS:
-        if process(root, rel, env, patch_server_config, a.dry_run):
-            touched.append(rel)
+        try:
+            if process_server(root, rel, env, a.dry_run):
+                touched.append(rel)
+        except (OSError, KeyError, ValueError) as exc:
+            print(f"  [!] {rel}: cannot apply worktree settings: {exc}", file=sys.stderr)
+            return 1
     # 供调用方（new-worktree.sh）决定哪些被跟踪文件要标 skip-worktree
     print("TOUCHED=" + " ".join(touched))
     return 0

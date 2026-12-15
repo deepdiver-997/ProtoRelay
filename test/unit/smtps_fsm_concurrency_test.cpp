@@ -14,7 +14,7 @@
 #include "mail_system/back/mailServer/fsm/smtps/traditional_smtps_fsm.tpp"
 #include "mail_system/back/mailServer/session/smtps_session.tpp"
 #include "framework/session_base.tpp"
-#include "framework/server_config.h"
+#include "mail_system/back/server_config.h"
 #include "framework/thread_pool/io_thread_pool.h"
 #include "framework/thread_pool/worker_thread_pool.h"
 #include "mail_system/back/persist_storage/persistent_queue.h"
@@ -41,7 +41,8 @@ namespace pq = persist_storage;
 
 // 与 smtps_fsm_test 一致：必须派生自 SmtpsServer（SmtpsSession 构造用 static_cast 读 m_persistentQueue）。
 struct TestServer : SmtpsServer {
-    TestServer(const ServerConfig& c,
+    using SmtpsServer::publish_typed_config;
+    TestServer(const SmtpConfig& c,
                std::shared_ptr<pr::ThreadPoolBase> io,
                std::shared_ptr<pr::ThreadPoolBase> w,
                std::shared_ptr<router::IShardRouter> r)
@@ -82,7 +83,7 @@ struct ConcurrencyTestFixture {
     std::shared_ptr<pq::PersistentQueue> persist_q;
     std::shared_ptr<TestServer> server;
     std::shared_ptr<TraditionalSmtpsFsm<MockConnection>> fsm;
-    ServerConfig cfg;
+    SmtpConfig cfg;
 
     ConcurrencyTestFixture() {
         Logger::get_instance().init("smtps_fsm_concurrency_test.log", 0, 1, pr::LogLevel::off, false, false);
@@ -124,8 +125,6 @@ struct ConcurrencyTestFixture {
         cfg.inbound_spf_mode   = "off";   // 测试按需开启（hard/pass）
         cfg.inbound_dkim_mode  = "off";
         cfg.inbound_dmarc_mode = "off";
-        cfg.mail_storage_path  = test_support::temp_path("smtps_fsm_conc_test_mail");
-        cfg.attachment_storage_path = test_support::temp_path("smtps_fsm_conc_test_att");
         cfg.storage.local.mail_path       = test_support::temp_path("smtps_fsm_conc_test_mail");
         cfg.storage.local.attachment_path = test_support::temp_path("smtps_fsm_conc_test_att");
 
@@ -160,13 +159,13 @@ struct ConcurrencyTestFixture {
         std::filesystem::remove_all(test_support::temp_path("smtps_fsm_conc_test_mail")); std::filesystem::remove_all(test_support::temp_path("smtps_fsm_conc_test_att"));
     }
 
-    // 重新应用配置（FSM 通过 atomic_load 读取 server->m_config）
-    void apply_config(const ServerConfig& c) {
+    // 更新 FSM 下一次读取的配置快照。
+    void apply_config(const SmtpConfig& c) {
         cfg = c;
-        std::atomic_store(&server->m_config, std::make_shared<ServerConfig>(c));
+        server->publish_typed_config(std::make_shared<SmtpConfig>(c));
     }
-    ServerConfig with_spf(const std::string& mode) {
-        ServerConfig c = cfg;
+    SmtpConfig with_spf(const std::string& mode) {
+        SmtpConfig c = cfg;
         c.inbound_spf_mode = mode;
         return c;
     }
@@ -189,7 +188,7 @@ struct ConcurrencyTestFixture {
         h->session = std::make_shared<SmtpsSession<MockConnection>>(
             server.get(), std::move(conn_u), fsm);
 
-        ListenerConfig lc;
+        SmtpListenerConfig lc;
         lc.type        = ListenerType::TCP;
         lc.port        = 25;
         lc.auth_policy = auth_policy;
@@ -524,7 +523,7 @@ TEST(auth_user_db_dirty_status) {
 
 TEST(verify_all_from_file_async) {
     inbound::InboundVerifier::clear_dns_cache();
-    ServerConfig c = fx.cfg;
+    SmtpConfig c = fx.cfg;
     c.inbound_spf_mode   = "off";    // MAIL FROM 不查 SPF → spf_checked=false
     c.inbound_dkim_mode  = "off";
     c.inbound_dmarc_mode = "on";     // DATA_END 触发 verify_all_from_file → DMARC TXT 异步
@@ -559,7 +558,7 @@ TEST(verify_all_from_file_async) {
 
 TEST(verify_all_from_file_dkim_async) {
     inbound::InboundVerifier::clear_dns_cache();
-    ServerConfig c = fx.cfg;
+    SmtpConfig c = fx.cfg;
     c.inbound_spf_mode   = "off";    // MAIL FROM 不查 SPF
     c.inbound_dkim_mode  = "on";     // DATA_END 走 DKIM 异步 DNS（_domainkey TXT）
     c.inbound_dmarc_mode = "off";

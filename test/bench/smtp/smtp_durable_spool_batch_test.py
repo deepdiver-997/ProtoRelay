@@ -588,7 +588,7 @@ def check_routed(probe):
         require(final[:len(before)] == before, 'mixed replay changed stock or previously committed row identity')
 
         # SMTP is idle but still owns the segment writer lock. The readers must
-        # open that source read-only even with smtp_write_source in their config.
+        # open that source read-only from their shared reader resources.
         target.check_imap(final, labels, exact=True, body_routing=segment_active)
         if 'pop3' in probe.ports:
             check_routed_pop3(target, final, labels, segment_active)

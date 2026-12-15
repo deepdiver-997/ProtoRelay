@@ -25,6 +25,9 @@ sys.dont_write_bytecode = True
 from smtp_durable_spool_test import (LOOPBACK, SCHEMA, WORKTREE, MailServer, check_port, interrupt,
                                      isolated_probe, require, smtp_expect, sql, stop, wait_for)
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from mail_config_fixture import resources_config, server_config, write_server_config
+
 SOURCE_DOMAIN = 'outbox-source.invalid'
 SINK_DOMAIN = 'outbox-sink.invalid'
 SENDER = f'sender@{SOURCE_DOMAIN}'
@@ -108,31 +111,26 @@ def smtp_child(probe, root, phase, sink_port, cap, *, router_config=None):
             'refusing outbound configuration outside the assigned IPv4 loopback sink')
     route = {'host': '127.0.0.1', 'port': sink_port}
     config = root / f'{name}.json'
-    config.write_text(json.dumps({
-        'address': LOOPBACK, 'system_name': name, 'system_domain': SOURCE_DOMAIN,
-        'listeners': [{'type': 'tcp', 'port': port, 'auth_policy': 'off', 'advertise_starttls': False,
-                       'spf_mode': 'off', 'dkim_mode': 'off', 'dmarc_mode': 'off'}],
-        'use_database': True, 'db_config_file': str(probe.db_config),
-        'router_config_file': str(router_config) if router_config is not None else '',
-        'io_thread_count': 2, 'worker_thread_count': 4,
-        'snowflake_worker_id': 2, 'snowflake_datacenter_id': 0,
-        'inbound_ack_mode': 'after_db_publish', 'inbound_persist_wait_timeout_ms': 20000,
-        'inbound_mime_parse_limit_bytes': 0, 'persist_min_available_memory_mb': 0,
-        'perf_mode': True, 'inbound_auth_policy': 'off', 'external_delivery_enabled': True,
-        # No disposable credentials are needed. This listener is IPv4 loopback
-        # only; its trusted source skips local/unknown-recipient resolution.
-        'trusted_relay_networks': [LOOPBACK],
-        'inbound_spf_mode': 'off', 'inbound_dkim_mode': 'off', 'inbound_dmarc_mode': 'off',
-        'dnsbl_enabled': False, 'intrusion_detection_enabled': False, 'metrics_enabled': False,
-        'outbound': {'helo_domain': SOURCE_DOMAIN, 'max_attempts': cap,
-                     'rewrite_header_from': False, 'dkim': {'enabled': False},
-                     # Even a missed domain match cannot fall back to MX/A or
-                     # connect anywhere other than this same literal sink.
-                     'static_routes': {SINK_DOMAIN: route}, 'default_route': route},
-        'log_level': 'info', 'log_to_console': True, 'log_to_file': False,
-        'storage': {'provider': 'local', 'local': {'mail_path': str(root / 'mail'),
-                    'attachment_path': str(root / 'attachments'), 'commit_mode': 'offload'}},
-    }))
+    fixture = server_config('smtp', [dict(type='tcp', port=port, auth_policy='off', advertise_starttls=False)],
+                            perf_mode=True, snowflake_worker_id=2, snowflake_datacenter_id=0,
+                            transport=dict(address=LOOPBACK, io_thread_count=2, worker_thread_count=4,
+                                           intrusion_detection_enabled=False, metrics={'enabled': False},
+                                           log_level='info', log_to_console=True, log_to_file=False),
+                            options=dict(inbound_ack_mode='after_db_publish', inbound_persist_wait_timeout_ms=20000,
+                                         inbound_mime_parse_limit_bytes=0, persist_min_available_memory_mb=0,
+                                         inbound_auth_policy='off', external_delivery_enabled=True,
+                                         # Only the loopback source can skip local recipient resolution.
+                                         trusted_relay_networks=[LOOPBACK], inbound_spf_mode='off',
+                                         inbound_dkim_mode='off', inbound_dmarc_mode='off', dnsbl_enabled=False,
+                                         # Even a missed domain match goes to the same literal sink.
+                                         outbound=dict(helo_domain=SOURCE_DOMAIN, max_attempts=cap,
+                                                       rewrite_header_from=False, dkim={'enabled': False},
+                                                       static_routes={SINK_DOMAIN: route}, default_route=route)))
+    resources = resources_config(system_name=name, system_domain=SOURCE_DOMAIN, use_database=True,
+                                 db_config_file=str(probe.db_config), router_config_file=str(router_config or ''),
+                                 storage={'provider': 'local', 'local': {'mail_path': str(root / 'mail'),
+                                          'attachment_path': str(root / 'attachments'), 'commit_mode': 'offload'}})
+    write_server_config(config, fixture, resources)
     env = {key: value for key, value in probe.env.items() if not key.startswith('PR_E2E_')}
     env['PR_E2E_FLUSH_LOGS'] = '1'
     log = root / f'{name}.log'

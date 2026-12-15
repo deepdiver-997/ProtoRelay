@@ -165,7 +165,7 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_greeting_ehlo(
 
     // RFC 5321: EHLO 响应首行必须是服务器自身的域名（非回显客户端 EHLO 参数）。
     // Gmail 会校验该主机名：若服务器自称是 "*.google.com"（回显客户端）会触发安全中止。
-    auto cfg = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
+    auto cfg = static_cast<SmtpsSession<ConnectionType>*>(session.get())->get_server()->typed_config_snapshot();
     std::string helo = cfg->helo_hostname.empty() ? cfg->system_domain : cfg->helo_hostname;
     if (helo.empty()) helo = session->get_last_command_args();
 
@@ -203,7 +203,7 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_starttls(
     session->do_async_write("220 Ready to start TLS\r\n",
         [](std::shared_ptr<pr::SessionBase<ConnectionType>> self, const std::error_code& ec) mutable {
             if (ec) { LOG_SMTP_DETAIL_ERROR("Error sending STARTTLS: {}", ec.message()); return; }
-            auto server = static_cast<SmtpsServer*>(static_cast<MailServerBase*>(self->get_server()));
+            auto server = static_cast<SmtpsServer*>(self->get_server());
             auto trace = self->take_trace_buffer();   // 交接给 TLS 会话，延续对话记录
             server->handoff_starttls(self->release_connection(), std::move(trace));
         });
@@ -246,7 +246,7 @@ void TraditionalSmtpsFsm<ConnectionType>::verify_auth_attempt(
     auto* ctx = static_cast<SmtpsContext*>(session->get_context());
     ctx->reset_auth_attempt();
     if (username.find('@') == std::string::npos) {
-        auto cfg = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
+        auto cfg = static_cast<SmtpsSession<ConnectionType>*>(session.get())->get_server()->typed_config_snapshot();
         username += "@" + cfg->system_domain;
     }
     // 验密回调前暂停读；成功才发布候选身份。失败留痕不包含客户端输入。
@@ -386,7 +386,7 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_mail_from(
         auto* ctx = static_cast<SmtpsContext*>(session->get_context());
         const auto& lc = ctx->listener_config;
         const auto* smtp = static_cast<SmtpsSession<ConnectionType>*>(session.get());
-        const auto cfg = std::atomic_load(&smtp->get_server()->m_config);
+        const auto cfg = smtp->get_server()->typed_config_snapshot();
         if (smtp->uses_inbound_spool() && smtp->inbound_spool_role() == SmtpSpoolRole::trusted_relay &&
             !ip_in_trusted_networks(session->get_client_ip(), cfg->trusted_relay_networks)) {
             engine_.reply_then_settle(session, "550 5.7.1 Relay access denied", SmtpsState::WAIT_AUTH);
@@ -427,7 +427,7 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_mail_from(
         // SPF/配额 proceed 之前确定性拒绝，不依赖 DNS。状态处理与下方 SPF 硬拒
         // 一致：回 WAIT_AUTH 继续读。
         {
-            auto cfg = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
+            auto cfg = static_cast<SmtpsSession<ConnectionType>*>(session.get())->get_server()->typed_config_snapshot();
             const std::string envelope_sender = session->get_last_command_args().substr(
                 addr_start + 1, addr_end - addr_start - 1);
             const auto* smtp = static_cast<SmtpsSession<ConnectionType>*>(session.get());
@@ -452,7 +452,7 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_mail_from(
 
         // MAIL FROM 后续处理（SPF 检查 → 250 / 拒绝）抽成 proceed：
         // 认证账号要先过每日发信配额，通过后再进入 SPF 逻辑
-        auto cfg = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
+        auto cfg = static_cast<SmtpsSession<ConnectionType>*>(session.get())->get_server()->typed_config_snapshot();
         // 认证提交豁免 SPF：SPF 只该管 MTA 间未认证投递（RFC 7208 语义）。
         // 认证客户端已用密码证明身份，且发件人强制等于自身账号，无从伪装，
         // 对它们做 SPF 只会把从非授权 IP 登录的合法用户（家里/咖啡馆）误杀。
@@ -585,7 +585,7 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_rcpt_to_rcpt_to(
     auto* ctx = static_cast<SmtpsContext*>(session->get_context());
     auto* smtp = static_cast<SmtpsSession<ConnectionType>*>(session.get());
     if (smtp->uses_inbound_spool()) {
-        const auto cfg = std::atomic_load(&smtp->get_server()->m_config);
+        const auto cfg = smtp->get_server()->typed_config_snapshot();
         const auto role = smtp->inbound_spool_role();
         const auto at = recipient.rfind('@');
         const bool local = at != std::string::npos &&
@@ -632,7 +632,7 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_rcpt_to_rcpt_to(
     if (ctx->is_authenticated) {
         // 外部投递开关：external_delivery_enabled=false 时拒外部域收件人。
         // 内部投递（system_domain）不受影响；未认证 25 端口 MTA 入站本来就禁中继。
-        auto cfg = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
+        auto cfg = static_cast<SmtpsSession<ConnectionType>*>(session.get())->get_server()->typed_config_snapshot();
         std::string domain;
         auto at = recipient.rfind('@');
         if (at != std::string::npos) domain = recipient.substr(at + 1);
@@ -669,7 +669,7 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_rcpt_to_rcpt_to(
     }
 
     // 未认证（25 端口 MTA 入站）：禁止中继，只收本地已注册用户
-    auto cfg = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
+    auto cfg = static_cast<SmtpsSession<ConnectionType>*>(session.get())->get_server()->typed_config_snapshot();
     std::string local = recipient;
     std::string domain;
     auto at = recipient.rfind('@');
@@ -820,7 +820,7 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_commit(
     auto* smtp_session = dynamic_cast<SmtpsSession<ConnectionType>*>(session.get());
     if (!smtp_session) { session->close(); return; }
 
-    auto cfg = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
+    auto cfg = static_cast<SmtpsSession<ConnectionType>*>(session.get())->get_server()->typed_config_snapshot();
 
     // Reuse the provider's complete RFC 5322 view for MIME preparse and DKIM.
     // Local providers mmap; remote providers reconstruct/download just once.
@@ -924,7 +924,7 @@ template <typename ConnectionType>
 void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
     std::shared_ptr<pr::SessionBase<ConnectionType>> session,
     std::shared_ptr<typename Engine::Transition> transition,
-    std::shared_ptr<const ServerConfig> cfg,
+    std::shared_ptr<const SmtpConfig> cfg,
     std::shared_ptr<const pr::IReadStream> raw)
 {
     // 同一配置快照同时决定回读与验签；别名查询连续持有 transition 和 MIME 视图。
@@ -950,7 +950,7 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
                 if (!c->spf_checked) { c->spf_result = vr->spf.result; c->spf_checked = true; }
                 c->verification_run = true;
             }
-            const auto config = std::atomic_load(&smtp_session->get_server()->m_config);
+            const auto config = smtp_session->get_server()->typed_config_snapshot();
             const auto timeout = std::chrono::milliseconds(config->inbound_persist_wait_timeout_ms);
             auto trace = smtp_session->pipeline_trace();
             const auto ack = smtp_session->effective_inbound_ack(config->inbound_ack_mode);
@@ -1025,15 +1025,17 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
                 finalize_mail(std::move(vr));
             };
             const auto* spf = ctx->spf_checked ? &pre_spf : nullptr;
+            const inbound::VerificationOptions options{cfg->inbound_spf_mode, cfg->inbound_dkim_mode,
+                                                       cfg->inbound_dmarc_mode};
             if (raw) {
                 inbound::InboundVerifier::verify_all_from_stream_async(*dns,
-                    client_ip, mail_from, helo, raw, *cfg, std::move(complete), spf);
+                    client_ip, mail_from, helo, raw, options, std::move(complete), spf);
             } else if (cfg->inbound_dkim_mode == "off") {
                 inbound::InboundVerifier::verify_all_async(*dns,
-                    client_ip, mail_from, helo, headers, {}, *cfg, std::move(complete), spf);
+                    client_ip, mail_from, helo, headers, {}, options, std::move(complete), spf);
             } else if (!smtp_session->body_requires_provider_) {
                 inbound::InboundVerifier::verify_all_from_file_async(*dns,
-                    client_ip, mail_from, helo, headers, body_path, *cfg, std::move(complete), spf);
+                    client_ip, mail_from, helo, headers, body_path, options, std::move(complete), spf);
             } else {
                 throw std::runtime_error("versioned mail body has no provider MIME view for DKIM");
             }
@@ -1333,7 +1335,7 @@ void TraditionalSmtpsFsm<ConnectionType>::check_send_quota_async(
 {
     if (!cb) return;
     if (!session) { cb(true); return; }
-    auto cfg = std::atomic_load(&static_cast<MailServerBase*>(session->get_server())->m_config);
+    auto cfg = static_cast<SmtpsSession<ConnectionType>*>(session.get())->get_server()->typed_config_snapshot();
     // pause 由调用方的 Transition 承担（fsm 2b），此处仅 post 回连接线程。
     auto executor = session->get_connection().executor();
     auto complete = [session, executor, cb = std::move(cb)](bool allowed) mutable {

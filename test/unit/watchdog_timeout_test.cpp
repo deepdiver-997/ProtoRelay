@@ -19,7 +19,7 @@
 #include "manual_executor.h"
 #include "watchdog_wire.h"
 #include "framework/session_base.tpp"
-#include "framework/server_config.h"
+#include "mail_system/back/server_config.h"
 #include "mail_system/back/mailServer/fsm/pop3/traditional_pop3_fsm.tpp"
 #include "mail_system/back/mailServer/session/pop3_session.tpp"
 #include "mail_system/back/mailServer/fsm/imaps/traditional_imaps_fsm.tpp"
@@ -232,12 +232,12 @@ static void test_close_cancels_watchdog_breaks_self_cycle() {
 
 // ── 7. IMAP IDLE：撤看门狗 + DONE 重新 arm ───────────────────────
 namespace {
-struct ImapTestServer : mail_system::MailServerBase {
-    ImapTestServer(const mail_system::ServerConfig& c,
+struct ImapTestServer : mail_system::TypedMailServerBase<mail_system::ImapConfig> {
+    ImapTestServer(const mail_system::ImapConfig& c,
                    std::shared_ptr<pr::ThreadPoolBase> io,
                    std::shared_ptr<pr::ThreadPoolBase> w,
                    std::shared_ptr<mail_system::router::IShardRouter> r)
-        : MailServerBase(c, io, w, std::move(r)) {}
+        : TypedMailServerBase(c, io, w, std::move(r)) {}
     void start() override {}
     bool should_reject_connection(std::string&, const std::string&) const override { return false; }
 };
@@ -245,7 +245,7 @@ struct ImapTestServer : mail_system::MailServerBase {
 struct ImapRig {
     std::shared_ptr<ManualExecutor> io = std::make_shared<ManualExecutor>();
     std::shared_ptr<QueuedPool> worker = std::make_shared<QueuedPool>();
-    mail_system::ServerConfig cfg;
+    mail_system::ImapConfig cfg;
     std::shared_ptr<ImapTestServer> server;
     std::shared_ptr<mail_system::TraditionalImapsFsm<WatchdogWire>> fsm;
     WatchdogWire* wire = nullptr;   // 观察指针，所有权在 session 的 unique_ptr

@@ -10,7 +10,7 @@
 
 namespace mail_system::webmail {
 
-WebmailServer::WebmailServer(const mail_system::ServerConfig& config,
+WebmailServer::WebmailServer(const WebmailConfig& config,
                              std::string doc_root,
                              std::shared_ptr<pr::ThreadPoolBase> io_pool,
                              std::shared_ptr<pr::ThreadPoolBase> worker_pool,
@@ -18,7 +18,7 @@ WebmailServer::WebmailServer(const mail_system::ServerConfig& config,
                              std::shared_ptr<AuthCache> auth_cache,
                              std::shared_ptr<SessionStore> sessions,
                              std::shared_ptr<ISmtpSubmitter> submitter, uint16_t submission_node_id)
-    : pr::http::BasicHttpServer<MailServerBase>(config, std::move(doc_root), io_pool, worker_pool,
+    : pr::http::BasicHttpServer<TypedMailServerBase<WebmailConfig>>(config, std::move(doc_root), io_pool, worker_pool,
                            std::move(shard_router)),
       auth_cache_(auth_cache ? std::move(auth_cache) : std::make_shared<AuthCache>()),
       sessions_(sessions ? std::move(sessions) : (config.use_database
@@ -31,7 +31,6 @@ WebmailServer::WebmailServer(const mail_system::ServerConfig& config,
       submitter_(std::move(submitter)) {
     if (!submitter_ && config.use_database) {
         if (submission_node_id > 1023) throw std::invalid_argument("webmail_node_id must be 0..1023");
-        auto cfg = std::atomic_load(&m_config);
         m_dnsResolver = std::make_shared<outbound::CaresDnsResolver>();
         std::static_pointer_cast<outbound::CaresDnsResolver>(m_dnsResolver)->set_metrics(get_metrics());
         persist_queue_ = std::make_shared<persist_storage::PersistentQueue>(get_shard_router(), worker_pool);
@@ -43,9 +42,7 @@ WebmailServer::WebmailServer(const mail_system::ServerConfig& config,
         persist_queue_->set_pressure_config(pressure);
         persist_queue_->set_max_attempts(config.outbound_max_attempts);
         persist_queue_->inject_metrics(get_metrics());
-        outbound_ = std::make_shared<outbound::OutboundServer>(this);
-        outbound_->set_metrics(get_metrics());
-        outbound_->set_config(submission::outbound_config(*cfg));
+        outbound_ = submission::make_outbound_server(*this, config.router_config, config);
         persist_queue_->set_outbound_server(outbound_);
         auto service = std::make_shared<submission::MailSubmissionService>(get_shard_router(), worker_pool,
             std::make_shared<AccountPolicy>(get_shard_router(), auth_cache_, worker_pool), persist_queue_,
@@ -53,7 +50,9 @@ WebmailServer::WebmailServer(const mail_system::ServerConfig& config,
                 if (!pool) throw std::invalid_argument("submission runtime must provide executors");
                 return pool->next_executor();
             },
-            config, submission_node_id);
+            submission::SubmissionOptions{config.system_domain, config.external_delivery_enabled,
+                                          config.smtp_daily_send_limit, config.inbound_persist_wait_timeout_ms},
+            submission_node_id);
         submitter_ = std::make_shared<DirectSubmitter>(std::move(service));
         outbound_->start();
     }
@@ -70,6 +69,6 @@ WebmailServer::~WebmailServer() { stop(); }
 void WebmailServer::stop(pr::ServerState state) {
     if (outbound_) outbound_->stop();
     if (persist_queue_) persist_queue_->shutdown();
-    pr::http::BasicHttpServer<MailServerBase>::stop(state);
+    pr::http::BasicHttpServer<TypedMailServerBase<WebmailConfig>>::stop(state);
 }
 } // namespace mail_system::webmail

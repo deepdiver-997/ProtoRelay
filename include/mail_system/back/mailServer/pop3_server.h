@@ -10,9 +10,9 @@
 namespace mail_system {
 
 class Pop3Server : public pr::TcpServerBase<Pop3Session<pr::TcpConnection>,
-                                         Pop3Session<pr::SslConnection>, MailServerBase> {
+                                         Pop3Session<pr::SslConnection>, TypedMailServerBase<Pop3Config>> {
 public:
-    Pop3Server(const ServerConfig& config,
+    Pop3Server(const Pop3Config& config,
          std::shared_ptr<pr::ThreadPoolBase> ioThreadPool,
          std::shared_ptr<pr::ThreadPoolBase> workerThreadPool,
          std::shared_ptr<router::IShardRouter> shardRouter);

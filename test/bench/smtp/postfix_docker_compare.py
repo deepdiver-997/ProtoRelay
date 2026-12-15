@@ -16,10 +16,14 @@ import secrets
 import shutil
 import socket
 import subprocess
+import sys
 import tempfile
 import time
 
 from smtp_pipeline_bench import run_smtp_load
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from mail_config_fixture import resources_config, server_config, write_server_config
 
 LAB = Path('/lab')
 ROOT = LAB / 'comparison'
@@ -237,20 +241,26 @@ def proto_stack(mysql, mode, work):
         for protocol, port in [('smtp', PROTO_SMTP), ('imap', PROTO_IMAP)]:
             is_smtp = protocol == 'smtp'
             name = 'smtpsServer' if is_smtp else 'imapsServer'
-            config = dict(address=LOOPBACK, system_name=f'benchmark-{protocol}', system_domain=DOMAIN,
-                          listeners=[dict(type='tcp', port=port, auth_policy='off')], use_database=True,
-                          db_config_file=str(ROOT/'db.json'), io_thread_count=2, worker_thread_count=4,
-                          snowflake_worker_id=2 if is_smtp else 20, snowflake_datacenter_id=0,
-                          inbound_ack_mode='after_persist', perf_mode=is_smtp, external_delivery_enabled=False,
-                          reject_unauthenticated_local_sender=False, inbound_mime_parse_limit_bytes=0,
-                          metrics_enabled=False, inbound_spf_mode='off', inbound_dkim_mode='off',
-                          inbound_dmarc_mode='off', dnsbl_enabled=False, intrusion_detection_enabled=False,
-                          persist_min_available_memory_mb=0, log_level='info', log_to_console=True, log_to_file=False,
-                          storage=dict(provider='local', local=dict(mail_path=str(work/'mail'),
-                                   attachment_path=str(work/'attachments'), commit_mode='offload',
-                                   max_pending_commits=256)))
+            listener = {'type': 'tcp', 'port': port}
+            options = None
+            if is_smtp:
+                listener['auth_policy'] = 'off'
+                options = dict(inbound_ack_mode='after_persist', external_delivery_enabled=False,
+                               reject_unauthenticated_local_sender=False, inbound_mime_parse_limit_bytes=0,
+                               inbound_spf_mode='off', inbound_dkim_mode='off', inbound_dmarc_mode='off',
+                               dnsbl_enabled=False, persist_min_available_memory_mb=0)
+            config = server_config(protocol, [listener], perf_mode=is_smtp, options=options,
+                                   snowflake_worker_id=2 if is_smtp else 20, snowflake_datacenter_id=0,
+                                   transport=dict(address=LOOPBACK, io_thread_count=2, worker_thread_count=4,
+                                                  metrics={'enabled': False}, intrusion_detection_enabled=False,
+                                                  log_level='info', log_to_console=True, log_to_file=False))
+            resources = resources_config(system_name=f'benchmark-{protocol}', system_domain=DOMAIN,
+                                         use_database=True, db_config_file=str(ROOT / 'db.json'),
+                                         storage=dict(provider='local', local=dict(mail_path=str(work / 'mail'),
+                                                      attachment_path=str(work / 'attachments'), commit_mode='offload',
+                                                      max_pending_commits=256)))
             config_path = work / f'{protocol}.json'
-            config_path.write_text(json.dumps(config))
+            write_server_config(config_path, config, resources)
             env = dict(os.environ)
             env.pop('PROTORELAY_SMTP_DB_EXPERIMENT', None)
             if is_smtp and mode == 'multi':

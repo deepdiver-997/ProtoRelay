@@ -1,0 +1,14 @@
+{
+  "config_version": 2,
+  "system_name": "proto-relay-webmail",
+  "system_domain": "scut.email",
+  "use_database": true,
+  "db_config_file": "db_config.json",
+  "storage": {
+    "provider": "local",
+    "local": {
+      "mail_path": "config/storage/mail",
+      "attachment_path": "config/storage/attachments"
+    }
+  }
+}

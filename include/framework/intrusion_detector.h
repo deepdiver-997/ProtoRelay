@@ -110,16 +110,46 @@ public:
           m_persist_interval_sec(60), m_persist_dirty_threshold(256),
           m_records_since_persist(0), m_last_persist_time(0) {}
 
+    struct Settings {
+        bool enabled;
+        size_t max_records;
+        int ban_threshold, fail_window_sec, ban_duration_sec, persist_interval_sec, persist_dirty_threshold;
+        std::vector<std::string> whitelist;
+        std::string blacklist_file, data_file;
+    };
+
+    // Prepare all allocating state before touching the live detector; its records
+    // survive reload, including when the blacklist is removed from the config.
+    void apply(Settings settings) {
+        IpMatcher whitelist;
+        for (const auto& entry : settings.whitelist) whitelist.add(entry);
+        auto blacklist = read_blacklist(settings.blacklist_file);
+        std::lock_guard<std::mutex> lock(m_mutex);
+        m_max_records = settings.max_records;
+        m_ban_threshold = settings.ban_threshold;
+        m_fail_window_sec = settings.fail_window_sec;
+        m_ban_duration_sec = settings.ban_duration_sec;
+        m_persist_interval_sec = settings.persist_interval_sec;
+        m_persist_dirty_threshold = settings.persist_dirty_threshold;
+        m_whitelist = std::move(whitelist);
+        m_blacklist = std::move(blacklist);
+        m_blacklist_file.swap(settings.blacklist_file);
+        m_data_file.swap(settings.data_file);
+        m_bl_mtime = 0;
+        m_bl_last_check = 0;
+        m_enabled.store(settings.enabled);
+    }
+
     void set_enabled(bool enabled) { m_enabled.store(enabled); }
     bool is_enabled() const { return m_enabled.load(); }
-    void set_max_records(size_t n) { m_max_records = n; }
-    void set_ban_threshold(int n) { m_ban_threshold = n; }
+    void set_max_records(size_t n) { std::lock_guard<std::mutex> lock(m_mutex); m_max_records = n; }
+    void set_ban_threshold(int n) { std::lock_guard<std::mutex> lock(m_mutex); m_ban_threshold = n; }
     // 失败计数窗口：>0 时窗口过期后 failed_count 清零重新累计；0=不重置（旧行为）。
     void set_fail_window_sec(int sec) { std::lock_guard<std::mutex> lock(m_mutex); m_fail_window_sec = sec; }
     // 封禁时长：>0 时达标后进入时间盒封禁，到期自动解封；0=永久（旧行为）。
     void set_ban_duration_sec(int sec) { std::lock_guard<std::mutex> lock(m_mutex); m_ban_duration_sec = sec; }
-    void set_persist_interval(int sec) { m_persist_interval_sec = sec; }
-    void set_persist_dirty_threshold(int n) { m_persist_dirty_threshold = n; }
+    void set_persist_interval(int sec) { std::lock_guard<std::mutex> lock(m_mutex); m_persist_interval_sec = sec; }
+    void set_persist_dirty_threshold(int n) { std::lock_guard<std::mutex> lock(m_mutex); m_persist_dirty_threshold = n; }
     void set_data_file(std::string f) { std::lock_guard<std::mutex> lock(m_mutex); m_data_file = std::move(f); }
     void set_now_source_for_test(std::function<uint64_t()> fn) { std::lock_guard<std::mutex> lock(m_mutex); m_now = std::move(fn); }
 
@@ -299,11 +329,12 @@ private:
     }
 
     // 必须在持锁状态下调用
-    void reload_blacklist_locked() const {
-        m_blacklist = IpMatcher{};
-        if (m_blacklist_file.empty()) return;
-        std::ifstream ifs(m_blacklist_file);
-        if (!ifs) return;
+    void reload_blacklist_locked() const { m_blacklist = read_blacklist(m_blacklist_file); }
+
+    static IpMatcher read_blacklist(const std::string& path) {
+        IpMatcher result;
+        if (path.empty()) return result;
+        std::ifstream ifs(path);
         std::string line;
         while (std::getline(ifs, line)) {
             auto hash = line.find('#');
@@ -314,8 +345,9 @@ private:
             size_t b = 0;
             while (b < line.size() && (line[b] == ' ' || line[b] == '\t')) ++b;
             if (b >= line.size()) continue;
-            m_blacklist.add(line.substr(b));
+            result.add(line.substr(b));
         }
+        return result;
     }
 
     static uint64_t now_sec() {

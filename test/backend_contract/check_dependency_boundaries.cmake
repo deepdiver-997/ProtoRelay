@@ -15,6 +15,16 @@ foreach(path IN LISTS framework_files)
         message(FATAL_ERROR "Framework depends on the mail application: ${path}")
     endif()
 endforeach()
+# The compatibility shim remains available only for source-tree clients.
+file(GLOB_RECURSE config_consumers
+    "${PR_SOURCE_ROOT}/include/*.h" "${PR_SOURCE_ROOT}/include/*.hpp" "${PR_SOURCE_ROOT}/include/*.tpp"
+    "${PR_SOURCE_ROOT}/src/*.cpp" "${PR_SOURCE_ROOT}/test/*.cpp")
+foreach(path IN LISTS config_consumers)
+    file(READ "${path}" source)
+    if(source MATCHES "#[ \t]*include[ \t]*[<\"]framework/server_config[.]h[>\"]")
+        message(FATAL_ERROR "Include the owning layer's config header instead of the legacy shim: ${path}")
+    endif()
+endforeach()
 foreach(header
     mail_system/back/smtp_client/client_session.h
     mail_system/back/submission/mail_submission_service.h

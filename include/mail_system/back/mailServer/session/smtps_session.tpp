@@ -10,7 +10,7 @@ namespace mail_system {
 
 template <typename ConnectionType>
 SmtpsSession<ConnectionType>::SmtpsSession(
-    MailServerBase* server,
+    TypedMailServerBase<SmtpConfig>* server,
     std::unique_ptr<ConnectionType> connection,
     std::shared_ptr<TraditionalSmtpsFsm<ConnectionType>> fsm
 ) : pr::SessionBase<ConnectionType>(std::move(connection), server)
@@ -347,9 +347,9 @@ void SmtpsSession<ConnectionType>::create_mail_on_data_command() {
 
     body_storage_shard_ = inbound_spool_ ? 0 : static_cast<std::size_t>(context_.shard_index);
     body_provider_ = inbound_spool_ ? inbound_spool_writer_ : get_server()->m_shardRouter->get_storage(body_storage_shard_);
-    const auto cfg = std::atomic_load(&get_server()->m_config);
+    const auto cfg = get_server()->typed_config_snapshot();
     // The open key belongs to the writer; mail_->body_path stays empty until commit.
-    body_writer_ = storage::MailBodyWriter::open_smtp(body_provider_, mail_->id, cfg->mail_storage_path);
+    body_writer_ = storage::MailBodyWriter::open_smtp(body_provider_, mail_->id, cfg->storage.local.mail_path);
     if (body_writer_->failed()) handle_write_failure();
 
     LOG_SESSION_INFO("Created mail {} on DATA command, from: {}, recipients: {}",
@@ -420,7 +420,7 @@ void SmtpsSession<ConnectionType>::async_submit_mail(
         using repository::InboundSpoolPublication;
         const auto publication = inbound_spool_role_ == SmtpSpoolRole::trusted_relay ? InboundSpoolPublication::relay :
             inbound_spool_role_ == SmtpSpoolRole::authenticated_submission ? InboundSpoolPublication::submission : InboundSpoolPublication::local;
-        const auto cfg = std::atomic_load(&get_server()->m_config);
+        const auto cfg = get_server()->typed_config_snapshot();
         const persist_storage::InboundSpoolEnvelope envelope{
             publication, inbound_spool_targets_, inbound_spool_relay_recipients_, cfg->outbound_max_attempts};
         auto message = std::shared_ptr<mail>(get_mail_ptr());

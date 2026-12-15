@@ -1,0 +1,13 @@
+{
+  "config_version": 2,
+  "system_name": "test-smtp",
+  "system_domain": "test.local",
+  "use_database": false,
+  "storage": {
+    "provider": "local",
+    "local": {
+      "mail_path": "/tmp/protorelay_test_mail",
+      "attachment_path": "/tmp/protorelay_test_att"
+    }
+  }
+}

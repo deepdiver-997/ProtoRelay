@@ -9,38 +9,38 @@
 
 namespace mail_system {
 
-inline bool has_inbound_spool_listener(const ServerConfig& config) {
-    return std::any_of(config.mail_listeners.begin(), config.mail_listeners.end(),
+inline bool has_inbound_spool_listener(const SmtpConfig& config) {
+    return std::any_of(config.smtp_listeners.begin(), config.smtp_listeners.end(),
         [](const auto& listener) { return listener.uses_inbound_spool(); });
 }
 
-inline void validate_inbound_ack_listeners(const ServerConfig& config) {
+inline void validate_inbound_ack_listeners(const SmtpConfig& config) {
     if (config.inbound_ack_mode == InboundAckMode::AFTER_DURABLE_SPOOL)
         throw std::invalid_argument("after_durable_spool must be selected on an explicit SMTP listener");
     if (!config.has_inbound_ack_overrides()) return;
     std::unordered_set<uint16_t> ports;
-    for (const auto& listener : config.mail_listeners)
+    for (const auto& listener : config.smtp_listeners)
         if (!listener.port || !ports.insert(listener.port).second)
             throw std::invalid_argument("listener inbound_ack_mode requires unique SMTP ports");
 }
 
-inline bool has_inbound_spool_role(const ServerConfig& config, SmtpSpoolRole role) {
-    return std::any_of(config.mail_listeners.begin(), config.mail_listeners.end(), [&](const auto& listener) {
+inline bool has_inbound_spool_role(const SmtpConfig& config, SmtpSpoolRole role) {
+    return std::any_of(config.smtp_listeners.begin(), config.smtp_listeners.end(), [&](const auto& listener) {
         return listener.uses_inbound_spool() && listener.spool_role == role;
     });
 }
 
-inline bool same_inbound_ack_overrides(const ServerConfig& a, const ServerConfig& b) {
+inline bool same_inbound_ack_overrides(const SmtpConfig& a, const SmtpConfig& b) {
     if (!a.has_inbound_ack_overrides() && !b.has_inbound_ack_overrides()) return true;
-    if (a.mail_listeners.size() != b.mail_listeners.size()) return false;
-    for (size_t i = 0; i < a.mail_listeners.size(); ++i)
-        if (a.mail_listeners[i].inbound_ack_override != b.mail_listeners[i].inbound_ack_override) return false;
+    if (a.smtp_listeners.size() != b.smtp_listeners.size()) return false;
+    for (size_t i = 0; i < a.smtp_listeners.size(); ++i)
+        if (a.smtp_listeners[i].inbound_ack_override != b.smtp_listeners[i].inbound_ack_override) return false;
     return true;
 }
 
 // The read registry may serve ordinary listeners and IMAP as well. Only the
 // explicitly selected SMTP listeners receive the separate routed write facade.
-inline void validate_inbound_spool_config(const ServerConfig& config) {
+inline void validate_inbound_spool_config(const SmtpConfig& config) {
     validate_inbound_ack_listeners(config);
     const bool selected = has_inbound_spool_listener(config);
     if (selected != config.inbound_spool.has_value())
@@ -53,6 +53,7 @@ inline void validate_inbound_spool_config(const ServerConfig& config) {
     const auto& storage = config.storage;
     if (!config.use_database || !db.nodes.empty() || !db.initialize_script.empty() ||
         router.shard_count != 1 || (!router.shards.empty() && (!router.shards.front().db_config_file.empty() ||
+                                                            router.shards.front().db_pool_config ||
                                                             !router.shards.front().storage_root.empty())))
         throw std::invalid_argument("inbound_spool requires one authoritative writer without shard overrides");
     const bool relay = has_inbound_spool_role(config, SmtpSpoolRole::trusted_relay);
@@ -80,8 +81,9 @@ inline void validate_inbound_spool_config(const ServerConfig& config) {
     }
     if ((relay || submission) && (!config.outbound_max_attempts || config.outbound_max_attempts > INT32_MAX))
         throw std::invalid_argument("spool outbound.max_attempts must be a positive SQL integer");
-    if (!storage.body_routing || !storage.body_routing->smtp_write_source.empty() ||
-        storage.local_segment.write_smtp || storage.s3.split_smtp_attachments)
+    const auto& writer = config.storage_writer;
+    if (!storage.body_routing || !writer.body_routing.smtp_write_source.empty() ||
+        writer.local_segment.write_smtp || writer.s3.split_smtp_attachments)
         throw std::invalid_argument("inbound_spool requires a separate routed writer and no other SMTP write override");
     const auto& sources = storage.body_routing->sources;
     if (!std::any_of(sources.begin(), sources.end(), [&](const auto& source) {
@@ -97,7 +99,7 @@ inline void validate_inbound_spool_config(const ServerConfig& config) {
     if (relay && !valid_uuid(spool.mariadb_writer_uuid))
         throw std::invalid_argument("trusted_relay spool requires a provisioned mariadb_writer_uuid");
 
-    for (const auto& listener : config.mail_listeners) {
+    for (const auto& listener : config.smtp_listeners) {
         if (!listener.uses_inbound_spool()) continue;
         const auto required = listener.spool_role == SmtpSpoolRole::authenticated_submission ? InboundAuthPolicy::ON : InboundAuthPolicy::OFF;
         if (listener.auth_policy != required)

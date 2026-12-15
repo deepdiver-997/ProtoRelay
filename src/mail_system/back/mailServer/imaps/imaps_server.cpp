@@ -7,13 +7,11 @@
 
 namespace mail_system {
 
-ImapsServer::ImapsServer(const ServerConfig& config,
+ImapsServer::ImapsServer(const ImapConfig& config,
      std::shared_ptr<pr::ThreadPoolBase> ioThreadPool,
       std::shared_ptr<pr::ThreadPoolBase> workerThreadPool,
        std::shared_ptr<router::IShardRouter> shardRouter)
         : TcpServerBase(config, ioThreadPool, workerThreadPool, shardRouter) {
-    auto cfg = std::atomic_load(&m_config);
-
     m_tcp_fsm = std::make_shared<TraditionalImapsFsm<pr::TcpConnection>>(
         m_ioThreadPool, m_workerThreadPool, m_shardRouter);
     m_ssl_fsm = std::make_shared<TraditionalImapsFsm<pr::SslConnection>>(
@@ -59,7 +57,7 @@ std::shared_ptr<ImapsSession<pr::SslConnection>> ImapsServer::make_ssl_session(
 }
 
 bool ImapsServer::should_reject_connection(std::string& reason, const std::string&) const {
-    auto cfg = std::atomic_load(&m_config);
+    auto cfg = typed_config_snapshot();
     if (cfg->maxConnections > 0 &&
         active_connections_.load(std::memory_order_relaxed) >= cfg->maxConnections) {
         reason = "max connections reached";

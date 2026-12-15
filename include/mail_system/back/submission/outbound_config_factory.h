@@ -1,7 +1,8 @@
 #pragma once
-#include "mail_system/back/server_config.h"
+#include "mail_system/back/mailServer/mail_server_base.h"
+#include "mail_system/back/mailServer/outbound_server.h"
 namespace mail_system::submission {
-inline outbound::OutboundConfig outbound_config(const ServerConfig &cfg) {
+inline outbound::OutboundConfig outbound_config(const SubmissionConfig& cfg) {
     outbound::OutboundConfig out;
     out.helo_domain = cfg.outbound_helo_domain;
     out.mail_from_domain = cfg.outbound_mail_from_domain;
@@ -15,5 +16,16 @@ inline outbound::OutboundConfig outbound_config(const ServerConfig &cfg) {
     out.static_routes = cfg.outbound_static_routes;
     out.default_route = cfg.outbound_default_route;
     return out;
+}
+
+inline std::shared_ptr<outbound::OutboundServer> make_outbound_server(
+        const MailServerBase& server, const ShardRouterConfig& router, const SubmissionConfig& cfg) {
+    std::vector<std::string> roots;
+    roots.reserve(router.shards.size());
+    for (const auto& shard : router.shards) roots.push_back(shard.storage_root);
+    auto delivery = std::make_shared<outbound::OutboundServer>(server.m_ioThreadPool, server.m_workerThreadPool,
+        server.get_shard_router(), server.get_dns_resolver(), outbound_config(cfg), server.m_domain, std::move(roots));
+    delivery->set_metrics(server.get_metrics());
+    return delivery;
 }
 } // namespace mail_system::submission

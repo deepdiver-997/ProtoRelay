@@ -43,7 +43,7 @@ void test_sweeper_lifetime() {
     auto runtime = std::make_shared<ManualIoRuntime>();
     auto worker = std::make_shared<QueuedPool>();
     auto router = make_router();
-    mail_system::ServerConfig config;
+    mail_system::Pop3Config config;
     config.address = "127.0.0.1";
     config.listeners.clear(); // No listeners: test only maintenance scheduling.
     config.metrics_enabled = false;

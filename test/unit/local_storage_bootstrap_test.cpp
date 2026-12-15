@@ -13,19 +13,27 @@
 #include <unistd.h>
 #endif
 #include <cassert>
+#include <cstdlib>
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <thread>
 
 namespace {
-using mail_system::ServerConfig;
+using mail_system::ImapConfig;
+using mail_system::MailConfig;
+using mail_system::Pop3Config;
+using mail_system::SmtpConfig;
+using nlohmann::json;
 namespace bootstrap = mail_system::bootstrap;
+namespace storage = mail_system::storage;
 
-ServerConfig configuration(const std::string& name, bool shards = false) {
-    ServerConfig config;
+template <typename Config = ImapConfig>
+Config configuration(const std::string& name, bool shards = false) {
+    Config config;
     config.use_database = false;
     config.io_thread_count = 1;
     config.worker_thread_count = 1;
@@ -56,18 +64,48 @@ std::shared_ptr<pr::storage::LocalFileStorageProvider> local_provider(
     return provider;
 }
 
-class TestServer : public mail_system::MailServerBase {
+template <typename Config>
+class TestServerOf : public mail_system::TypedMailServerBase<Config> {
 public:
-    using MailServerBase::MailServerBase;
+    using mail_system::TypedMailServerBase<Config>::TypedMailServerBase;
     void start() override {} // Intentionally never opens a listener.
     std::shared_ptr<pr::MetricsServer> replace_metrics_registry() {
-        m_metricsServer = std::make_shared<pr::MetricsServer>(
-            nullptr, 0, "127.0.0.1", nullptr, [this] { refresh_metrics(); });
-        return m_metricsServer;
+        this->m_metricsServer = std::make_shared<pr::MetricsServer>(
+            nullptr, 0, "127.0.0.1", nullptr, [this] { this->refresh_metrics(); });
+        return this->m_metricsServer;
     }
 protected:
     bool should_reject_connection(std::string&, const std::string& = "") const override {
         return false;
+    }
+};
+using TestServer = TestServerOf<ImapConfig>;
+
+// The parser loads a versioned protocol envelope and a separate resource file.
+// For reload assertions, keep all startup-only settings unchanged by default.
+struct ReloadFixture {
+    std::string config_path;
+    std::string resources_path;
+    json config;
+    json resources;
+
+    ReloadFixture(const std::string& name, const char* protocol, const MailConfig& initial)
+        : config_path(test_support::temp_path(name + "-config.json")),
+          resources_path(test_support::temp_path(name + "-resources.json")),
+          config{{"config_version", 2}, {"protocol", protocol}, {"resources_file", resources_path},
+                 {"listeners", json::array({{{"type", "tcp"}, {"port", 20515}}})},
+                 {"transport", {{"io_thread_count", initial.io_thread_count},
+                                {"worker_thread_count", initial.worker_thread_count},
+                                {"log_level", initial.log_level}, {"log_to_console", initial.log_to_console},
+                                {"log_to_file", initial.log_to_file}, {"log_file", initial.log_file},
+                                {"intrusion_data_file", initial.intrusion_data_file}}}},
+          resources{{"config_version", 2}, {"use_database", initial.use_database},
+                    {"storage", {{"local", {{"mail_path", initial.storage.local.mail_path},
+                                            {"attachment_path", initial.storage.local.attachment_path}}}}}} {}
+
+    void write() const {
+        std::ofstream(resources_path) << resources;
+        std::ofstream(config_path) << config;
     }
 };
 
@@ -82,8 +120,10 @@ uint64_t sample(const std::string& text, const std::string& name) {
 
 void assemble_sharing_and_isolation() {
     auto config = configuration("assembly", true);
+    SmtpConfig smtp_config;
+    static_cast<MailConfig&>(smtp_config) = config;
     bootstrap::ShutdownScope shutdown;
-    auto primary = bootstrap::assemble(config);
+    auto primary = bootstrap::assemble(smtp_config);
     shutdown.add_resources(primary);
     assert(primary.local_storage_runtime);
     assert(primary.local_storage_runtime->config() == config.storage.local.runtime_config);
@@ -149,15 +189,20 @@ void assemble_sharing_and_isolation() {
 
 void reload_startup_only() {
     auto config = configuration("reload");
+    ReloadFixture fixture("reload", "imap", config);
+    fixture.write();
+    assert(config.loadFromFile(fixture.config_path));
     bootstrap::ShutdownScope shutdown;
     auto resources = bootstrap::assemble(config);
     shutdown.add_resources(resources);
     TestServer server(config, resources.io_pool, resources.worker_pool, resources.shard_router);
-    const auto original = server.config_snapshot();
-    const auto path = test_support::temp_path("local-runtime-reload.json");
-    auto write = [&](const nlohmann::json& local) {
-        std::ofstream output(path);
-        output << nlohmann::json{{"log_level", "debug"}, {"storage", {{"local", local}}}};
+    const auto original = server.typed_config_snapshot();
+    const auto original_local = fixture.resources["storage"]["local"];
+    auto write = [&](const json& local) {
+        fixture.config["transport"]["log_level"] = "debug";
+        fixture.resources["storage"]["local"] = original_local;
+        fixture.resources["storage"]["local"].update(local);
+        fixture.write();
     };
     for (const auto& local : {
             nlohmann::json{{"commit_mode", "inline"}},
@@ -167,77 +212,215 @@ void reload_startup_only() {
             nlohmann::json{{"commit_mode", "invalid"}},
             nlohmann::json{{"max_pending_commits", -1}}}) {
         write(local);
-        assert(!server.reload_config(path));
-        assert(server.config_snapshot() == original);
+        assert(!server.reload_config(fixture.config_path));
+        assert(server.typed_config_snapshot() == original);
         assert(resources.local_storage_runtime->config() == config.storage.local.runtime_config);
     }
-    write({{"mail_path", config.storage.local.mail_path},
-           {"attachment_path", config.storage.local.attachment_path}});
-    assert(server.reload_config(path));
+    write(json::object());
+    assert(server.reload_config(fixture.config_path));
     assert(server.config_snapshot()->log_level == "debug");
-    assert(std::atomic_load(&server.m_config)->storage.local.runtime_config ==
-           resources.local_storage_runtime->config());
+    assert(server.typed_config_snapshot()->storage.local.runtime_config == resources.local_storage_runtime->config());
 }
 
 void reload_preserves_snowflake_identity() {
     auto config = configuration("snowflake-reload");
-    config.snowflake_worker_id = 17;
-    config.snowflake_datacenter_id = 31;
-    config.snowflake_identity_explicit = true;
+    ReloadFixture fixture("snowflake-reload", "imap", config);
+    fixture.config["snowflake_worker_id"] = 17;
+    fixture.config["snowflake_datacenter_id"] = 31;
+    fixture.write();
+    assert(config.loadFromFile(fixture.config_path));
     bootstrap::ShutdownScope shutdown;
     auto resources = bootstrap::assemble(config);
     shutdown.add_resources(resources);
     TestServer explicit_server(config, resources.io_pool, resources.worker_pool, resources.shard_router);
-    auto inherited = configuration("snowflake-inherited");
+
+    auto inherited = config;
+    inherited.snowflake_worker_id = 0;
+    inherited.snowflake_datacenter_id = 0;
+    inherited.snowflake_identity_explicit = false;
     inherited.inherit_snowflake_identity(config);
     TestServer inherited_server(inherited, resources.io_pool, resources.worker_pool, resources.shard_router);
 
-    const auto path = test_support::temp_path("snowflake-reload.json");
-    auto write = [&](const nlohmann::json& json) {
-        std::ofstream output(path);
-        output << json;
-    };
     const auto original = explicit_server.config_snapshot();
-    write({{"snowflake_worker_id", 17}, {"snowflake_datacenter_id", 30}});
-    assert(!explicit_server.reload_config(path));
-    assert(!inherited_server.reload_config(path));
-    write({{"log_level", "debug"}});
-    assert(!explicit_server.reload_config(path));
+    fixture.config["snowflake_datacenter_id"] = 30;
+    fixture.write();
+    assert(!explicit_server.reload_config(fixture.config_path));
+    assert(!inherited_server.reload_config(fixture.config_path));
+    fixture.config.erase("snowflake_worker_id");
+    fixture.config.erase("snowflake_datacenter_id");
+    fixture.config["transport"]["log_level"] = "debug";
+    fixture.write();
+    assert(!explicit_server.reload_config(fixture.config_path));
     assert(explicit_server.config_snapshot() == original);
-    assert(inherited_server.reload_config(path));
-    assert(std::atomic_load(&inherited_server.m_config)->snowflake_identity() == config.snowflake_identity());
-    write({{"snowflake_worker_id", 17}, {"snowflake_datacenter_id", 31}, {"log_level", "debug"}});
-    assert(explicit_server.reload_config(path));
+    assert(inherited_server.reload_config(fixture.config_path));
+    assert(inherited_server.typed_config_snapshot()->snowflake_identity() == config.snowflake_identity());
+    fixture.config["snowflake_worker_id"] = 17;
+    fixture.config["snowflake_datacenter_id"] = 31;
+    fixture.write();
+    assert(explicit_server.reload_config(fixture.config_path));
     assert(explicit_server.config_snapshot()->log_level == "debug");
-    assert(std::atomic_load(&explicit_server.m_config)->snowflake_identity() == config.snowflake_identity());
+    assert(explicit_server.typed_config_snapshot()->snowflake_identity() == config.snowflake_identity());
 }
 
-namespace storage = mail_system::storage;
-using nlohmann::json;
-
 json routed_profile(const std::string& root, const std::string& kind = "local_file") {
-    return {{"sources", json::array({{{"id", "fixture"}, {"kind", kind}, {"root", root}}})},
-            {"smtp_write_source", "fixture"}};
+    return {{"sources", json::array({{{"id", "fixture"}, {"kind", kind}, {"root", root}}})}};
+}
+
+class ScopedEnvironment {
+public:
+    ScopedEnvironment(const char* name, const char* value) : name_(name) {
+        if (const auto* previous = std::getenv(name_)) previous_ = previous;
+        assert(::setenv(name_, value, 1) == 0);
+    }
+    ~ScopedEnvironment() {
+        if (previous_) assert(::setenv(name_, previous_->c_str(), 1) == 0);
+        else assert(::unsetenv(name_) == 0);
+    }
+    ScopedEnvironment(const ScopedEnvironment&) = delete;
+    ScopedEnvironment& operator=(const ScopedEnvironment&) = delete;
+private:
+    const char* name_;
+    std::optional<std::string> previous_;
+};
+
+void static_smtp_spool_validation_does_not_open_storage() {
+    auto config = configuration<SmtpConfig>("static-smtp-spool");
+    config.use_database = true;
+    config.db_pool_config.achieve = "mysql";
+    config.external_delivery_enabled = false;
+    auto& listener = config.smtp_listeners.emplace_back();
+    listener.port = 20515;
+    listener.inbound_ack_override = mail_system::InboundAckMode::AFTER_DURABLE_SPOOL;
+    const auto root = test_support::temp_path("unprovisioned-spool-body-root");
+    const auto journal = test_support::temp_path("unprovisioned-spool-journal");
+    config.storage.body_routing = storage::BodyRoutingConfig::from_json(routed_profile(root), "");
+    config.inbound_spool = mail_system::InboundSpoolConfig{journal, std::string(32, 'a'), "fixture", {}};
+    bootstrap::validate_static(config);
+    assert(!std::filesystem::exists(root) && !std::filesystem::exists(journal));
+    assert(!std::filesystem::exists(config.storage.local.mail_path));
+}
+
+void retrieval_assembly_ignores_smtp_experiments_and_can_append() {
+    const ScopedEnvironment db("PROTORELAY_SMTP_DB_EXPERIMENT", "invalid-mode");
+    const ScopedEnvironment durable("PROTORELAY_SMTP_DURABLE_ROOT", "unused");
+    const ScopedEnvironment durable_routed("PROTORELAY_SMTP_DURABLE_ROUTED_ROOT", "unused");
+    auto smtp = configuration<SmtpConfig>("smtp-assembly-invalid-experiment");
+    bootstrap::validate_static(smtp);
+    bool rejected = false;
+    try { (void)bootstrap::assemble(smtp); }
+    catch (const std::invalid_argument& e) {
+        rejected = std::string(e.what()).find("Unknown SMTP DB experiment") != std::string::npos;
+    }
+    assert(rejected && !std::filesystem::exists(smtp.storage.local.mail_path));
+
+    auto config = configuration("retrieval-assembly");
+
+    const auto root = test_support::temp_path("retrieval-store");
+    std::filesystem::create_directory(root);
+    std::ofstream(root + "/.protorelay-store-id") << "fixture\n";
+    const std::string nonce(32, 'a');
+    std::ofstream(root + "/42-" + nonce) << "existing body";
+    config.storage.body_routing = storage::BodyRoutingConfig::from_json(routed_profile(root), "");
+
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    auto& segment = config.storage.local_segment;
+    segment.root = test_support::temp_path("retrieval-legacy-segment");
+    std::filesystem::create_directory(segment.root);
+    const int writer = ::open((segment.root + "/.writer.lock").c_str(), O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    assert(writer >= 0 && ::flock(writer, LOCK_EX | LOCK_NB) == 0);
+#endif
+    bootstrap::ShutdownScope shutdown;
+    auto resources = bootstrap::assemble(config);
+    shutdown.add_resources(resources);
+    assert(!resources.s3_uploads);
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
+    assert(resources.local_segments); // Attach the historical reader without taking the held lock.
+    ::close(writer);
+#endif
+    auto route = std::dynamic_pointer_cast<storage::RoutedMailBodyProvider>(resources.shard_router->get_storage(0));
+    assert(route && !route->has_active_smtp_writer());
+    const auto locator = storage::make_routed_mail_body_locator("fixture", "file-v1/42/" + nonce);
+    std::string body;
+    pr::IoError error;
+    assert(route->read_all(locator, body, error) && body == "existing body");
+
+    // Generic writes (IMAP APPEND) still use the legacy provider and its key layout.
+    const auto key = route->build_mail_body_key(43);
+    assert(!key.empty() && !storage::is_routed_mail_body_key(key));
+    auto stream = route->open_write(key, error);
+    assert(stream && stream->write_at(0, "append", 6, error) && stream->commit(error));
+    assert(route->read_all(key, body, error) && body == "append");
+}
+
+void retrieval_reload_preserves_role_and_readers() {
+    auto config = configuration<Pop3Config>("retrieval-reload");
+    const auto root = test_support::temp_path("retrieval-reload-store");
+    std::filesystem::create_directory(root);
+    std::ofstream(root + "/.protorelay-store-id") << "fixture\n";
+    const std::string nonce(32, 'b');
+    std::ofstream(root + "/42-" + nonce) << "stored before reload";
+    ReloadFixture fixture("retrieval-reload", "pop3", config);
+    fixture.resources["storage"]["body_routing"] = routed_profile(root);
+    fixture.write();
+    assert(config.loadFromFile(fixture.config_path));
+    bootstrap::ShutdownScope shutdown;
+    auto resources = bootstrap::assemble(config);
+    shutdown.add_resources(resources);
+    TestServerOf<Pop3Config> server(config, resources.io_pool, resources.worker_pool, resources.shard_router);
+
+    fixture.config["transport"]["log_level"] = "debug";
+    fixture.write();
+    assert(server.reload_config(fixture.config_path));
+    const auto accepted = server.typed_config_snapshot();
+    assert(accepted == server.config_snapshot() && accepted->log_level == "debug");
+    const auto locator = storage::make_routed_mail_body_locator("fixture", "file-v1/42/" + nonce);
+    std::string body;
+    pr::IoError error;
+    assert(resources.shard_router->get_storage(0)->read_all(locator, body, error) && body == "stored before reload");
+
+    auto reject_reload = [&] {
+        fixture.write();
+        assert(!server.reload_config(fixture.config_path));
+        assert(server.typed_config_snapshot() == accepted);
+    };
+    fixture.config["protocol"] = "imap";
+    reject_reload();
+    fixture.config["protocol"] = "pop3";
+    fixture.config["listeners"][0]["inbound_spool"] = true;
+    reject_reload();
+    fixture.config["listeners"][0].erase("inbound_spool");
+    fixture.config["listeners"][0]["port"] = 20516;
+    reject_reload();
+    fixture.config["listeners"][0]["port"] = 20515;
+    fixture.resources["storage"]["body_routing"]["sources"][0]["root"] = root + "/other";
+    reject_reload();
 }
 
 void routed_config_parsing() {
     assert(!storage::StorageConfig::from_json(json::object()).body_routing);
     auto profile = routed_profile("new-storage");
     auto& sources = profile.at("sources");
-    sources.push_back({{"id", "segments"}, {"kind", "local_segment"}, {"root", "/segments"},
-                       {"max_batch_records", 32}, {"max_segment_bytes", 32ULL << 20}, {"batch_wait_ms", 5}});
+    sources.push_back({{"id", "segments"}, {"kind", "local_segment"}, {"root", "/segments"}});
     sources.push_back({{"id", "objects"}, {"kind", "s3_split"}, {"s3", {
         {"endpoint", "http://127.0.0.1:9000"}, {"bucket", "mail-fixture"}, {"access_key", "test-key"},
-        {"secret_key", "test-secret"}, {"timeout_ms", 2500}, {"split_upload_concurrency", 8},
+        {"secret_key", "test-secret"}, {"timeout_ms", 2500},
         {"use_path_style", false}, {"max_write_buffer_bytes", 32ULL << 20}}}});
     auto config = storage::StorageConfig::from_json({{"body_routing", profile}}, "/config");
-    assert(config.body_routing && config.body_routing->smtp_write_source == "fixture");
+    assert(config.body_routing);
     const auto& parsed = config.body_routing->sources;
     assert(parsed.size() == 3 && parsed[0].root == "/config/new-storage");
     assert(parsed[1].kind == storage::MailBodySourceKind::local_segment);
-    assert(parsed[1].local_segment.max_batch_records == 32 && parsed[1].local_segment.batch_wait_ms == 5);
     assert(parsed[2].kind == storage::MailBodySourceKind::s3_split);
-    assert(parsed[2].s3.timeout_ms == 2500 && parsed[2].s3.split_upload_concurrency == 8 && !parsed[2].s3.use_path_style);
+    assert(parsed[2].s3.timeout_ms == 2500 && !parsed[2].s3.use_path_style);
+
+    const json writer_profile{{"body_routing", {{"smtp_write_source", "segments"},
+        {"local_segment", {{"max_batch_records", 32}, {"max_segment_bytes", 32ULL << 20}, {"batch_wait_ms", 5}}},
+        {"split_upload_concurrency", 8}}}};
+    const auto writer = storage::SmtpStorageWriterConfig::from_json(writer_profile);
+    writer.validate(config);
+    assert(writer.body_routing.smtp_write_source == "segments");
+    assert(writer.body_routing.local_segment.max_batch_records == 32 && writer.body_routing.local_segment.batch_wait_ms == 5);
+    assert(writer.body_routing.split_upload_concurrency == 8);
 
     auto rejects = [](const json& bad) {
         try {
@@ -251,11 +434,28 @@ void routed_config_parsing() {
     rejects(nullptr);
     rejects(json::object());
     rejects({{"sources", json::array()}});
+    auto misplaced_writer = profile;
+    misplaced_writer["smtp_write_source"] = "fixture";
+    rejects(misplaced_writer);
+    auto rejects_writer = [&](const json& bad) {
+        try {
+            storage::SmtpStorageWriterConfig::from_json(bad).validate(config);
+        } catch (const std::invalid_argument&) {
+            return;
+        }
+        assert(false && "malformed SMTP storage writer was accepted");
+    };
     for (const auto& selection : {json(nullptr), json(1), json(""), json("missing")}) {
-        auto bad = profile;
-        bad["smtp_write_source"] = selection;
-        rejects(bad);
+        auto bad = writer_profile;
+        bad["body_routing"]["smtp_write_source"] = selection;
+        rejects_writer(bad);
     }
+    auto bad_writer = writer_profile;
+    bad_writer["body_routing"]["local_segment"]["max_batch_records"] = -1;
+    rejects_writer(bad_writer);
+    bad_writer = writer_profile;
+    bad_writer["body_routing"]["split_upload_concurrency"] = 33;
+    rejects_writer(bad_writer);
     for (const auto& id : {"segments", "bad/id", "UPPER", "", "this-is-a-store-id-that-is-too-long"}) {
         auto bad = profile;
         bad["sources"][0]["id"] = id;
@@ -308,6 +508,9 @@ void routed_registry_and_markers() {
         }
         assert(failed);
     };
+    bootstrap::validate_static(config); // The missing marker is a live-storage concern.
+    assert(!std::filesystem::exists(config.storage.local.mail_path));
+    assert(!std::filesystem::exists(config.storage.local.attachment_path));
     reject_marker();
     assert(!std::filesystem::exists(marker));
     for (const auto* bytes : {"wrong-secret", "fixture\r\n", "fixture\n\n", "fixture "}) {
@@ -340,23 +543,28 @@ void routed_registry_and_markers() {
         }
     }
 
-    bootstrap::Options smtp;
-    smtp.enable_routed_smtp_writes = true;
-    auto expect_write_rejection = [&](const ServerConfig& candidate) {
-        bool rejected = false;
-        try { (void)bootstrap::assemble(candidate, smtp); }
-        catch (const std::invalid_argument& error) {
-            rejected = std::string(error.what()).find("Routed SMTP writes require") != std::string::npos;
+    auto expect_write_rejection = [&](const SmtpConfig& candidate) {
+        for (bool static_only : {false, true}) {
+            bool rejected = false;
+            try {
+                if (static_only) bootstrap::validate_static(candidate);
+                else (void)bootstrap::assemble(candidate);
+            } catch (const std::invalid_argument& error) {
+                rejected = std::string(error.what()).find("Routed SMTP writes require") != std::string::npos;
+            }
+            assert(rejected);
         }
-        assert(rejected);
     };
-    expect_write_rejection(config); // Not a MySQL writer.
-    auto approved = configuration("routing-writer-gate");
+    auto approved = configuration<SmtpConfig>("routing-writer-gate");
     approved.storage.body_routing = config.storage.body_routing;
+    approved.storage_writer.body_routing.smtp_write_source = "fixture";
+    approved.external_delivery_enabled = false;
+    expect_write_rejection(approved); // Not a MySQL writer yet.
     approved.use_database = true;
     approved.db_pool_config.achieve = "mysql";
-    approved.external_delivery_enabled = false;
     assert(bootstrap::routed_smtp_write_config_is_safe(approved));
+    bootstrap::validate_static(approved); // Does not connect or create paths.
+    assert(!std::filesystem::exists(approved.storage.local.mail_path));
     auto unsafe = approved;
     unsafe.external_delivery_enabled = true;
     expect_write_rejection(unsafe);
@@ -378,42 +586,46 @@ void routed_registry_and_markers() {
     unsafe.router_config.shards = {{"", root}};
     expect_write_rejection(unsafe);
     unsafe = approved;
-    unsafe.storage.local_segment.write_smtp = true;
-    expect_write_rejection(unsafe);
+    unsafe.storage_writer.local_segment.write_smtp = true;
+    assert(!bootstrap::routed_smtp_write_config_is_safe(unsafe));
     unsafe = approved;
-    unsafe.storage.s3.split_smtp_attachments = true;
+    unsafe.storage_writer.s3.split_smtp_attachments = true;
     expect_write_rejection(unsafe);
 }
 
 void explicit_smtp_ack_requires_restart() {
-    using mail_system::InboundAckMode;
-    auto config = configuration("smtp-ack-reload");
+    auto config = configuration<SmtpConfig>("smtp-ack-reload");
+    ReloadFixture fixture("smtp-ack-reload", "smtp", config);
+    const auto db = test_support::temp_path("smtp-ack-reload-db.json");
+    std::ofstream(db) << json{{"achieve", "mysql"}, {"host", "127.0.0.1"}, {"database", "mail_fixture"}};
+    auto write = [&](const char* mode, bool use_db) {
+        fixture.config["smtp"]["inbound_ack_mode"] = mode;
+        fixture.resources["use_database"] = use_db;
+        if (use_db) fixture.resources["db_config_file"] = db;
+        else fixture.resources.erase("db_config_file");
+        fixture.write();
+    };
+    write("after_persist", false);
+    assert(config.loadFromFile(fixture.config_path));
     bootstrap::ShutdownScope shutdown;
     auto resources = bootstrap::assemble(config);
     shutdown.add_resources(resources);
-    auto strict = config;
-    strict.use_database = true;
-    strict.inbound_ack_mode = InboundAckMode::AFTER_DB_PUBLISH;
-    const auto path = test_support::temp_path("smtp-ack-reload.json");
-    const auto db = test_support::temp_path("smtp-ack-reload-db.json");
-    std::ofstream(db) << "{}";
-    auto write = [&](const char* mode, bool use_db) {
-        std::ofstream(path) << json{{"inbound_ack_mode", mode}, {"use_database", use_db}, {"db_config_file", db}};
-    };
-    TestServer legacy(config, resources.io_pool, resources.worker_pool, resources.shard_router);
+    TestServerOf<SmtpConfig> legacy(config, resources.io_pool, resources.worker_pool, resources.shard_router);
     write("after_enqueue", false);
-    assert(legacy.reload_config(path));
+    assert(legacy.reload_config(fixture.config_path));
     const auto legacy_snapshot = legacy.config_snapshot();
     for (auto* mode : {"after_memory_enqueue", "after_db_publish"}) {
         write(mode, true);
-        assert(!legacy.reload_config(path));
+        assert(!legacy.reload_config(fixture.config_path));
         assert(legacy.config_snapshot() == legacy_snapshot);
     }
     // Test the snapshot gate in isolation, without starting a strict SMTP listener.
-    TestServer configured_strict(strict, resources.io_pool, resources.worker_pool, resources.shard_router);
+    auto strict = config;
+    assert(strict.loadFromFile(fixture.config_path));
+    TestServerOf<SmtpConfig> configured_strict(strict, resources.io_pool, resources.worker_pool, resources.shard_router);
     const auto strict_snapshot = configured_strict.config_snapshot();
     write("after_persist", true);
-    assert(!configured_strict.reload_config(path));
+    assert(!configured_strict.reload_config(fixture.config_path));
     assert(configured_strict.config_snapshot() == strict_snapshot);
 }
 
@@ -443,38 +655,48 @@ void routed_segment_reader_does_not_lock() {
 }
 
 void routed_reload_is_startup_only() {
-    auto config = configuration("routed-reload");
+    auto reader = configuration("routed-reload");
     const auto root = test_support::temp_path("routed-reload-store");
     const auto profile = routed_profile(root);
     std::filesystem::create_directory(root);
     std::ofstream(root + "/.protorelay-store-id") << "fixture";
-    config.storage.body_routing = storage::BodyRoutingConfig::from_json(profile, "");
+    reader.storage.body_routing = storage::BodyRoutingConfig::from_json(profile, "");
     bootstrap::ShutdownScope shutdown;
-    auto resources = bootstrap::assemble(config);
+    auto resources = bootstrap::assemble(reader);
     shutdown.add_resources(resources);
-    TestServer server(config, resources.io_pool, resources.worker_pool, resources.shard_router);
+
+    // Exercise the typed SMTP snapshot gate without starting a MySQL pool or SMTP listener.
+    ReloadFixture fixture("routed-reload", "smtp", reader);
+    const auto db = test_support::temp_path("routed-reload-db.json");
+    std::ofstream(db) << json{{"achieve", "mysql"}, {"host", "127.0.0.1"}, {"database", "mail_fixture"}};
+    const json writer{{"body_routing", {{"smtp_write_source", "fixture"}}}};
+    fixture.resources["use_database"] = true;
+    fixture.resources["db_config_file"] = db;
+    fixture.resources["storage"]["body_routing"] = profile;
+    fixture.config["smtp"] = {{"inbound_ack_mode", "after_persist"}, {"external_delivery_enabled", false},
+                             {"storage_writer", writer}};
+    fixture.write();
+    SmtpConfig config;
+    assert(config.loadFromFile(fixture.config_path));
+    TestServerOf<SmtpConfig> server(config, resources.io_pool, resources.worker_pool, resources.shard_router);
     const auto original = server.config_snapshot();
-    const auto path = test_support::temp_path("routed-reload.json");
-    auto write = [&](const json& body_routing) {
-        json storage_json{{"local", {{"mail_path", config.storage.local.mail_path},
-                                     {"attachment_path", config.storage.local.attachment_path}}}};
-        if (!body_routing.is_null()) storage_json["body_routing"] = body_routing;
-        std::ofstream output(path);
-        output << json{{"log_level", "debug"}, {"storage", storage_json}};
+    auto reject_reload = [&] {
+        fixture.write();
+        assert(!server.reload_config(fixture.config_path));
+        assert(server.config_snapshot() == original);
     };
-    write(nullptr);  // Removal of the registry needs a restart, too.
-    assert(!server.reload_config(path));
-    auto changed = profile;
-    changed.erase("smtp_write_source");
-    write(changed);
-    assert(!server.reload_config(path));
-    changed = profile;
-    changed["sources"][0]["root"] = root + "/other";
-    write(changed);
-    assert(!server.reload_config(path));
-    assert(server.config_snapshot() == original);
-    write(profile);
-    assert(server.reload_config(path));
+    fixture.config["transport"]["log_level"] = "debug";
+    fixture.config["smtp"].erase("storage_writer");
+    reject_reload();
+    fixture.resources["storage"].erase("body_routing");
+    reject_reload();
+    fixture.config["smtp"]["storage_writer"] = writer;
+    fixture.resources["storage"]["body_routing"] = profile;
+    fixture.resources["storage"]["body_routing"]["sources"][0]["root"] = root + "/other";
+    reject_reload();
+    fixture.resources["storage"]["body_routing"] = profile;
+    fixture.write();
+    assert(server.reload_config(fixture.config_path));
     assert(server.config_snapshot()->log_level == "debug");
 }
 
@@ -536,7 +758,7 @@ struct ShutdownProbe {
 };
 class ShutdownProbeServer final : public TestServer {
 public:
-    ShutdownProbeServer(const ServerConfig& config, const bootstrap::Assembled& resources,
+    ShutdownProbeServer(const ImapConfig& config, const bootstrap::Assembled& resources,
                         std::shared_ptr<ShutdownProbe> probe)
         : TestServer(config, resources.io_pool, resources.worker_pool, resources.shard_router),
           runtime_(resources.local_storage_runtime), probe_(std::move(probe)) {}
@@ -556,7 +778,7 @@ protected:
         assert(!runtime_->snapshot().admission_open);
         assert(m_ioThreadPool->is_running() && m_workerThreadPool->is_running());
         probe_->stopped = true;
-        MailServerBase::stop(state);
+        TestServer::stop(state);
     }
 private:
     std::shared_ptr<pr::LocalStorageRuntime> runtime_;
@@ -603,6 +825,9 @@ int main() {
     reload_preserves_snowflake_identity();
     routed_config_parsing();
     routed_registry_and_markers();
+    static_smtp_spool_validation_does_not_open_storage();
+    retrieval_assembly_ignores_smtp_experiments_and_can_append();
+    retrieval_reload_preserves_role_and_readers();
     explicit_smtp_ack_requires_restart();
     routed_segment_reader_does_not_lock();
     routed_reload_is_startup_only();

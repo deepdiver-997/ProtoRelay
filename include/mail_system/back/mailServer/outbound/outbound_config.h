@@ -3,6 +3,7 @@
 
 #include <cstdint>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
@@ -24,7 +25,11 @@ struct OutboundConfig {
     size_t max_attempts = 8;
 
     // === Static MX routes (跳过 DNS, domain → host:port) ===
-    struct StaticRoute { std::string host; uint16_t port = 25; };
+    struct StaticRoute {
+        std::string host;
+        uint16_t port = 25;
+        bool operator==(const StaticRoute& other) const { return host == other.host && port == other.port; }
+    };
     std::unordered_map<std::string, StaticRoute> static_routes;
     // === Catch-all 兜底路由：static_routes 无逐域命中时，外投发往该 host（跳过 DNS MX）。
     //      默认空 = 原行为（对域名做 DNS MX）。作边缘中继跳（阿里云 → RackNerd）用；
@@ -36,6 +41,16 @@ struct OutboundConfig {
     int backoff_base_ms   = 50;
     int backoff_max_ms    = 1200;
     size_t backoff_shift_cap = 6;
+
+    bool operator==(const OutboundConfig& other) const {
+        return std::tie(helo_domain, mail_from_domain, rewrite_header_from, dkim_enabled, dkim_selector,
+                        dkim_domain, dkim_private_key_file, ports, max_attempts, static_routes,
+                        default_route, busy_sleep_ms, backoff_base_ms, backoff_max_ms, backoff_shift_cap) ==
+               std::tie(other.helo_domain, other.mail_from_domain, other.rewrite_header_from, other.dkim_enabled,
+                        other.dkim_selector, other.dkim_domain, other.dkim_private_key_file, other.ports,
+                        other.max_attempts, other.static_routes, other.default_route, other.busy_sleep_ms,
+                        other.backoff_base_ms, other.backoff_max_ms, other.backoff_shift_cap);
+    }
 };
 
 } // namespace outbound

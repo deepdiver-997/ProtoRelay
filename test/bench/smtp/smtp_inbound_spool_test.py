@@ -16,7 +16,6 @@ from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
 import imaplib
-import json
 from pathlib import Path
 import re
 import secrets
@@ -34,6 +33,9 @@ from smtp_durable_spool_test import (DOMAIN, LOOPBACK, SENDER, WORKTREE, Case, M
                                      interrupt, isolated_probe, require, smtp_expect, sql, stop, wait_for)
 from smtp_authenticated_publish_test import loopback_tls, require_no_data_reply
 from smtp_outbox_recovery_test import DISPATCH_TIMEOUT, SENDING, SENT, outbox_rows, quiet_sink
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from mail_config_fixture import resources_config, server_config, write_server_config
 
 SINK_DOMAIN = 'submission-sink.invalid'
 SINK_RECIPIENT = f'mixed@{SINK_DOMAIN}'
@@ -94,50 +96,45 @@ class Fixture:
         self.tls_files, self.tls_context = loopback_tls(self.case)
 
     @contextmanager
-    def smtp(self, phase, *, reject=False, legacy_spool_alias=False, **overrides):
+    def smtp(self, phase, *, reject=False, **overrides):
         ports = (self.smtp_port, self.stock_port)
         for port in ports:
             check_port(port)
         listeners = [{'type': 'tcp', 'port': port, 'auth_policy': 'off', 'advertise_starttls': False}
                      for port in ports]
-        listeners[0].update(inbound_spool=True, advertise_starttls=True)
+        listeners[0].update(inbound_ack_mode='after_durable_spool', advertise_starttls=True)
         listeners[1].update(auth_policy='on', advertise_starttls=True)
         name = f'smtp-{phase}'
-        conf = {
-            'address': LOOPBACK, 'system_name': name, 'system_domain': DOMAIN,
-            'listeners': listeners, 'use_database': True, 'db_config_file': str(self.probe.db_config),
-            'io_thread_count': 2, 'worker_thread_count': 4, 'snowflake_worker_id': 2,
-            'snowflake_datacenter_id': 0, 'perf_mode': False, 'metrics_enabled': False,
-            'inbound_ack_mode': 'after_db_publish', 'inbound_persist_wait_timeout_ms': 12000,
-            'inbound_mime_parse_limit_bytes': 1 << 20, 'persist_min_available_memory_mb': 0,
-            'external_delivery_enabled': False, 'trusted_relay_networks': [LOOPBACK], 'inbound_auth_policy': 'off',
-            'inbound_spf_mode': 'off', 'inbound_dkim_mode': 'off', 'inbound_dmarc_mode': 'off',
-            'dnsbl_enabled': False, 'intrusion_detection_enabled': False,
-            'log_level': 'info', 'log_to_console': True, 'log_to_file': False,
-            'certFile': str(self.tls_files[0]), 'keyFile': str(self.tls_files[1]),
-            'storage': {'provider': 'local', 'body_routing': self.routing,
-                        'local': {'mail_path': str(self.root / 'mail'),
-                                  'attachment_path': str(self.root / 'attachments'), 'commit_mode': 'offload'}},
-            'inbound_spool': dict({'journal_root': str(self.journal), 'journal_uuid': self.uuid,
-                                   'write_source': STORE}, **overrides),
-        }
+        options = dict(inbound_ack_mode='after_db_publish', inbound_persist_wait_timeout_ms=12000,
+                       inbound_mime_parse_limit_bytes=1 << 20, persist_min_available_memory_mb=0,
+                       external_delivery_enabled=False, trusted_relay_networks=[LOOPBACK], inbound_auth_policy='off',
+                       inbound_spf_mode='off', inbound_dkim_mode='off', inbound_dmarc_mode='off', dnsbl_enabled=False,
+                       inbound_spool={**dict(journal_root=str(self.journal), journal_uuid=self.uuid, write_source=STORE),
+                                      **overrides})
         if self.submission:
-            # Exercise the explicit selector on ingress and its legacy alias
-            # on recovery, keeping the same role, journal and body namespace.
-            if not legacy_spool_alias:
-                del listeners[0]['inbound_spool']
-                listeners[0]['inbound_ack_mode'] = 'after_durable_spool'
             listeners[0].update(auth_policy='on', spool_role='authenticated_submission')
             listeners[1].update(type='ssl', advertise_starttls=False, inbound_ack_mode='after_db_publish')
             sink_port = self.probe.ports['smtp_sink']
             require(LOOPBACK == '127.0.0.1' and sink_port not in ports,
                     'outbound delivery must target the assigned IPv4 loopback sink')
             route = {'host': LOOPBACK, 'port': sink_port}
-            conf.update(inbound_ack_mode='after_enqueue', trusted_relay_networks=[], external_delivery_enabled=True,
-                        outbound={'helo_domain': DOMAIN, 'rewrite_header_from': False, 'dkim': {'enabled': False},
-                                  'static_routes': {SINK_DOMAIN: route}, 'default_route': route})
+            options.update(inbound_ack_mode='after_enqueue', trusted_relay_networks=[], external_delivery_enabled=True,
+                           outbound={'helo_domain': DOMAIN, 'rewrite_header_from': False, 'dkim': {'enabled': False},
+                                     'static_routes': {SINK_DOMAIN: route}, 'default_route': route})
+        conf = server_config('smtp', listeners, perf_mode=False, options=options,
+                             snowflake_worker_id=2, snowflake_datacenter_id=0,
+                             transport=dict(address=LOOPBACK, io_thread_count=2, worker_thread_count=4,
+                                            intrusion_detection_enabled=False, metrics={'enabled': False},
+                                            log_level='info', log_to_console=True, log_to_file=False,
+                                            certFile=str(self.tls_files[0]), keyFile=str(self.tls_files[1])))
+        resources = resources_config(system_name=name, system_domain=DOMAIN, use_database=True,
+                                     db_config_file=str(self.probe.db_config), storage={
+                                         'provider': 'local', 'body_routing': self.routing,
+                                         'local': {'mail_path': str(self.root / 'mail'),
+                                                   'attachment_path': str(self.root / 'attachments'),
+                                                   'commit_mode': 'offload'}})
         config = self.root / f'{name}.json'
-        config.write_text(json.dumps(conf))
+        write_server_config(config, conf, resources)
         log = self.root / f'{name}.log'
         with log.open('wb') as output:
             proc = subprocess.Popen([str(self.probe.bin_dir / 'smtpsServer'), '-c', str(config)],
@@ -541,9 +538,9 @@ def check_submission(probe):
         print('PASS submission cut: verified STARTTLS/AUTH, mixed DATA 250 under UID lock, no SQL rows before or after SIGKILL',
               flush=True)
 
-        # Recover from disk without resubmitting. Startup with the old boolean
-        # alias and global after_enqueue must preserve the durable role.
-        with fixture.smtp('submission-recovery', legacy_spool_alias=True) as recovered:
+        # Recover from disk without resubmitting; the explicit listener mode
+        # preserves its durable role despite the process-level after_enqueue.
+        with fixture.smtp('submission-recovery') as recovered:
             fixture.wait_drained(recovered)
             published = fixture.snapshot()
             require(published.states == fixture.states(1) and published.counts == (1, 2, 1, 1, 1, 0, 1)
@@ -595,8 +592,7 @@ def check_submission(probe):
             check_strict_port(fixture, strict, published)
             require(sent(), 'strict local delivery changed the recovered outbox result')
         quiet_sink(listener)
-    print('PASS per-port ACK: implicit TLS held DATA 250 until DB publish despite global after_enqueue; legacy spool alias works',
-          flush=True)
+    print('PASS per-port ACK: implicit TLS held DATA 250 until DB publish despite global after_enqueue', flush=True)
 
 
 def main():

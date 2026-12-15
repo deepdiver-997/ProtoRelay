@@ -14,7 +14,7 @@
 
 #include "mail_system/back/mailServer/outbound_server.h"
 #include "mail_system/back/common/logger.h"
-#include "mail_system/back/router/i_shard_router.h"  // 解引用 m_shardRouter：server_base.h 已不再传递完整类型（泄漏清理）
+#include "mail_system/back/router/i_shard_router.h"
 #include "mail_system/back/mailServer/outbound/dns_resolver.h"  // SyncDnsWrapper（MX 解析）
 #include <filesystem>
 #include <stdexcept>
@@ -25,32 +25,42 @@ namespace outbound {
 
 namespace {
 constexpr int kOutboxLeaseSeconds = 120;
+
+std::shared_ptr<pr::net::IExecutor> next_scheduler_executor(
+        const std::shared_ptr<pr::net::IExecutorProvider>& executors) {
+    if (!executors) throw std::invalid_argument("OutboundServer: runtime must provide executors");
+    auto executor = executors->next_executor();
+    if (!executor) throw std::runtime_error("OutboundServer: runtime returned an empty executor");
+    return executor;
+}
 } // namespace
 
 // ── 构造 / 析构 ────────────────────────────────────────────
-OutboundServer::OutboundServer(mail_system::MailServerBase* server,
-                               int max_per_mx,
-                               int idle_timeout)
-    : transports_(std::dynamic_pointer_cast<pr::net::IClientTransportProvider>(server->m_ioThreadPool))
-    , executors_(std::dynamic_pointer_cast<pr::net::IExecutorProvider>(server->m_ioThreadPool))
-    , worker_pool_(server->m_workerThreadPool)
-    , shard_router_(server->m_shardRouter)
-    , dns_resolver_(server->get_dns_resolver())
+OutboundServer::OutboundServer(std::shared_ptr<pr::ThreadPoolBase> io,
+                               std::shared_ptr<pr::ThreadPoolBase> workers,
+                               std::shared_ptr<router::IShardRouter> shard_router,
+                               std::shared_ptr<pr::IDnsResolver> dns_resolver,
+                               OutboundConfig config, std::string local_domain,
+                               std::vector<std::string> shard_storage_roots,
+                               int max_per_mx, int idle_timeout)
+    : transports_(std::dynamic_pointer_cast<pr::net::IClientTransportProvider>(io))
+    , executors_(std::dynamic_pointer_cast<pr::net::IExecutorProvider>(io))
+    , worker_pool_(std::move(workers))
+    , shard_router_(std::move(shard_router))
+    , dns_resolver_(std::move(dns_resolver))
+    , helo_domain_(!config.helo_domain.empty() && config.helo_domain != "outbound.local"
+          ? config.helo_domain : std::move(local_domain))
     , max_sessions_per_mx_(max_per_mx)
     , idle_timeout_sec_(idle_timeout)
     , worker_id_("ob-" + std::to_string(reinterpret_cast<uintptr_t>(this)))
-    , scheduler_executor_(server->get_executor())
+    , config_(std::move(config))
+    , shard_storage_roots_(std::move(shard_storage_roots))
+    , scheduler_executor_(next_scheduler_executor(executors_))
     , evict_timer_(scheduler_executor_->make_timer())
     , retry_timer_(scheduler_executor_->make_timer())
 {
-    if (!transports_ || !executors_)
-        throw std::invalid_argument("OutboundServer: runtime must provide client transports and executors");
-    auto cfg = std::atomic_load(&server->m_config);
-    helo_domain_ = cfg && !cfg->outbound_helo_domain.empty() && cfg->outbound_helo_domain != "outbound.local"
-        ? cfg->outbound_helo_domain : server->m_domain;
-    if (cfg) {
-        for (const auto& shard : cfg->router_config.shards) shard_storage_roots_.push_back(shard.storage_root);
-    }
+    if (!transports_) throw std::invalid_argument("OutboundServer: runtime must provide client transports");
+    if (!worker_pool_ || !shard_router_) throw std::invalid_argument("OutboundServer: worker runtime and router are required");
 }
 
 OutboundServer::~OutboundServer() { stop(); }
@@ -278,7 +288,6 @@ size_t OutboundServer::total_sessions() const {
 bool OutboundServer::is_running() const { return running_.load(); }
 
 // ── 配置注入 ────────────────────────────────────────────────
-void OutboundServer::set_config(OutboundConfig c) { config_ = std::move(c); }
 const OutboundConfig& OutboundServer::config() const { return config_; }
 
 // ── 私有：端口/host 解析 ────────────────────────────────────

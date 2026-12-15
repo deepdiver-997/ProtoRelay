@@ -11,6 +11,7 @@ import json
 import math
 import os
 import pathlib
+from pathlib import Path
 import re
 import secrets
 import shlex
@@ -18,9 +19,13 @@ import shutil
 import signal
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from mail_config_fixture import resources_config, server_config, write_server_config
 
 
 WORKTREE = pathlib.Path(__file__).resolve().parents[3]
@@ -190,25 +195,28 @@ class Bench:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind((LOOPBACK, port))
         label = f'{protocol}-{node}-{secrets.token_hex(3)}'
-        config = {
-            'address': LOOPBACK, 'system_name': label, 'system_domain': DOMAIN,
-            'listeners': [{'type': 'tcp', 'port': port, 'auth_policy': 'off'}],
-            'use_database': True, 'db_config_file': str(self.db_config),
-            'io_thread_count': self.args.io_threads, 'worker_thread_count': self.args.workers,
-            'snowflake_worker_id': node, 'snowflake_datacenter_id': 0,
-            'inbound_ack_mode': 'after_persist', 'perf_mode': protocol == 'smtp',
-            'external_delivery_enabled': False, 'reject_unauthenticated_local_sender': False,
-            'inbound_mime_parse_limit_bytes': 0, 'metrics_enabled': False,
-            'inbound_spf_mode': 'off', 'inbound_dkim_mode': 'off', 'inbound_dmarc_mode': 'off',
-            'dnsbl_enabled': False, 'intrusion_detection_enabled': False,
-            'persist_min_available_memory_mb': 0,
-            'log_level': 'warn', 'log_to_console': True, 'log_to_file': False,
-            'storage': {'provider': 's3', 's3': {'endpoint': f'http://{LOOPBACK}:{self.s3_port}',
-                        'bucket': BUCKET[1:], 'access_key': 'fixture', 'secret_key': 'fixture-only',
-                        'split_smtp_attachments': split}},
-        }
+        listener = {'type': 'tcp', 'port': port}
+        is_smtp = protocol == 'smtp'
+        options = None
+        if is_smtp:
+            listener['auth_policy'] = 'off'
+            options = dict(inbound_ack_mode='after_persist', external_delivery_enabled=False,
+                           reject_unauthenticated_local_sender=False, inbound_mime_parse_limit_bytes=0,
+                           inbound_spf_mode='off', inbound_dkim_mode='off', inbound_dmarc_mode='off',
+                           dnsbl_enabled=False, persist_min_available_memory_mb=0,
+                           storage_writer={'s3': {'split_smtp_attachments': split}})
+        config = server_config(protocol, [listener], perf_mode=is_smtp, options=options,
+                               snowflake_worker_id=node, snowflake_datacenter_id=0,
+                               transport=dict(address=LOOPBACK, io_thread_count=self.args.io_threads,
+                                              worker_thread_count=self.args.workers, metrics={'enabled': False},
+                                              intrusion_detection_enabled=False, log_level='warn',
+                                              log_to_console=True, log_to_file=False))
+        resources = resources_config(system_name=label, system_domain=DOMAIN, use_database=True,
+                                     db_config_file=str(self.db_config), storage={
+                                         'provider': 's3', 's3': {'endpoint': f'http://{LOOPBACK}:{self.s3_port}',
+                                         'bucket': BUCKET[1:], 'access_key': 'fixture', 'secret_key': 'fixture-only'}})
         path = self.run_dir / f'{label}.json'
-        path.write_text(json.dumps(config))
+        write_server_config(path, config, resources)
         with (self.run_dir / f'{label}.log').open('wb') as log:
             args = [str(WORKTREE / 'build' / f'{protocol}sServer'), '-c', str(path)]
             proc = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT, cwd=WORKTREE, env=self.env)

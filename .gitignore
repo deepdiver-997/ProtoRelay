@@ -181,6 +181,8 @@ test/config/smtps_mock.json
 test/config/imaps_mock.json
 test/config/smtps_real.json
 test/config/imaps_real.json
+test/config/*_mock.resources.json
+test/config/*_real.resources.json
 .gitignore
 .dockerignore
 

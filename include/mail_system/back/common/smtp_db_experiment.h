@@ -20,7 +20,7 @@ struct SmtpDbExperiment {
 
 // Check before bootstrap can initialize a connection, including when someone
 // accidentally uses the opt-in environment with a non-fixture config.
-inline SmtpDbExperiment read_smtp_db_experiment(const ServerConfig& cfg) {
+inline SmtpDbExperiment read_smtp_db_experiment(const SmtpConfig& cfg) {
     const char* value = std::getenv("PROTORELAY_SMTP_DB_EXPERIMENT");
     if (!value || !*value) return {};
     const std::string_view mode(value);
@@ -47,7 +47,8 @@ inline SmtpDbExperiment read_smtp_db_experiment(const ServerConfig& cfg) {
         cfg.inbound_ack_mode != InboundAckMode::AFTER_PERSIST || cfg.external_delivery_enabled ||
         !cfg.trusted_relay_networks.empty() || shards.shard_count != 1 ||
         (!shards.shards.empty() && (!shards.shards.front().storage_root.empty() ||
-                                    !shards.shards.front().db_config_file.empty()))) {
+                                    !shards.shards.front().db_config_file.empty() ||
+                                    shards.shards.front().db_pool_config))) {
         throw std::invalid_argument("SMTP DB experiments require an isolated loopback worktree fixture");
     }
     if (local_finalizer && cfg.storage.local.runtime_config.commit_mode != pr::LocalCommitMode::Offload)

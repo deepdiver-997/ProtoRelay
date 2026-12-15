@@ -4,9 +4,24 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PROJECT_DIR="$(dirname "$SCRIPT_DIR")"
+PROJECT_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
 BUILD_DIR="${PROJECT_DIR}/build"
 TIMEOUT_SEC=30
+if [ -f "${PROJECT_DIR}/.agent-env" ]; then
+    set -a
+    . "${PROJECT_DIR}/.agent-env"
+    set +a
+fi
+if [ -n "${PROTORELAY_TEST_PORT_BASE:-}" ]; then
+    SMTP_PORT="$PROTORELAY_TEST_PORT_BASE"
+    SUBMIT_PORT="$((SMTP_PORT + 2))"
+    IMAP_PORT="$((SMTP_PORT + 3))"
+else
+    SMTP_PORT=2525
+    SUBMIT_PORT=8587
+    IMAP_PORT=1414
+fi
+export SMTP_HOST=127.0.0.1 SMTP_PORT SUBMIT_PORT
 
 GREEN='\033[0;32m'; RED='\033[0;31m'; YELLOW='\033[1;33m'; NC='\033[0m'
 pass() { echo -e "${GREEN}[PASS]${NC} $*"; }
@@ -28,8 +43,6 @@ cleanup() {
     [ -n "${PID_SMTP:-}" ] && kill "$PID_SMTP" 2>/dev/null || true
     [ -n "${PID_IMAP:-}" ] && kill "$PID_IMAP" 2>/dev/null || true
     sleep 1
-    pkill -f "smtpsServer.*smtps_test" 2>/dev/null || true
-    pkill -f "imapsServer.*imaps_test" 2>/dev/null || true
     rm -rf /tmp/protorelay_test_output
     rm -rf /tmp/protorelay_test_mail /tmp/protorelay_test_att
     rm -f /tmp/protorelay_test_smtp.log /tmp/protorelay_test_imap.log
@@ -50,12 +63,8 @@ echo ""
 # Step 1: Build
 # ============================================================
 info "Step 1: Building project..."
-mkdir -p "$BUILD_DIR"
-cd "$BUILD_DIR"
-
-cmake "${PROJECT_DIR}" -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTS=ON 2>&1 | tail -2
-NPROC=$(nproc 2>/dev/null || sysctl -n hw.logicalcpu 2>/dev/null || echo 4)
-cmake --build . -j"$NPROC" --target smtpsServer imapsServer smtps_fsm_test smtps_fsm_concurrency_test imaps_fsm_test test_inbound_verifier outbound_smoke sql_queries_test mime_parser_test 2>&1 | tail -3
+cd "${PROJECT_DIR}"
+./build.sh Release
 
 for target in smtpsServer imapsServer; do
     if [ -x "${BUILD_DIR}/${target}" ]; then
@@ -108,12 +117,14 @@ echo ""
 info "Step 3: Starting test servers..."
 cd "${PROJECT_DIR}"
 
-info "Starting SMTP server (port 2525)..."
-"${BUILD_DIR}/smtpsServer" -c "${PROJECT_DIR}/test/config/smtps_test.json" &
+python3 "${SCRIPT_DIR}/setup_test_env.py" --mock-only
+
+info "Starting SMTP server (port ${SMTP_PORT})..."
+"${BUILD_DIR}/smtpsServer" -c "${PROJECT_DIR}/test/config/smtps_mock.json" &
 PID_SMTP=$!
 
-info "Starting IMAP server (port 1414)..."
-"${BUILD_DIR}/imapsServer" -c "${PROJECT_DIR}/test/config/imaps_test.json" &
+info "Starting IMAP server (port ${IMAP_PORT})..."
+"${BUILD_DIR}/imapsServer" -c "${PROJECT_DIR}/test/config/imaps_mock.json" &
 PID_IMAP=$!
 
 # Wait for servers
@@ -121,13 +132,13 @@ START_TS=$(date +%s)
 READY_SMTP=0; READY_IMAP=0
 while true; do
     NOW=$(date +%s)
-    [ $(( NOW - START_TS )) -gt "$TIMEOUT_SEC" ] && { fail "Timeout waiting for servers"; break; }
+    [ $(( NOW - START_TS )) -gt "$TIMEOUT_SEC" ] && { fail "Timeout waiting for servers"; exit 1; }
 
-    if [ "$READY_SMTP" -eq 0 ] && nc -z 127.0.0.1 2525 2>/dev/null; then
-        READY_SMTP=1; pass "SMTP ready (port 2525)"
+    if [ "$READY_SMTP" -eq 0 ] && nc -z 127.0.0.1 "$SMTP_PORT" 2>/dev/null; then
+        READY_SMTP=1; pass "SMTP ready (port ${SMTP_PORT})"
     fi
-    if [ "$READY_IMAP" -eq 0 ] && nc -z 127.0.0.1 1414 2>/dev/null; then
-        READY_IMAP=1; pass "IMAP ready (port 1414)"
+    if [ "$READY_IMAP" -eq 0 ] && nc -z 127.0.0.1 "$IMAP_PORT" 2>/dev/null; then
+        READY_IMAP=1; pass "IMAP ready (port ${IMAP_PORT})"
     fi
     [ "$READY_SMTP" -eq 1 ] && [ "$READY_IMAP" -eq 1 ] && break
     sleep 0.5

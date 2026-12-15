@@ -32,6 +32,9 @@ import time
 sys.dont_write_bytecode = True
 from shared_backend_bench import DOMAIN, LOOPBACK, WORKTREE, agent_settings, emit, interrupt, percentile_ms
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from mail_config_fixture import resources_config, server_config, write_server_config
+
 ARMS = (('file-offload', None), ('segment-1', 1), ('segment-16', 16))
 MIB = 1024 * 1024
 SEGMENT_PREFIX = 'local-segment-v1/'
@@ -203,7 +206,7 @@ class Bench:
                      f"WHERE r.sender='{sender}' AND r.recipient IN ({emails}); "
                      f'DELETE FROM users WHERE mail_address IN ({emails}); COMMIT;')
 
-    def tune_server_config(self, config):
+    def tune_server_config(self, config, resources):
         """Allow derived harnesses to apply per-server controls before serialization."""
 
     @contextmanager
@@ -214,31 +217,33 @@ class Bench:
             probe.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             probe.bind((LOOPBACK, port))
         name = f'{protocol}-{phase}'
-        config = {
-            'address': LOOPBACK, 'system_name': name, 'system_domain': DOMAIN,
-            'listeners': [{'type': 'tcp', 'port': port, 'auth_policy': 'off'}],
-            'use_database': True, 'db_config_file': str(self.db_config),
-            'io_thread_count': 2, 'worker_thread_count': 4,
-            'snowflake_worker_id': 2 if protocol == 'smtp' else 20, 'snowflake_datacenter_id': 0,
-            'inbound_ack_mode': 'after_persist', 'perf_mode': protocol == 'smtp',
-            'external_delivery_enabled': False, 'reject_unauthenticated_local_sender': False,
-            'inbound_mime_parse_limit_bytes': 0, 'metrics_enabled': False,
-            'inbound_spf_mode': 'off', 'inbound_dkim_mode': 'off', 'inbound_dmarc_mode': 'off',
-            'dnsbl_enabled': False, 'intrusion_detection_enabled': False,
-            'persist_min_available_memory_mb': 0,
-            'log_level': 'info', 'log_to_console': True, 'log_to_file': False,
-            'storage': {'provider': 'local', 'local': {'mail_path': str(root / 'mail'),
-                        'attachment_path': str(root / 'attachments'), 'commit_mode': 'offload'}},
-        }
+        is_smtp = protocol == 'smtp'
+        listener = {'type': 'tcp', 'port': port}
+        options = None
+        if is_smtp:
+            listener['auth_policy'] = 'off'
+            options = dict(inbound_ack_mode='after_persist', external_delivery_enabled=False,
+                           reject_unauthenticated_local_sender=False, inbound_mime_parse_limit_bytes=0,
+                           inbound_spf_mode='off', inbound_dkim_mode='off', inbound_dmarc_mode='off',
+                           dnsbl_enabled=False, persist_min_available_memory_mb=0)
+        storage = {'provider': 'local', 'local': {'mail_path': str(root / 'mail'),
+                   'attachment_path': str(root / 'attachments'), 'commit_mode': 'offload'}}
         if batch is not None:
-            config['storage']['local_segment'] = {
-                'root': str(root / 'segments'), 'write_smtp': protocol == 'smtp',
-                'max_batch_records': batch, 'max_segment_bytes': self.args.max_segment_bytes,
-                'batch_wait_ms': self.args.batch_wait_ms,
-            }
-        self.tune_server_config(config)
+            storage['local_segment'] = {'root': str(root / 'segments')}
+            if is_smtp:
+                options['storage_writer'] = {'local_segment': dict(
+                    write_smtp=True, max_batch_records=batch, max_segment_bytes=self.args.max_segment_bytes,
+                    batch_wait_ms=self.args.batch_wait_ms)}
+        config = server_config(protocol, [listener], perf_mode=is_smtp, options=options,
+                               snowflake_worker_id=2 if is_smtp else 20, snowflake_datacenter_id=0,
+                               transport=dict(address=LOOPBACK, io_thread_count=2, worker_thread_count=4,
+                                              metrics={'enabled': False}, intrusion_detection_enabled=False,
+                                              log_level='info', log_to_console=True, log_to_file=False))
+        resources = resources_config(system_name=name, system_domain=DOMAIN, use_database=True,
+                                     db_config_file=str(self.db_config), storage=storage)
+        self.tune_server_config(config, resources)
         path = root / f'{name}.json'
-        path.write_text(json.dumps(config))
+        write_server_config(path, config, resources)
         log_path = root / f'{name}.log'
         with log_path.open('wb') as log:
             proc = subprocess.Popen([str(self.binaries[protocol]), '-c', str(path)], stdout=log,

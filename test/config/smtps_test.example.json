@@ -1,0 +1,65 @@
+{
+  "config_version": 2,
+  "protocol": "smtp",
+  "transport": {
+    "address": "127.0.0.1",
+    "certFile": "crt/server.crt",
+    "keyFile": "crt/server.key",
+    "maxMessageSize": 10485760,
+    "maxConnections": 1000,
+    "io_thread_count": 2,
+    "worker_thread_count": 2,
+    "connection_timeout": 30,
+    "read_timeout": 10,
+    "write_timeout": 10,
+    "max_auth_attempts": 3,
+    "log_level": "warn",
+    "log_to_console": false,
+    "log_to_file": true,
+    "log_file": "/tmp/protorelay_test_smtp.log",
+    "intrusion_detection_enabled": false,
+    "metrics": {
+      "enabled": false
+    }
+  },
+  "listeners": [
+    {
+      "type": "tcp",
+      "port": 2525,
+      "auth_policy": "off"
+    },
+    {
+      "type": "ssl",
+      "port": 8465,
+      "auth_policy": "on"
+    },
+    {
+      "type": "tcp",
+      "port": 8587,
+      "auth_policy": "on"
+    }
+  ],
+  "resources_file": "smtps_test.resources.example.json",
+  "perf_mode": true,
+  "smtp": {
+    "persist_min_available_memory_mb": 0,
+    "inbound_ack_mode": "after_enqueue",
+    "inbound_auth_policy": "off",
+    "inbound_spf_mode": "off",
+    "inbound_dkim_mode": "off",
+    "inbound_dmarc_mode": "off",
+    "dnsbl_enabled": false,
+    "outbound": {
+      "helo_domain": "test.local",
+      "mail_from_domain": "test.local",
+      "rewrite_header_from": false,
+      "max_attempts": 1,
+      "ports": [
+        25
+      ],
+      "dkim": {
+        "enabled": false
+      }
+    }
+  }
+}

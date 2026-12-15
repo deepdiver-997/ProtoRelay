@@ -12,26 +12,25 @@ IMAP IDLE 跨进程推送 E2E。
   3. IDLE 期间（未发 DONE/NOOP）在超时内收到未打标签的 "* N EXISTS"
   4. DONE → tagged OK，轮询停止（之后不再有 EXISTS）
 
-用法（在仓库根目录，配置已由 tools/agents/apply_agent_env.py 改成独占端口/库）：
+用法（在仓库根目录，先用 test/scripts/setup_test_env.py 生成独占端口/库的测试配置）：
   python3 test/e2e/test_idle_push.py
 """
+import argparse
 import base64
-import json
 import os
+from pathlib import Path
 import socket
 import subprocess
 import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from mail_config_fixture import read_json, read_server_config, write_server_config
+
 HOST = "127.0.0.1"
 USER = "idle_push_e2e@scut.email"
 PASSWORD = "idle_push_pass"
 SUBJECT = "idle-push-e2e"
-
-
-def _load_json(path):
-    with open(path, encoding="utf-8") as fh:
-        return json.load(fh)
 
 
 def _find_port(cfg, kind, policy=None):
@@ -127,7 +126,7 @@ def smtp_deliver(port, recipient):
     sock = socket.create_connection((HOST, port), timeout=10)
     sock.settimeout(10)
     # Message-ID 必须每次唯一：服务端按它去重，固定值会让第二封静默消失
-    message_id = f"<idle-push-{time.time_ns()}@scut.email>"
+    message_id = f"<idle-push-{time.time_ns()}@{USER.split('@', 1)[1]}>"
 
     def talk(line, expect=None):
         if line is not None:
@@ -167,45 +166,49 @@ def smtp_deliver(port, recipient):
     return resp.decode(errors="replace").strip()
 
 
-def _prepare_config(base_path, proj_root, port, auth_policy, mail_root):
-    """从仓库配置派生临时配置：只留一个 TCP 监听、关掉 metrics。
-
-    两个进程在同一台机器上跑，metrics 端口会撞；SSL 监听需要证书，
-    e2e 只验 IDLE 推送，不需要它。
-    """
-    cfg = _load_json(base_path)
-    cfg["listeners"] = [{"type": "tcp", "port": port, "auth_policy": auth_policy}]
-    # 只要 certFile/keyFile 非空，transport 就会去初始化 TLS context（即使没有
-    # SSL 监听）；本地 e2e 没有证书，清掉这两个键。
-    cfg.pop("certFile", None)
-    cfg.pop("keyFile", None)
-    cfg["metrics_enabled"] = False
-    cfg["log_to_console"] = False
-    local = cfg.setdefault("storage", {}).setdefault("local", {})
-    local["mail_path"] = os.path.join(mail_root, "mail")
-    local["attachment_path"] = os.path.join(mail_root, "att")
-    cfg["db_config_file"] = os.path.join(proj_root, "config", "db_config.json")
-    path = os.path.join(mail_root, os.path.basename(base_path))
-    with open(path, "w", encoding="utf-8") as fh:
-        json.dump(cfg, fh)
+def _prepare_config(cfg, resources, port, mail_root):
+    """只留一个 TCP 监听、关掉 metrics 和 TLS，存储指向本次测试。"""
+    listener = {"type": "tcp", "port": port}
+    if cfg["protocol"] == "smtp":
+        listener.update(auth_policy="on", advertise_starttls=False)
+    cfg["listeners"] = [listener]
+    transport = cfg["transport"]
+    for field in ("certFile", "keyFile", "dhFile"):
+        transport.pop(field, None)
+    transport.update(address=HOST, metrics={"enabled": False}, log_to_console=False)
+    local = resources.setdefault("storage", {}).setdefault("local", {})
+    local["mail_path"] = str(mail_root / "mail")
+    local["attachment_path"] = str(mail_root / "att")
+    path = mail_root / f"{cfg['protocol']}.json"
+    write_server_config(path, cfg, resources)
     return path
 
 
 def main():
-    proj_root = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", ".."))
+    global USER
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--smtp-config", default="test/config/smtps_real.json")
+    parser.add_argument("--imap-config", default="test/config/imaps_real.json")
+    args = parser.parse_args()
+    proj_root = Path(__file__).resolve().parents[2]
     os.chdir(proj_root)
 
-    smtp_cfg = _load_json("config/smtpsConfig.json")
-    imap_cfg = _load_json("config/imapsConfig.json")
-    db_cfg = _load_json("config/db_config.json")
+    smtp_cfg, smtp_resources = read_server_config(args.smtp_config)
+    imap_cfg, imap_resources = read_server_config(args.imap_config)
+    if not (smtp_resources.get("use_database") and imap_resources.get("use_database") and
+            smtp_resources["db_config_file"] == imap_resources["db_config_file"] and
+            smtp_resources["system_domain"] == imap_resources["system_domain"]):
+        raise ValueError("SMTP and IMAP fixtures must share one test database and domain")
+    db_cfg = read_json(smtp_resources["db_config_file"])
+    USER = f"idle_push_e2e@{smtp_resources['system_domain']}"
 
-    smtp_port = _find_port(smtp_cfg, "tcp", "on")      # submission 口，允许 AUTH
-    imap_port = _find_port(imap_cfg, "tcp")            # 143 analog
+    smtp_port = _find_port(smtp_cfg, "tcp", "on")
+    imap_port = _find_port(imap_cfg, "tcp")
 
-    run_root = os.path.join("/tmp", "protorelay_agent_1", "idle_push_e2e")
-    os.makedirs(run_root, exist_ok=True)
-    smtp_path = _prepare_config("config/smtpsConfig.json", proj_root, smtp_port, "on", run_root)
-    imap_path = _prepare_config("config/imapsConfig.json", proj_root, imap_port, "off", run_root)
+    run_root = Path(os.environ.get("AGENT_TMP_ROOT", "/tmp/protorelay_test")) / "idle_push_e2e"
+    run_root.mkdir(parents=True, exist_ok=True)
+    smtp_path = _prepare_config(smtp_cfg, smtp_resources, smtp_port, run_root)
+    imap_path = _prepare_config(imap_cfg, imap_resources, imap_port, run_root)
 
     print(f"== 播种用户 {USER} ==")
     user_id = seed(db_cfg)
@@ -216,7 +219,7 @@ def main():
     procs = []
     for name, binary, cfg_path in (("smtp", "./build/smtpsServer", smtp_path),
                                    ("imap", "./build/imapsServer", imap_path)):
-        log = open(f"/tmp/idle_push_{name}.log", "w")
+        log = (run_root / f"idle_push_{name}.log").open("w")
         logs[name] = log
         procs.append(subprocess.Popen([binary, "-c", cfg_path], cwd=proj_root,
                                       stdout=log, stderr=subprocess.STDOUT,

@@ -2,7 +2,8 @@
 #define MAIL_SYSTEM_OUTBOUND_SERVER_H
 
 #include "framework/metrics_server.h"
-#include "mail_system/back/mailServer/mail_server_base.h"
+#include "framework/net/dns_resolver.h"
+#include "framework/thread_pool/thread_pool_base.h"
 #include "framework/net/client_transport.h"
 #include "mail_system/back/mailServer/session/outbound_smtp_session.h"
 #include "mail_system/back/mailServer/outbound/outbound_types.hpp"
@@ -18,6 +19,7 @@
 
 
 namespace mail_system {
+namespace router { class IShardRouter; }
 namespace outbound {
 
 // ================================================================
@@ -44,7 +46,12 @@ public:
     static constexpr int MIN_RETRY_DELAY_SEC = 5;
     static constexpr int MAX_RETRY_DELAY_SEC = 60;
 
-    OutboundServer(mail_system::MailServerBase* server,
+    OutboundServer(std::shared_ptr<pr::ThreadPoolBase> io,
+                   std::shared_ptr<pr::ThreadPoolBase> workers,
+                   std::shared_ptr<router::IShardRouter> shard_router,
+                   std::shared_ptr<pr::IDnsResolver> dns_resolver,
+                   OutboundConfig config, std::string local_domain,
+                   std::vector<std::string> shard_storage_roots,
                    int max_per_mx = DEFAULT_MAX_SESSIONS_PER_MX,
                    int idle_timeout = DEFAULT_IDLE_TIMEOUT_SEC);
 
@@ -68,10 +75,6 @@ public:
     size_t total_sessions() const;
     bool is_running() const;
 
-    // ── 配置注入 ──────────────────────────────────────────────
-    // 必须在 start() 之前调用。注入后 OutboundServer 持有副本，
-    // 不再依赖外层 server_config。default 构造给出合理兜底。
-    void set_config(OutboundConfig c);
     const OutboundConfig& config() const;
 
     // 2026-08-27: metrics 注入。weak_ptr 避免循环引用；未注入时 push no-op。
@@ -132,7 +135,7 @@ private:
     std::string worker_id_;
     OutboxRepository repo_;
     CompletionCb completion_cb_;
-    OutboundConfig config_;   // set_config() 注入；submit() 派生 port 用
+    const OutboundConfig config_;
     std::vector<std::string> shard_storage_roots_;
 
     std::atomic<int64_t> pending_count_{0};

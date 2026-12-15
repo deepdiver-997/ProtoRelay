@@ -59,6 +59,7 @@ private:
     std::function<void()> held_;
 };
 struct TestServer : SmtpsServer {
+    using SmtpsServer::publish_typed_config;
     using SmtpsServer::SmtpsServer;
     void start() override {}
 };
@@ -96,7 +97,7 @@ bool run(Scenario scenario) {
         std::vector<std::shared_ptr<DBPool>>{}, std::vector<std::shared_ptr<storage::IStorageProvider>>{storage});
     auto queue = std::make_shared<pq::PersistentQueue>(router, workers);
     queue->set_pressure_config({100, 0, 0});
-    ServerConfig cfg; cfg.perf_mode = true; cfg.apply_perf_mode(); cfg.use_database = false;
+    SmtpConfig cfg; cfg.perf_mode = true; cfg.apply_perf_mode(); cfg.use_database = false;
     cfg.inbound_ack_mode = InboundAckMode::AFTER_PERSIST; cfg.inbound_persist_wait_timeout_ms = scenario == Scenario::Timeout ? 30 : 1000;
     if (unreadable || scenario == Scenario::Enqueue) cfg.inbound_ack_mode = InboundAckMode::AFTER_ENQUEUE;
     if (scenario == Scenario::Refused) queue->shutdown();
@@ -220,7 +221,7 @@ void check_db_publish_rejects_null_pool() {
     auto router = std::make_shared<router::StaticShardRouter>(std::vector<std::pair<std::string,int>>{}, 0,
         std::vector<std::shared_ptr<DBPool>>{std::make_shared<NullDBPool>()},
         std::vector<std::shared_ptr<storage::IStorageProvider>>{});
-    ServerConfig cfg;
+    SmtpConfig cfg;
     cfg.use_database = true;
     cfg.inbound_ack_mode = InboundAckMode::AFTER_DB_PUBLISH;
     bool rejected = false;
@@ -276,17 +277,17 @@ void check_ack_contract(InboundAckMode mode, QueueState queue_state, bool expect
         if (queue_state == QueueState::Stopped) queue->shutdown();
     }
 
-    ServerConfig cfg; cfg.perf_mode = true; cfg.apply_perf_mode(); cfg.use_database = false;
+    SmtpConfig cfg; cfg.perf_mode = true; cfg.apply_perf_mode(); cfg.use_database = false;
     cfg.inbound_ack_mode = InboundAckMode::AFTER_ENQUEUE;
     cfg.inbound_persist_wait_timeout_ms = 5000;
     cfg.log_to_file = false; cfg.log_to_console = false;
     auto server = std::make_shared<TestServer>(cfg, io, workers, router);
     server->m_persistentQueue = queue;
     // Exercise the defensive runtime paths without asking startup to accept a fake DB or missing queue.
-    auto snapshot = std::make_shared<ServerConfig>(*std::atomic_load(&server->m_config));
+    auto snapshot = std::make_shared<SmtpConfig>(*server->typed_config_snapshot());
     snapshot->inbound_ack_mode = mode;
     snapshot->use_database = mode == InboundAckMode::AFTER_MEMORY_ENQUEUE || mode == InboundAckMode::AFTER_DB_PUBLISH;
-    std::atomic_store(&server->m_config, snapshot);
+    server->publish_typed_config(snapshot);
 
     auto fsm = std::make_shared<TraditionalSmtpsFsm<MockConnection>>(io, workers, queue, router);
     auto connection = std::make_unique<MockConnection>();

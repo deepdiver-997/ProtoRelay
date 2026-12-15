@@ -43,28 +43,33 @@ QUADRANTS="${QUADRANTS:-1 2 3 4}"
 [[ -f "$CONFIG" ]] || { echo "配置不存在: $CONFIG" >&2; exit 1; }
 
 # ── 从配置读资源占用（端口 / 存储路径），按需生成覆盖配置 ────────────────
-eval "$(CONFIG_PATH="$CONFIG" ACK_MODE="${ACK_MODE:-}" INFLIGHT_CAP="${INFLIGHT_CAP:-}" python3 - <<'PY'
-import json, os, shlex, tempfile
-cfg_path = os.environ["CONFIG_PATH"]
+OVERRIDE_DIR="$(mktemp -d "${AGENT_TMP_ROOT:-${TMPDIR:-/tmp}}/smtp_round.XXXXXX")"
+trap 'rm -rf "$OVERRIDE_DIR"' EXIT
+settings="$(ACK_MODE="${ACK_MODE:-}" INFLIGHT_CAP="${INFLIGHT_CAP:-}" python3 - "$ROOT/test" "$CONFIG" "$OVERRIDE_DIR" <<'PY'
+import json, os, shlex, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+from mail_config_fixture import read_server_config, write_server_config
+cfg_path = sys.argv[2]
 ack, cap = os.environ.get("ACK_MODE", ""), os.environ.get("INFLIGHT_CAP", "")
-c = json.load(open(cfg_path))
+c, resources = read_server_config(cfg_path)
 port = next(l["port"] for l in c["listeners"] if l.get("type") == "tcp")
-mail_dir = c["storage"]["local"]["mail_path"]
+mail_dir = resources["storage"]["local"]["mail_path"]
 overrides = {}
 if ack:
-    c["inbound_ack_mode"] = ack
     overrides["inbound_ack_mode"] = ack
 if cap:
-    c["persist_max_inflight_mails"] = int(cap)
     overrides["persist_max_inflight_mails"] = int(cap)
 if overrides:
-    cfg_path = os.path.join(tempfile.gettempdir(), "smtp_round_config.json")
-    json.dump(c, open(cfg_path, "w"), indent=2)
+    cfg_path = Path(sys.argv[3]) / "smtp.json"
+    c["smtp"].update(overrides)
+    write_server_config(cfg_path, c, resources)
 for k, v in (("PORT", port), ("MAIL_DIR", mail_dir), ("EFF_CONFIG", cfg_path)):
     print(f"{k}={shlex.quote(str(v))}")
 print("EFFECTIVE=" + shlex.quote(json.dumps(overrides, ensure_ascii=False)))
 PY
 )"
+eval "$settings"
 echo "SMTP round: config=$EFF_CONFIG port=$PORT storage=$MAIL_DIR overrides=$EFFECTIVE"
 case "$MAIL_DIR" in ""|"/"|"$HOME") echo "拒绝清空可疑存储目录: $MAIL_DIR" >&2; exit 1;; esac
 
@@ -121,7 +126,7 @@ drain() {
     while [ "$(tw)" -gt 50 ]; do sleep 3; done
     sleep 35
 }
-trap 'stop_srv' EXIT
+trap 'stop_srv; rm -rf "$OVERRIDE_DIR"' EXIT
 
 ramp() {
     local label="$1" msgs="$2" threads="$3"; shift 3

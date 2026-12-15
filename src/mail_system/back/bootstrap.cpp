@@ -57,9 +57,10 @@ namespace mail_system {
 namespace bootstrap {
 
 // 前置声明（实现见下）：主 DB 池工厂，从原 pr::ServerBase 构造函数原样搬来
-static std::shared_ptr<pr::DBPool> build_main_db_pool(const ServerConfig& config, const std::shared_ptr<pr::ThreadPoolBase>& io);
+static std::shared_ptr<pr::DBPool> build_main_db_pool(
+    const pr::DBPoolConfig& config, const std::shared_ptr<pr::ThreadPoolBase>& io);
 static std::shared_ptr<pr::storage::IStorageProvider> build_main_storage(
-    const ServerConfig& config, const std::shared_ptr<pr::LocalStorageRuntime>& local_storage_runtime);
+    const storage::StorageConfig& config, const std::shared_ptr<pr::LocalStorageRuntime>& local_storage_runtime);
 
 void Assembled::shutdown_local_storage() const {
     if (!local_storage_runtime) return;
@@ -125,18 +126,33 @@ void ShutdownScope::shutdown() {
     stopped_ = true;
 }
 
-bool routed_smtp_write_config_is_safe(const ServerConfig& config) {
+namespace {
+bool uses_single_main_mysql(const MailConfig& config) {
     const auto& router = config.router_config;
     return config.use_database && config.db_pool_config.achieve == "mysql" && router.shard_count == 1 &&
            (router.shards.empty() || (router.shards.front().storage_root.empty() &&
-                                      router.shards.front().db_config_file.empty())) &&
-           config.all_ordinary_inbound_ack_wait_for_db() &&
+                                      router.shards.front().db_config_file.empty() &&
+                                      !router.shards.front().db_pool_config));
+}
+} // namespace
+
+bool routed_smtp_write_config_is_safe(const SmtpConfig& config) {
+    return uses_single_main_mysql(config) && config.all_ordinary_inbound_ack_wait_for_db() &&
            !config.external_delivery_enabled && config.trusted_relay_networks.empty() &&
-           !config.storage.local_segment.write_smtp && !config.storage.s3.split_smtp_attachments;
+           !config.storage_writer.local_segment.write_smtp && !config.storage_writer.s3.split_smtp_attachments;
 }
 
 namespace {
 constexpr auto kStoreMarker = ".protorelay-store-id";
+constexpr auto kMinSmtpSegmentBytes = 16ULL << 20;
+
+struct SmtpAssembly {
+    const storage::SmtpStorageWriterConfig& writer;
+    const std::string& source_write_id;
+    bool spool_writer;
+    bool db_experiment;
+    bool durable_experiment;
+};
 
 bool marker_matches(std::string_view bytes, std::string_view id) {
     if (!bytes.empty() && bytes.back() == '\n') bytes.remove_suffix(1);
@@ -176,31 +192,97 @@ bool local_store_marker_matches(const std::string& root, std::string_view id) {
     return ok && marker_matches(std::string_view(bytes.data(), count), id);
 }
 
-void validate_body_routing(const ServerConfig& config, const std::string& write_source) {
-    if (!config.storage.body_routing) return;
-    const auto& routing = *config.storage.body_routing;
-    routing.validate();
-    if (!write_source.empty() && !routed_smtp_write_config_is_safe(config))
-        throw std::invalid_argument("Routed SMTP writes require after_persist or after_db_publish, one main MySQL shard without overrides, "
-                                    "and no external delivery, trusted relay, or legacy experimental writes");
-    for (const auto& source : routing.sources) {
-        if (source.kind == storage::MailBodySourceKind::local_segment) {
-#ifndef ENABLE_LOCAL_SEGMENT_STORAGE
-            throw std::invalid_argument("storage.body_routing local_segment requires ENABLE_LOCAL_SEGMENT_STORAGE=ON");
-#else
-            if (source.id == write_source && source.local_segment.max_segment_bytes < (16ULL << 20))
-                throw std::invalid_argument("Routed local segment SMTP writes require segments of at least 16 MiB");
+void validate_common_config(const MailConfig& config, const Options& opts = {}) {
+    config.storage.local.runtime_config.validate();
+    if (!opts.io_pool && config.io_thread_count == 0)
+        throw std::runtime_error("bootstrap: io_thread_count must be > 0");
+    if (!opts.worker_pool && config.worker_thread_count == 0)
+        throw std::runtime_error("bootstrap: worker_thread_count must be > 0");
+    if (config.io_backend != "asio" && config.io_backend != "native")
+        throw std::runtime_error("bootstrap: io_backend must be 'asio' or 'native'");
+    if (config.io_backend == "native" && config.use_database && config.db_pool_config.achieve != "sqlite")
+        throw std::runtime_error("bootstrap: native io_backend supports only SQLite or use_database=false; MySQL/MariaDB require asio");
+#ifndef HAVE_SQLITE3
+    if (config.io_backend == "native" && config.use_database)
+        throw std::runtime_error("bootstrap: native SQLite database requires SQLite3 support in this build");
+#endif
+    if (config.io_backend == "native") {
+        for (const auto& shard : config.router_config.shards) {
+            if (shard.db_config_file.empty() && !shard.db_pool_config) continue;
+            if (!shard.db_pool_config || shard.db_pool_config->achieve != "sqlite")
+                throw std::runtime_error("bootstrap: native io_backend supports only SQLite shard pools; MySQL/MariaDB require asio");
+#ifndef HAVE_SQLITE3
+            throw std::runtime_error("bootstrap: native SQLite shard pools require SQLite3 support in this build");
 #endif
         }
+    }
+
+    const auto& sc = config.storage;
 #ifndef ENABLE_S3_STORAGE
-        if (source.kind == storage::MailBodySourceKind::s3_split)
-            throw std::invalid_argument("storage.body_routing s3_split requires ENABLE_S3_STORAGE=ON");
+    if (sc.provider == "s3") throw std::runtime_error("s3 requires ENABLE_S3_STORAGE=ON");
 #endif
+#if !PROTORELAY_ENABLE_HDFS_WEB_STORAGE
+    if (sc.provider == "hdfs_web") throw std::runtime_error("hdfs_web requires ENABLE_HDFS_WEB_STORAGE=ON");
+#endif
+    if (!sc.local_segment.root.empty()) {
+#ifndef ENABLE_LOCAL_SEGMENT_STORAGE
+        throw std::invalid_argument("storage.local_segment requires an experimental build with ENABLE_LOCAL_SEGMENT_STORAGE=ON");
+#else
+        if (sc.provider != "local") throw std::invalid_argument("Local segment readers require local storage");
+        if (!std::filesystem::path(sc.local_segment.root).lexically_normal().has_filename())
+            throw std::invalid_argument("Local segments require a root leaf in a pre-provisioned parent directory");
+#endif
+    }
+    if (sc.body_routing) {
+        sc.body_routing->validate();
+        for ([[maybe_unused]] const auto& source : sc.body_routing->sources) {
+#ifndef ENABLE_LOCAL_SEGMENT_STORAGE
+            if (source.kind == storage::MailBodySourceKind::local_segment)
+                throw std::invalid_argument("storage.body_routing local_segment requires ENABLE_LOCAL_SEGMENT_STORAGE=ON");
+#endif
+#ifndef ENABLE_S3_STORAGE
+            if (source.kind == storage::MailBodySourceKind::s3_split)
+                throw std::invalid_argument("storage.body_routing s3_split requires ENABLE_S3_STORAGE=ON");
+#endif
+        }
     }
 }
 
+void validate_smtp_config(const SmtpConfig& config) {
+    config.storage_writer.validate(config.storage);
+    validate_inbound_spool_config(config);
+    if (config.any_ordinary_inbound_ack(inbound_ack_requires_queue) && !config.use_database)
+        throw std::invalid_argument("Explicit SMTP ACK modes require the ordinary persistence queue");
+
+    const auto& sc = config.storage;
+    const auto& writer = config.storage_writer;
+    const auto& routed = writer.body_routing;
+    if (!routed.smtp_write_source.empty()) {
+        if (!routed_smtp_write_config_is_safe(config))
+            throw std::invalid_argument("Routed SMTP writes require after_persist or after_db_publish, one main MySQL shard without overrides, "
+                                        "and no external delivery, trusted relay, or legacy experimental writes");
+        const auto& sources = sc.body_routing->sources;
+        const auto active = std::find_if(sources.begin(), sources.end(), [&](const auto& source) {
+            return source.id == routed.smtp_write_source;
+        });
+        if (active->kind == storage::MailBodySourceKind::local_segment &&
+            routed.local_segment.max_segment_bytes < kMinSmtpSegmentBytes)
+            throw std::invalid_argument("Routed local segment SMTP writes require segments of at least 16 MiB");
+    }
+    if (!sc.local_segment.root.empty()) {
+        if (!uses_single_main_mysql(config))
+            throw std::invalid_argument("Local segments require local storage and a single main MySQL shard without overrides");
+        if (writer.local_segment.write_smtp && (!config.all_ordinary_inbound_ack_wait_for_db() ||
+            config.external_delivery_enabled || writer.local_segment.max_segment_bytes < kMinSmtpSegmentBytes))
+            throw std::invalid_argument("Local segment SMTP writes require after_persist or after_db_publish, external delivery disabled, and segments of at least 16 MiB");
+    }
+    if (writer.s3.split_smtp_attachments && (sc.provider != "s3" || !uses_single_main_mysql(config) ||
+                                           !config.all_ordinary_inbound_ack_wait_for_db()))
+        throw std::invalid_argument("S3 SMTP split writes require S3, a main MySQL DB, after_persist or after_db_publish, and a single shard without overrides");
+}
+
 std::shared_ptr<const storage::MailBodySources> build_body_sources(
-        const storage::BodyRoutingConfig& routing, const std::string& write_source, Assembled& out) {
+        const storage::BodyRoutingConfig& routing, const SmtpAssembly* smtp, Assembled& out) {
     auto sources = std::make_shared<storage::MailBodySources>();
     std::unordered_map<std::string, std::string> local_roots;
 #ifdef ENABLE_S3_STORAGE
@@ -235,7 +317,7 @@ std::shared_ptr<const storage::MailBodySources> build_body_sources(
     }
 
     for (const auto& source : routing.sources) {
-        const bool writable = source.id == write_source;
+        const bool writable = smtp && source.id == smtp->source_write_id;
         std::shared_ptr<pr::storage::IStorageProvider> provider;
         try {
             switch (source.kind) {
@@ -248,9 +330,12 @@ std::shared_ptr<const storage::MailBodySources> build_body_sources(
                     storage::LocalSegmentStorageConfig options;
                     options.root = local_roots.at(source.id);
                     options.write_smtp = writable;
-                    options.max_batch_records = source.local_segment.max_batch_records;
-                    options.max_segment_bytes = source.local_segment.max_segment_bytes;
-                    options.batch_wait_ms = source.local_segment.batch_wait_ms;
+                    if (writable) {
+                        const auto& limits = smtp->writer.body_routing.local_segment;
+                        options.max_batch_records = limits.max_batch_records;
+                        options.max_segment_bytes = limits.max_segment_bytes;
+                        options.batch_wait_ms = limits.batch_wait_ms;
+                    }
                     auto segment = storage::make_local_segment_provider(
                         std::make_shared<storage::NullStorageProvider>(), options);
                     if (writable) out.local_segments = segment;
@@ -266,15 +351,17 @@ std::shared_ptr<const storage::MailBodySources> build_body_sources(
                         [worker = out.worker_pool](std::function<void()> task) {
                             worker->post(std::move(task));
                         });
+                    storage::S3SplitMailProvider::Put put;
                     if (writable) {
                         storage::S3UploadBatcher::Limits limits;
-                        limits.max_active_uploads = source.s3.split_upload_concurrency;
+                        limits.max_active_uploads = smtp->writer.body_routing.split_upload_concurrency;
                         out.s3_uploads = std::make_shared<storage::S3UploadBatcher>(limits);
+                        put = [remote](const std::string& key, std::string_view bytes, pr::IoError& error) {
+                            return remote->put_object(key, bytes.data(), bytes.size(), error);
+                        };
                     }
                     provider = std::make_shared<storage::S3SplitMailProvider>(std::move(async),
-                        [remote](const std::string& key, std::string_view bytes, pr::IoError& error) {
-                            return remote->put_object(key, bytes.data(), bytes.size(), error);
-                        }, writable ? out.s3_uploads : nullptr, source.s3.max_write_buffer_bytes);
+                        std::move(put), writable ? out.s3_uploads : nullptr, source.s3.max_write_buffer_bytes);
                 }
 #endif
                 break;
@@ -291,69 +378,21 @@ std::shared_ptr<const storage::MailBodySources> build_body_sources(
     }
     return sources;
 }
-} // namespace
 
-Assembled assemble(const ServerConfig& config, const Options& opts) {
-    const auto db_experiment = read_smtp_db_experiment(config);
-    const auto durable_experiment = read_smtp_durable_experiment(config);
-    const auto& routing = config.storage.body_routing;
-    const auto write_source = opts.enable_routed_smtp_writes && routing ? routing->smtp_write_source : std::string{};
-    if (opts.enable_routed_smtp_writes) validate_inbound_spool_config(config);
-    const bool spool_writer = opts.enable_routed_smtp_writes && config.inbound_spool.has_value();
-    if (spool_writer && (durable_experiment || !db_experiment.mode.empty()))
-        throw std::invalid_argument("Production inbound_spool cannot share an SMTP process with experimental modes");
-    validate_body_routing(config, write_source);
-    if (!write_source.empty() && !db_experiment.mode.empty())
-        throw std::invalid_argument("Routed SMTP writes are incompatible with SMTP DB experiments");
-    Assembled out;
+Assembled assemble_common(const MailConfig& config, const Options& opts, const SmtpAssembly* smtp) {
     const auto& segment = config.storage.local_segment;
+#ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     if (!segment.root.empty()) {
-#ifndef ENABLE_LOCAL_SEGMENT_STORAGE
-        throw std::invalid_argument("storage.local_segment requires an experimental build with ENABLE_LOCAL_SEGMENT_STORAGE=ON");
-#else
-        const auto& router = config.router_config;
-        if (config.storage.provider != "local" || !config.use_database ||
-            config.db_pool_config.achieve != "mysql" || router.shard_count != 1 ||
-            (!router.shards.empty() && (!router.shards.front().storage_root.empty() ||
-                                        !router.shards.front().db_config_file.empty()))) {
-            throw std::invalid_argument("Local segments require local storage and a single main MySQL shard without overrides");
-        }
-        if (segment.write_smtp && (!config.all_ordinary_inbound_ack_wait_for_db() ||
-                                   config.external_delivery_enabled || segment.max_segment_bytes < (16ULL << 20))) {
-            throw std::invalid_argument("Local segment SMTP writes require after_persist or after_db_publish, external delivery disabled, and segments of at least 16 MiB");
-        }
-        // The regular provider can create its own paths. Check before doing so:
-        // segment startup only synchronizes the new root's immediate parent.
+        // Check before the regular provider can create paths: segment startup
+        // only synchronizes the new root's immediate parent.
         const auto root = std::filesystem::path(segment.root).lexically_normal();
-        if (!root.has_filename() || !std::filesystem::is_directory(root.parent_path()))
+        if (!std::filesystem::is_directory(root.parent_path()))
             throw std::invalid_argument("Local segments require a root leaf in a pre-provisioned parent directory");
-#endif
     }
-    config.storage.local.runtime_config.validate();
+#endif
     if (opts.local_storage_runtime &&
         opts.local_storage_runtime->config() != config.storage.local.runtime_config)
         throw std::invalid_argument("bootstrap: injected local_storage_runtime conflicts with storage.local configuration");
-    out.local_storage_runtime = opts.local_storage_runtime;
-    if (!out.local_storage_runtime)
-        out.local_storage_runtime = std::make_shared<pr::LocalStorageRuntime>(config.storage.local.runtime_config);
-
-    if (config.io_backend != "asio" && config.io_backend != "native")
-        throw std::runtime_error("bootstrap: io_backend must be 'asio' or 'native'");
-    if (config.io_backend == "native" && config.use_database &&
-        config.db_pool_config.achieve != "sqlite")
-        throw std::runtime_error("bootstrap: native io_backend supports only SQLite or use_database=false; MySQL/MariaDB require asio");
-#ifndef HAVE_SQLITE3
-    if (config.io_backend == "native" && config.use_database)
-        throw std::runtime_error("bootstrap: native SQLite database requires SQLite3 support in this build");
-#endif
-    if (config.io_backend == "native") {
-        for (const auto& shard : config.router_config.shards) {
-            if (shard.db_config_file.empty()) continue;
-            pr::DBPoolConfig shard_db;
-            if (!shard_db.loadFromJson(shard.db_config_file) || shard_db.achieve != "sqlite")
-                throw std::runtime_error("bootstrap: native io_backend supports only SQLite shard pools; MySQL/MariaDB require asio");
-        }
-    }
     if (opts.io_pool) {
         const bool is_native = static_cast<bool>(std::dynamic_pointer_cast<pr::net::native::NativeRuntime>(opts.io_pool));
         if (is_native != (config.io_backend == "native"))
@@ -362,14 +401,14 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
     if (config.io_backend == "native" && !pr::net::native::enable_native_tls())
         throw std::runtime_error("bootstrap: native TLS support is unavailable");
 
-    pr::Logger::get_instance().init(config.log_file, 5 * 1024 * 1024, 3,
-        pr::Logger::string_to_level(config.log_level), config.log_to_console, config.log_to_file);
+    Assembled out;
+    out.local_storage_runtime = opts.local_storage_runtime;
+    if (!out.local_storage_runtime)
+        out.local_storage_runtime = std::make_shared<pr::LocalStorageRuntime>(config.storage.local.runtime_config);
 
     // ---- 1. 线程池 ----
     out.io_pool = opts.io_pool;
     if (!out.io_pool) {
-        if (config.io_thread_count <= 0)
-            throw std::runtime_error("bootstrap: io_thread_count must be > 0");
         if (config.io_backend == "native")
             out.io_pool = std::make_shared<pr::net::native::NativeRuntime>(config.io_thread_count);
         else
@@ -378,8 +417,6 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
     }
     out.worker_pool = opts.worker_pool;
     if (!out.worker_pool) {
-        if (config.worker_thread_count <= 0)
-            throw std::runtime_error("bootstrap: worker_thread_count must be > 0");
         out.worker_pool = std::make_shared<pr::WorkerThreadPool>(
             static_cast<size_t>(config.worker_thread_count));
         out.worker_pool->start();
@@ -388,28 +425,27 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
                     out.io_pool->thread_count(), out.worker_pool->thread_count());
 
     // ---- 2. 主 DB 池 ----
-    auto main_db_pool = [&] {
-        if (!spool_writer) return build_main_db_pool(config, out.io_pool);
-        auto bounded = config;
-        bounded.db_pool_config.read_timeout_seconds = 10;
-        bounded.db_pool_config.write_timeout_seconds = 10;
+    auto main_db_pool = [&]() -> std::shared_ptr<pr::DBPool> {
+        if (!config.use_database) return nullptr;
+        if (!smtp || !smtp->spool_writer) return build_main_db_pool(config.db_pool_config, out.io_pool);
+        auto bounded = config.db_pool_config;
+        bounded.read_timeout_seconds = 10;
+        bounded.write_timeout_seconds = 10;
         return build_main_db_pool(bounded, out.io_pool);
     }();
-    if (!db_experiment.mode.empty() && !main_db_pool)
-        throw std::runtime_error("SMTP DB experiment requires the real configured database pool");
-    if (!segment.root.empty() && !main_db_pool)
-        throw std::runtime_error("Local segments require an available MySQL pool");
-    if (!write_source.empty() && !main_db_pool)
-        throw std::runtime_error("Routed SMTP writes require an available MySQL pool");
-    if (config.storage.s3.split_smtp_attachments) {
-        const auto& router = config.router_config;
-        if (config.storage.provider != "s3" || !main_db_pool ||
-            config.db_pool_config.achieve != "mysql" ||
-            !config.all_ordinary_inbound_ack_wait_for_db() || router.shard_count != 1 ||
-            (!router.shards.empty() && (!router.shards.front().storage_root.empty() ||
-                                        !router.shards.front().db_config_file.empty()))) {
-            throw std::invalid_argument("S3 SMTP split writes require S3, a main MySQL DB, after_persist or after_db_publish, and a single shard without overrides");
-        }
+    if (smtp && !main_db_pool) {
+        if (smtp->spool_writer)
+            throw std::runtime_error("inbound_spool requires a live database writer");
+        if (smtp->db_experiment)
+            throw std::runtime_error("SMTP DB experiment requires the real configured database pool");
+        if (smtp->durable_experiment)
+            throw std::runtime_error("SMTP durable spool requires the real isolated database pool");
+        if (!segment.root.empty())
+            throw std::runtime_error("Local segments require an available MySQL pool");
+        if (!smtp->writer.body_routing.smtp_write_source.empty())
+            throw std::runtime_error("Routed SMTP writes require an available MySQL pool");
+        if (smtp->writer.s3.split_smtp_attachments)
+            throw std::runtime_error("S3 SMTP split writes require an available MySQL pool");
     }
     if (!main_db_pool) {
         main_db_pool = std::make_shared<NullDBPool>();
@@ -419,15 +455,19 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
     }
 
     // ---- 3. 主存储 ----
-    auto main_storage = build_main_storage(config, out.local_storage_runtime);
+    const auto& sc = config.storage;
+    auto main_storage = build_main_storage(sc, out.local_storage_runtime);
 #ifdef ENABLE_LOCAL_SEGMENT_STORAGE
     if (!segment.root.empty()) {
         storage::LocalSegmentStorageConfig options;
         options.root = segment.root;
-        options.write_smtp = segment.write_smtp;
-        options.max_batch_records = segment.max_batch_records;
-        options.max_segment_bytes = segment.max_segment_bytes;
-        options.batch_wait_ms = segment.batch_wait_ms;
+        if (smtp && smtp->writer.local_segment.write_smtp) {
+            const auto& writer = smtp->writer.local_segment;
+            options.write_smtp = true;
+            options.max_batch_records = writer.max_batch_records;
+            options.max_segment_bytes = writer.max_segment_bytes;
+            options.batch_wait_ms = writer.batch_wait_ms;
+        }
         out.local_segments = storage::make_local_segment_provider(std::move(main_storage), options);
         main_storage = out.local_segments;
     }
@@ -445,7 +485,6 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
     // offload/inline，不使用通用 worker 池，也不在队列满额时回退到内联 I/O。
     // 纯 DI 红利：装配此刻 worker 池已就绪，直接捕获 shared_ptr，
     // 不再需要原 pr::ServerBase 版本的"惰性取池"间接层。
-    const auto& sc = config.storage;
 #ifdef ENABLE_S3_STORAGE
     const auto s3 = std::dynamic_pointer_cast<storage::S3StorageProvider>(main_storage);
 #endif
@@ -461,27 +500,31 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
 
 #ifdef ENABLE_S3_STORAGE
     if (s3) {
-        if (sc.s3.split_smtp_attachments) {
+        storage::S3SplitMailProvider::Put put;
+        if (smtp && smtp->writer.s3.split_smtp_attachments) {
             storage::S3UploadBatcher::Limits limits;
-            limits.max_active_uploads = sc.s3.split_upload_concurrency;
+            limits.max_active_uploads = smtp->writer.s3.split_upload_concurrency;
             out.s3_uploads = std::make_shared<storage::S3UploadBatcher>(limits);
-        }
-        main_storage = std::make_shared<storage::S3SplitMailProvider>(
-            std::move(main_storage),
-            [s3](const std::string& key, std::string_view bytes, pr::IoError& error) {
+            put = [s3](const std::string& key, std::string_view bytes, pr::IoError& error) {
                 return s3->put_object(key, bytes.data(), bytes.size(), error);
-            }, out.s3_uploads, sc.s3.max_write_buffer_bytes);
+            };
+        }
+        // Historical split locators still need reconstruction when no writer is active.
+        main_storage = std::make_shared<storage::S3SplitMailProvider>(
+            std::move(main_storage), std::move(put), out.s3_uploads, sc.s3.max_write_buffer_bytes);
     }
 #endif
 
     // Share one source registry across all shard wrappers. Their untagged keys
     // still resolve against their original providers, including local overrides.
-    const auto sources = routing ? build_body_sources(*routing,
-        spool_writer ? config.inbound_spool->write_source : write_source, out) : nullptr;
+    const auto sources = sc.body_routing ? build_body_sources(*sc.body_routing, smtp, out) : nullptr;
     const auto attach_routing = [&](std::shared_ptr<pr::storage::IStorageProvider> legacy)
         -> std::shared_ptr<pr::storage::IStorageProvider> {
         if (!sources) return legacy;
-        return std::make_shared<storage::RoutedMailBodyProvider>(std::move(legacy), sources, write_source);
+        // A production spool source is writable only through the spool's
+        // private facade, not through the shard router's default SMTP writer.
+        return std::make_shared<storage::RoutedMailBodyProvider>(std::move(legacy), sources,
+            smtp ? smtp->writer.body_routing.smtp_write_source : std::string{});
     };
     main_storage = attach_routing(std::move(main_storage));
 
@@ -494,22 +537,20 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
         for (size_t i = 0; i < rc.shards.size() && i < rc.shard_count; ++i) {
             auto& se = rc.shards[i];
             std::shared_ptr<pr::DBPool> sdb;
-            if (!se.db_config_file.empty()) {
-                pr::DBPoolConfig scfg;
-                if (scfg.loadFromJson(se.db_config_file)) {
+            if (se.db_pool_config) {
+                const auto& scfg = *se.db_pool_config;
 #ifdef HAVE_SQLITE3
-                    if (scfg.achieve == "sqlite")
-                        sdb = SQLitePoolFactory::get_instance().create_pool(
-                            scfg, make_sqlite_service());
-                    else
+                if (scfg.achieve == "sqlite")
+                    sdb = SQLitePoolFactory::get_instance().create_pool(
+                        scfg, make_sqlite_service());
+                else
 #endif
-                    if (scfg.achieve == "mysql_distributed")
-                        sdb = DistributedMySQLPoolFactory::get_instance().create_pool(
-                            scfg, std::make_shared<MySQLService>());
-                    else
-                        sdb = MySQLPoolFactory::get_instance().create_pool(
-                            scfg, std::make_shared<MySQLService>());
-                }
+                if (scfg.achieve == "mysql_distributed")
+                    sdb = DistributedMySQLPoolFactory::get_instance().create_pool(
+                        scfg, std::make_shared<MySQLService>());
+                else
+                    sdb = MySQLPoolFactory::get_instance().create_pool(
+                        scfg, std::make_shared<MySQLService>());
             }
             shard_db_pools.push_back(sdb ? sdb : main_db_pool);
 
@@ -551,42 +592,76 @@ Assembled assemble(const ServerConfig& config, const Options& opts) {
     return out;
 }
 
-static std::shared_ptr<pr::DBPool> build_main_db_pool(const ServerConfig& config, const std::shared_ptr<pr::ThreadPoolBase>& io) {
-    if (!config.use_database) return nullptr;
+} // namespace
+
+void validate_static(const MailConfig& config) {
+    validate_common_config(config);
+}
+
+void validate_static(const SmtpConfig& config) {
+    validate_common_config(config);
+    validate_smtp_config(config);
+}
+
+Assembled assemble(const MailConfig& config, const Options& opts) {
+    validate_common_config(config, opts);
+    return assemble_common(config, opts, nullptr);
+}
+
+Assembled assemble(const SmtpConfig& config, const Options& opts) {
+    validate_common_config(config, opts);
+    validate_smtp_config(config);
+    // Experiments are runtime opt-ins, not part of static config validation.
+    // Reject them before starting pools or checking storage readiness.
+    const bool db_experiment = !read_smtp_db_experiment(config).mode.empty();
+    const bool durable_experiment = read_smtp_durable_experiment(config).has_value();
+    if (config.inbound_spool && (durable_experiment || db_experiment))
+        throw std::invalid_argument("Production inbound_spool cannot share an SMTP process with experimental modes");
+    if (config.has_inbound_ack_overrides() && (durable_experiment || db_experiment))
+        throw std::invalid_argument("listener ACK overrides cannot use experimental SMTP persistence");
+    const auto& writer = config.storage_writer;
+    if (!writer.body_routing.smtp_write_source.empty() && db_experiment)
+        throw std::invalid_argument("Routed SMTP writes are incompatible with SMTP DB experiments");
+    const SmtpAssembly smtp{writer,
+        config.inbound_spool ? config.inbound_spool->write_source : writer.body_routing.smtp_write_source,
+        config.inbound_spool.has_value(), db_experiment, durable_experiment};
+    return assemble_common(config, opts, &smtp);
+}
+
+static std::shared_ptr<pr::DBPool> build_main_db_pool(
+    const pr::DBPoolConfig& config, const std::shared_ptr<pr::ThreadPoolBase>& io) {
 #ifdef HAVE_SQLITE3
-    if (config.db_pool_config.achieve == "sqlite")
-        return SQLitePoolFactory::get_instance().create_pool(
-            config.db_pool_config, make_sqlite_service());
+    if (config.achieve == "sqlite")
+        return SQLitePoolFactory::get_instance().create_pool(config, make_sqlite_service());
 #endif
-    if (config.db_pool_config.achieve.find("mysql") == 0) {
+    if (config.achieve.find("mysql") == 0) {
         try {
-            if (config.db_pool_config.achieve == "mysql_distributed")
+            if (config.achieve == "mysql_distributed")
                 return DistributedMySQLPoolFactory::get_instance().create_pool(
-                    config.db_pool_config, std::make_shared<MySQLService>());
+                    config, std::make_shared<MySQLService>());
             return MySQLPoolFactory::get_instance().create_pool(
-                config.db_pool_config, std::make_shared<MySQLService>(config.db_pool_config));
+                config, std::make_shared<MySQLService>(config));
         } catch (const std::exception& e) {
             LOG_SERVER_ERROR("Failed to create MySQL pool: {}", e.what());
             return nullptr;
         }
     }
 #ifdef HAVE_MARIADB
-    if (config.db_pool_config.achieve == "mariadb") {
+    if (config.achieve == "mariadb") {
         try {
             auto provider = std::dynamic_pointer_cast<pr::net::IExecutorProvider>(io);
             if (!provider) throw std::runtime_error("MariaDB runtime must provide executors");
             auto waiter = [provider] { return pr::net::make_asio_readiness_waiter(provider->next_executor()); };
-            const auto& pool = config.db_pool_config;
-            auto service = (pool.read_timeout_seconds || pool.write_timeout_seconds)
-                ? make_mariadb_service(pool, waiter) : make_mariadb_service(waiter);
-            return MariaDBPoolFactory::get_instance().create_pool(config.db_pool_config, service);
+            auto service = (config.read_timeout_seconds || config.write_timeout_seconds)
+                ? make_mariadb_service(config, waiter) : make_mariadb_service(waiter);
+            return MariaDBPoolFactory::get_instance().create_pool(config, service);
         } catch (const std::exception& e) {
             LOG_SERVER_ERROR("Failed to create MariaDB pool: {}", e.what());
             return nullptr;
         }
     }
 #else
-    if (config.db_pool_config.achieve == "mariadb") {
+    if (config.achieve == "mariadb") {
         LOG_SERVER_ERROR("achieve=mariadb 但本构建未启用 MariaDB 引擎（缺 mariadb-connector-c 头文件）");
         return nullptr;
     }
@@ -595,8 +670,7 @@ static std::shared_ptr<pr::DBPool> build_main_db_pool(const ServerConfig& config
 }
 
 static std::shared_ptr<pr::storage::IStorageProvider> build_main_storage(
-    const ServerConfig& config, const std::shared_ptr<pr::LocalStorageRuntime>& local_storage_runtime) {
-    const auto& sc = config.storage;
+    const storage::StorageConfig& sc, const std::shared_ptr<pr::LocalStorageRuntime>& local_storage_runtime) {
     switch (storage::provider_type_from_string(sc.provider)) {
     case storage::StorageProviderType::Distributed:
         return std::make_shared<storage::DistributedFileStorageProvider>(

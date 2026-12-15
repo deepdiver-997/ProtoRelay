@@ -37,6 +37,9 @@ from smtp_durable_spool_test import (LOOPBACK, SCHEMA, WORKTREE, MailServer, che
 from smtp_outbox_recovery_test import (SENDER, SINK_DOMAIN, SOURCE_DOMAIN, SENT, check_sending,
                                        outbox_rows, quiet_sink, receive)
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from mail_config_fixture import resources_config, server_config, write_server_config
+
 ACK_MODES = ('after_memory_enqueue', 'after_db_publish')
 SPOOL_ACK = 'after_durable_spool'
 RECEIPTS = 'smtp_inbound_spool_receipts'
@@ -394,33 +397,32 @@ class RelayCase:
     def smtp_config(self, name, ack_mode):
         require(ack_mode in (*ACK_MODES, SPOOL_ACK), 'invalid relay ACK mode')
         route = {'host': LOOPBACK, 'port': self.probe.ports['smtp_sink']}
-        config = {
-            'address': LOOPBACK, 'system_name': name, 'system_domain': SOURCE_DOMAIN,
-            'listeners': [{'type': 'tcp', 'port': self.probe.ports['smtp'], 'auth_policy': 'off',
-                           'advertise_starttls': True, 'spf_mode': 'off', 'dkim_mode': 'off', 'dmarc_mode': 'off'}],
-            'use_database': True, 'db_config_file': str(self.probe.db_config), 'router_config_file': '',
-            'io_thread_count': 2, 'worker_thread_count': 4, 'snowflake_worker_id': 2, 'snowflake_datacenter_id': 0,
-            'inbound_ack_mode': ack_mode, 'inbound_persist_wait_timeout_ms': 20000,
-            'inbound_mime_parse_limit_bytes': 0, 'persist_min_available_memory_mb': 0,
-            'perf_mode': True, 'inbound_auth_policy': 'off', 'external_delivery_enabled': True,
-            'trusted_relay_networks': [LOOPBACK], 'inbound_spf_mode': 'off', 'inbound_dkim_mode': 'off',
-            'inbound_dmarc_mode': 'off', 'dnsbl_enabled': False, 'intrusion_detection_enabled': False,
-            'metrics_enabled': False, 'log_level': 'info', 'log_to_console': True, 'log_to_file': False,
-            'certFile': str(self.tls_files[0]), 'keyFile': str(self.tls_files[1]),
-            'outbound': {'helo_domain': SOURCE_DOMAIN, 'max_attempts': MAX_ATTEMPTS,
-                         'rewrite_header_from': False, 'dkim': {'enabled': False},
-                         'static_routes': {SINK_DOMAIN: route}, 'default_route': route},
-            'storage': {'provider': 'local', 'local': {'mail_path': str(self.root / 'mail'),
-                        'attachment_path': str(self.root / 'attachments'), 'commit_mode': 'offload'}},
-        }
+        listener = dict(type='tcp', port=self.probe.ports['smtp'], auth_policy='off', advertise_starttls=True)
+        options = dict(inbound_ack_mode=ack_mode, inbound_persist_wait_timeout_ms=20000,
+                       inbound_mime_parse_limit_bytes=0, persist_min_available_memory_mb=0,
+                       inbound_auth_policy='off', external_delivery_enabled=True, trusted_relay_networks=[LOOPBACK],
+                       inbound_spf_mode='off', inbound_dkim_mode='off', inbound_dmarc_mode='off', dnsbl_enabled=False,
+                       outbound={'helo_domain': SOURCE_DOMAIN, 'max_attempts': MAX_ATTEMPTS,
+                                 'rewrite_header_from': False, 'dkim': {'enabled': False},
+                                 'static_routes': {SINK_DOMAIN: route}, 'default_route': route})
+        storage = {'provider': 'local', 'local': {'mail_path': str(self.root / 'mail'),
+                   'attachment_path': str(self.root / 'attachments'), 'commit_mode': 'offload'}}
         if ack_mode == SPOOL_ACK:
-            config.update(perf_mode=False, inbound_ack_mode='after_enqueue',
-                          inbound_spool={'journal_root': str(self.journal), 'journal_uuid': self.journal_uuid,
-                                         'write_source': STORE, 'mariadb_writer_uuid': self.writer_uuid})
-            config['listeners'][0].update(inbound_ack_mode=SPOOL_ACK, spool_role='trusted_relay')
-            config['storage']['body_routing'] = {'sources': [
+            options.update(inbound_ack_mode='after_enqueue',
+                           inbound_spool=dict(journal_root=str(self.journal), journal_uuid=self.journal_uuid,
+                                              write_source=STORE, mariadb_writer_uuid=self.writer_uuid))
+            listener.update(inbound_ack_mode=SPOOL_ACK, spool_role='trusted_relay')
+            storage['body_routing'] = {'sources': [
                 {'id': STORE, 'kind': 'local_file', 'root': str(self.body_source)}]}
-        return config
+        config = server_config('smtp', [listener], perf_mode=ack_mode != SPOOL_ACK, options=options,
+                               snowflake_worker_id=2, snowflake_datacenter_id=0,
+                               transport=dict(address=LOOPBACK, io_thread_count=2, worker_thread_count=4,
+                                              intrusion_detection_enabled=False, metrics={'enabled': False},
+                                              log_level='info', log_to_console=True, log_to_file=False,
+                                              certFile=str(self.tls_files[0]), keyFile=str(self.tls_files[1])))
+        resources = resources_config(system_name=name, system_domain=SOURCE_DOMAIN, use_database=True,
+                                     db_config_file=str(self.probe.db_config), storage=storage)
+        return config, resources
 
     @contextmanager
     def smtp(self, phase, ack_mode, *, reject=False, **overrides):
@@ -428,7 +430,9 @@ class RelayCase:
         port, name = self.probe.ports['smtp'], f'smtp-{phase}'
         check_port(port)
         config = self.root / f'{name}.json'
-        config.write_text(json.dumps(dict(self.smtp_config(name, ack_mode), **overrides)), encoding='utf-8')
+        fixture, resources = self.smtp_config(name, ack_mode)
+        fixture['smtp'].update(overrides)
+        write_server_config(config, fixture, resources)
         log = self.root / f'{name}.log'
         with log.open('wb') as output:
             proc = subprocess.Popen([str(self.probe.bin_dir / 'smtpsServer'), '-c', str(config)], cwd=self.root,

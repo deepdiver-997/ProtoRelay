@@ -5,6 +5,7 @@
 #include <memory>
 #include <string>
 #include <map>
+#include <mutex>
 #include "framework/server_config_base.h"
 #include "framework/net/executor.h"
 #include "framework/thread_pool/thread_pool_base.h"
@@ -53,8 +54,11 @@ public:
     ServerState get_state() const;
     void request_stop() { m_state.store(ServerState::Pausing, std::memory_order_release); }
 
-    // reload 运行时配置
-    virtual bool reload_config(const std::string& json_file);
+    // Serialize reloads (including the active filename) across maintenance and SIGHUP.
+    bool reload_config();
+    bool reload_config(const std::string& json_file);
+    void set_config_file_path(std::string path);
+    std::string config_file_path() const;
 
     // Backend-neutral scheduling for server-owned maintenance tasks.
     std::shared_ptr<net::IExecutor> get_executor() const;
@@ -62,12 +66,13 @@ public:
     // ── 共享成员（所有协议共用） ──────────────────────────────
     std::shared_ptr<ThreadPoolBase> m_ioThreadPool;
     std::shared_ptr<ThreadPoolBase> m_workerThreadPool;
-    std::string m_configFilePath;
 
 private:
-    // Framework clients use config_snapshot(); applications may override it to
-    // publish their richer configuration without exposing a stale sliced copy.
-    std::shared_ptr<Config> framework_config_;
+    // Application-owned configurations leave this empty, rather than retaining
+    // a stale sliced copy next to their one concrete snapshot.
+    std::shared_ptr<const Config> framework_config_;
+    mutable std::mutex config_reload_mutex_;
+    std::string config_file_path_;
 
 public:
     // A single virtual snapshot keeps sessions on their application's current
@@ -127,6 +132,13 @@ public:
     [[deprecated]] std::string build_status_response() const;
 
 protected:
+    struct ApplicationConfig {};
+    ServerBase(ApplicationConfig, const Config& startup,
+               std::shared_ptr<ThreadPoolBase> ioThreadPool,
+               std::shared_ptr<ThreadPoolBase> workerThreadPool);
+    // Called with config_reload_mutex_ held. Return true only after publishing.
+    virtual bool reload_config_locked(const std::string& filename);
+    void apply_intrusion_config(const Config& config);
     bool validate_reload_structure(const Config& replacement) const;
     virtual void stop(ServerState state = ServerState::Pausing);
     virtual bool should_reject_connection(std::string& reason, const std::string& client_ip = "") const = 0;
