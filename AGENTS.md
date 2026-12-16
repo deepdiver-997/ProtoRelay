@@ -36,6 +36,8 @@
 
 ## 5. 生产红线（硬规则）
 
+以下红线适用于开发、构建和测试（在本地验证，不上生产机跑测试）；用户明确要求协助运维排查时，可连接相关服务器做只读诊断（如查日志、服务状态、证书），但不因此获得部署、改配置、重启服务或运行测试的授权。
+
 - 不跑 `cross-x64` / `object-only` / `sync-sysroot`（`build.sh` 在 worktree 内会直接拒绝，退出码 77）。
 - 不碰 `deploy.sh`、`docker/`、`Dockerfile`、`deploy/`、任何 `/opt/*` 路径。
 - 不连任何非 `127.0.0.1` / `localhost` 的地址——包括 `test/scripts/test_ports.sh`、`test_auth.sh` 这类对真实端口探测的脚本。
