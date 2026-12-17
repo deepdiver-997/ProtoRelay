@@ -62,6 +62,12 @@ static http::HttpRequest make_req(std::string method, std::string path,
     return r;
 }
 
+static http::HttpRequest make_json_post(std::string path, std::string body = {}, std::string cookie = {}) {
+    auto r = make_req("POST", std::move(path), std::move(body), std::move(cookie));
+    r.headers["content-type"] = "application/json";
+    return r;
+}
+
 struct Captured {
     int calls = 0;
     std::optional<http::HttpResponse> resp;
@@ -81,7 +87,7 @@ struct ApiFixture {
     std::unique_ptr<AuthService> auth;
     std::unique_ptr<ApiRouter> router;
 
-    ApiFixture() {
+    explicit ApiFixture(bool secure_cookie = false, std::string auth_origin = {}) {
         AuthCacheEntry active;
         active.password_hash = bcrypt_hash("secret");
         active.status = 1;
@@ -97,7 +103,8 @@ struct ApiFixture {
         // 缓存 miss 会走 503（另有用例固定该 fail-closed 语义）
         auth = std::make_unique<AuthService>(nullptr, cache, nullptr);
         mail = std::make_unique<MailService>(nullptr);   // 邮件端点在本夹具 → 503
-        router = std::make_unique<ApiRouter>(*auth, sessions, *mail);
+        router = std::make_unique<ApiRouter>(*auth, sessions, *mail, nullptr, nullptr, secure_cookie,
+                                             std::move(auth_origin));
     }
 
     std::unique_ptr<MailService> mail;
@@ -207,32 +214,35 @@ static void test_router_claim_semantics() {
     std::cout << "  [PASS] router_claim_semantics" << std::endl;
 }
 
-static void test_router_login_flow() {
-    ApiFixture fx;
+static constexpr const char* kAuthOrigin = "https://localhost:20606";
+static constexpr const char* kLoginBody = R"({"address":"user@test.local","password":"secret"})";
+
+static void test_router_login_flow(bool secure_cookie) {
+    ApiFixture fx(secure_cookie, kAuthOrigin);
     Captured c;
 
     // 畸形 body → 400
-    assert(fx.router->handle(
-        make_req("POST", "/api/login", "not json"), c.complete()));
+    assert(fx.router->handle(make_json_post("/api/login", "not json"), c.complete()));
     assert(c.resp->status == 400);
     c = {};
     assert(fx.router->handle(
-        make_req("POST", "/api/login", R"({"address":"user@test.local"})"), c.complete()));
+        make_json_post("/api/login", R"({"address":"user@test.local"})"), c.complete()));
     assert(c.resp->status == 400);
 
     // 错误密码 → 401
     c = {};
     assert(fx.router->handle(
-        make_req("POST", "/api/login", R"({"address":"user@test.local","password":"wrong"})"),
+        make_json_post("/api/login", R"({"address":"user@test.local","password":"wrong"})"),
         c.complete()));
     assert(c.resp->status == 401);
     assert(c.calls == 1);
+    assert(c.resp->extra_headers.find("Set-Cookie:") == std::string::npos);
 
-    // 正确密码 → 200 + Set-Cookie + user 信息
+    // JSON 请求即使不带 Origin 也兼容 CLI；客户端转发头不能改写 cookie 策略。
     c = {};
-    assert(fx.router->handle(
-        make_req("POST", "/api/login", R"({"address":"user@test.local","password":"secret"})"),
-        c.complete()));
+    auto login = make_json_post("/api/login", kLoginBody);
+    login.headers["x-forwarded-proto"] = secure_cookie ? "http" : "https";
+    assert(fx.router->handle(login, c.complete()));
     assert(c.resp->status == 200 && c.calls == 1);
     assert(c.resp->extra_headers.find("Set-Cookie: wb_session=") != std::string::npos);
     assert(c.resp->extra_headers.find("HttpOnly") != std::string::npos);
@@ -245,6 +255,9 @@ static void test_router_login_flow() {
     size_t semi = set_cookie.find(';', eq);
     std::string token = set_cookie.substr(eq, semi - eq);
     assert(token.size() == 64);
+    const std::string cookie_end = secure_cookie ? "; Secure\r\n" : "\r\n";
+    assert(set_cookie.find("Set-Cookie: wb_session=" + token +
+                           "; Path=/; HttpOnly; SameSite=Lax; Max-Age=60" + cookie_end) != std::string::npos);
 
     c = {};
     assert(fx.router->handle(make_req("GET", "/api/me", {}, "wb_session=" + token),
@@ -259,15 +272,98 @@ static void test_router_login_flow() {
 
     // 注销 → 200 + 清 cookie；旧 token 立即失效
     c = {};
-    assert(fx.router->handle(make_req("POST", "/api/logout", {}, "wb_session=" + token),
+    assert(fx.router->handle(make_json_post("/api/logout", {}, "wb_session=" + token),
                              c.complete()));
     assert(c.resp->status == 200);
-    assert(c.resp->extra_headers.find("Max-Age=0") != std::string::npos);
+    assert(c.resp->extra_headers.find("Set-Cookie: wb_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" +
+                                     cookie_end) != std::string::npos);
     c = {};
     assert(fx.router->handle(make_req("GET", "/api/me", {}, "wb_session=" + token),
                              c.complete()));
     assert(c.resp->status == 401);
     std::cout << "  [PASS] router_login_flow" << std::endl;
+}
+
+static void expect_auth_posts_rejected(ApiRouter& router, SessionStore& sessions, http::HttpRequest req,
+                                       const std::string& token, int status) {
+    for (const char* path : {"/api/login", "/api/logout"}) {
+        req.path = path;
+        if (req.path == "/api/logout") req.body = "{}";
+        Captured c;
+        assert(router.handle(req, c.complete()));
+        assert(c.calls == 1 && c.resp->status == status);
+        assert(c.resp->extra_headers.find("Set-Cookie:") == std::string::npos);
+        // 拒绝登录不能替换同账号的旧会话，拒绝注销也不能删除它。
+        WebSessionInfo info;
+        assert(sessions.lookup(token, info) && info.user_id == 42);
+    }
+}
+
+static void test_router_auth_csrf() {
+    ApiFixture fx(true, kAuthOrigin);
+    auto login = make_json_post("/api/login", kLoginBody);
+    login.headers["origin"] = kAuthOrigin;
+    login.headers["sec-fetch-site"] = "same-origin";
+    login.headers["content-type"] = "Application/JSON; charset=UTF-8";
+
+    Captured c;
+    assert(fx.router->handle(login, c.complete()));
+    assert(c.calls == 1 && c.resp->status == 200);
+    const auto& set_cookie = c.resp->extra_headers;
+    const std::string prefix = "Set-Cookie: wb_session=";
+    const auto start = set_cookie.find(prefix);
+    assert(start != std::string::npos);
+    const auto end = set_cookie.find(';', start + prefix.size());
+    assert(end == start + prefix.size() + 64);
+    const auto token = set_cookie.substr(start + prefix.size(), 64);
+    assert(set_cookie.find("; Secure\r\n", end) != std::string::npos);
+    login.headers["cookie"] = "wb_session=" + token;
+
+    auto reject = [&](const char* header, const char* value, int status) {
+        // Check the headers independently, even without the other browser metadata.
+        auto req = make_json_post("/api/login", kLoginBody, "wb_session=" + token);
+        if (value) req.headers[header] = value;
+        else req.headers.erase(header);
+        expect_auth_posts_rejected(*fx.router, fx.sessions, req, token, status);
+    };
+    for (const char* origin : {"https://localhost:20607", "https://LOCALHOST:20606", "null", ""}) {
+        reject("origin", origin, 403);
+    }
+    for (const char* site : {"same-site", "cross-site", "Same-Origin", ""}) reject("sec-fetch-site", site, 403);
+    reject("content-type", nullptr, 415);
+    for (const char* type : {"text/plain", "application/jsonp", ""}) reject("content-type", type, 415);
+
+    ApiRouter unconfigured(*fx.auth, fx.sessions, *fx.mail);
+    expect_auth_posts_rejected(unconfigured, fx.sessions, login, token, 403);
+
+    auto logout = login;
+    logout.path = "/api/logout";
+    logout.body = "{}";
+    c = {};
+    assert(fx.router->handle(logout, c.complete()));
+    assert(c.calls == 1 && c.resp->status == 200);
+    assert(c.resp->extra_headers.find("Set-Cookie: wb_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure\r\n") !=
+           std::string::npos);
+    WebSessionInfo info;
+    assert(!fx.sessions.lookup(token, info));
+    std::cout << "  [PASS] router_auth_csrf" << std::endl;
+}
+
+static void test_router_auth_csrf_ignores_proxy_headers() {
+    ApiFixture fx(true, kAuthOrigin);
+    const auto token = SessionStore::generate_token();
+    fx.sessions.put(token, 42, "user@test.local");
+    auto req = make_json_post("/api/login", kLoginBody, "wb_session=" + token);
+    // Host and proxy headers agree with Origin, but only configured auth_origin is trusted.
+    req.headers["origin"] = "https://127.0.0.1:20606";
+    req.headers["sec-fetch-site"] = "same-origin";
+    req.headers["host"] = "127.0.0.1:20606";
+    req.headers["forwarded"] = "proto=https;host=\"127.0.0.1:20606\"";
+    req.headers["x-forwarded-host"] = "127.0.0.1:20606";
+    req.headers["x-forwarded-proto"] = "https";
+    req.headers["x-forwarded-port"] = "20606";
+    expect_auth_posts_rejected(*fx.router, fx.sessions, req, token, 403);
+    std::cout << "  [PASS] router_auth_csrf_ignores_proxy_headers" << std::endl;
 }
 
 // ========== MailService / mail_api（MockDbPool 延迟回调驱动）==========
@@ -769,7 +865,7 @@ struct MockSubmitter : ISmtpSubmitter {
 static void test_compose_api() {
     ApiFixture fx;
     MockSubmitter submitter;
-    ApiRouter router(*fx.auth, fx.sessions, *fx.mail, &submitter);
+    ApiRouter router(*fx.auth, fx.sessions, *fx.mail, &submitter, nullptr, true);
     const auto token = SessionStore::generate_token();
     auto password = std::make_shared<SessionPassword>("secret");
     fx.sessions.put(token, 42, "user@test.local", password);
@@ -824,7 +920,9 @@ static void test_compose_api() {
     submitter.result = {SubmitStatus::AuthFailed, 535, "auth"};
     c = {};
     assert(router.handle(request, c.complete()));
-    assert(c.resp->status == 401 && c.resp->extra_headers.find("Max-Age=0") != std::string::npos);
+    assert(c.resp->status == 401);
+    assert(c.resp->extra_headers.find("Set-Cookie: wb_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0; Secure\r\n") !=
+           std::string::npos);
     WebSessionInfo info;
     assert(!fx.sessions.lookup(token, info));
     std::cout << "  [PASS] compose_api + MIME consumer roundtrip" << std::endl;
@@ -862,7 +960,7 @@ static void test_compose_api_rejections() {
     req = request; req.body.assign(1024 * 1024 + 1, 'x'); check(req, 413);
     // 登录成功后 SMTP 凭据留在会话中，me 不泄漏密码。
     Captured login;
-    assert(router.handle(make_req("POST", "/api/login", R"({"address":"user@test.local","password":"secret"})"), login.complete()));
+    assert(router.handle(make_json_post("/api/login", kLoginBody), login.complete()));
     assert(login.resp->status == 200 && login.resp->body.find("secret") == std::string::npos);
     auto cookie = login.resp->extra_headers.substr(strlen("Set-Cookie: "));
     auto authenticated = make_req("GET", "/api/me", {}, cookie);
@@ -946,8 +1044,10 @@ static void test_database_sessions_and_fresh_auth() {
     assert(cap.calls == 1 && cap.resp->status == 503);
     SessionStore unavailable(nullptr, nullptr);
     Captured logout_result;
-    api::logout(make_req("POST", "/api/logout", "{}", "wb_session=" + token), unavailable, logout_result.complete());
+    api::logout(make_json_post("/api/logout", "{}", "wb_session=" + token), unavailable, true,
+                logout_result.complete());
     assert(logout_result.calls == 1 && logout_result.resp->status == 503);
+    assert(logout_result.resp->extra_headers.find("Set-Cookie:") == std::string::npos);
     bool issued = true;
     unavailable.put_async(token, {42, "user@test.local", credential_stamp("stored"), 0}, nullptr,
                           [&](bool ok) { issued = ok; });
@@ -1418,7 +1518,10 @@ int main(int argc, char** argv) {
     test_cookie_parse();
     test_auth_service_outcomes();
     test_router_claim_semantics();
-    test_router_login_flow();
+    test_router_login_flow(false);
+    test_router_login_flow(true);
+    test_router_auth_csrf();
+    test_router_auth_csrf_ignores_proxy_headers();
     test_mail_api_auth_required();
     test_mail_api_mailboxes_list();
     test_mail_api_messages_pagination();

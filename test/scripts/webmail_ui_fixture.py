@@ -46,6 +46,7 @@ def main():
     hashed = bcrypt.hashpw(password.encode(), bcrypt.gensalt(rounds=4)).decode()
     with socket.socket() as probe:
         probe.bind(('127.0.0.1', 0)); port = probe.getsockname()[1]
+    base = f'http://127.0.0.1:{port}'
     process = None
     with tempfile.TemporaryDirectory(prefix='webmail-ui-') as tmp:
         temp = Path(tmp)
@@ -83,7 +84,8 @@ def main():
                                                   metrics={'enabled': False}, log_level='warn', log_to_console=True,
                                                   log_to_file=False, intrusion_detection_enabled=False),
                                    options=dict(webmail_node_id=3, smtp_daily_send_limit=100,
-                                                external_delivery_enabled=False, persist_min_available_memory_mb=0))
+                                                external_delivery_enabled=False, persist_min_available_memory_mb=0,
+                                                auth_origin=base))
             resources = resources_config(system_domain='webmail.test', use_database=True, db_config_file=str(cfg_path),
                                          storage={'provider': 'local', 'local': {'mail_path': str(mail_dir),
                                                   'attachment_path': str(attachment_dir)}})
@@ -91,7 +93,6 @@ def main():
             write_server_config(config_path, config, resources)
             with (temp / 'server.log').open('w+') as log:
                 process = subprocess.Popen([str(args.build_dir.resolve() / 'webmailServer'), str(config_path), str(port), str(ROOT / 'build-webmail')], cwd=temp, stdout=log, stderr=subprocess.STDOUT)
-                base = f'http://127.0.0.1:{port}'
                 for _ in range(200):
                     if process.poll() is not None: raise RuntimeError('Webmail server exited')
                     try:

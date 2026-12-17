@@ -7,11 +7,11 @@
 //
 // 构建（macOS 需 Homebrew LLVM，Apple clang 无 libFuzzer 运行时）：
 //   CC=/opt/homebrew/opt/llvm/bin/clang CXX=/opt/homebrew/opt/llvm/bin/clang++ \
-//     cmake -B build-fuzz -DENABLE_FUZZING=ON -DBUILD_TESTS=OFF
-//   cmake --build build-fuzz --target mime_fuzz -j
-// 运行：./build-fuzz/mime_fuzz test/fuzz/corpus/mime \
-//         -max_total_time=60 -rss_limit_mb=2560 -malloc_limit_mb=512 \
-//         -artifact_prefix=./crash-
+//     BUILD_FUZZ_ONLY=1 ./build.sh Release
+// 运行：mkdir -p build-fuzz/corpus-mime
+//   ./build-fuzz/mime_fuzz build-fuzz/corpus-mime test/fuzz/corpus/mime \
+//     -max_total_time=30 -rss_limit_mb=2560 -malloc_limit_mb=512 \
+//     -artifact_prefix=build-fuzz/crash-mime-
 #include "mail_system/back/common/mime_parser.h"
 
 using namespace mail_system;

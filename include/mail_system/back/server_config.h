@@ -5,12 +5,15 @@
 #include "framework/log/log_macros.h"
 #include "framework/db/db_pool_config.h"
 #include "mail_system/back/algorithm/snow.h"
+#include "mail_system/back/common/safe_parse.h"
 #include "mail_system/back/config_json.h"
 #include "mail_system/back/mailServer/outbound/outbound_config.h"
 #include "mail_system/back/storage/storage_config.h"
 
+#include <arpa/inet.h>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -117,6 +120,32 @@ inline InboundAuthPolicy auth_policy(const std::string& value, const std::string
     if (value == "auto") return InboundAuthPolicy::AUTO;
     if (value == "on") return InboundAuthPolicy::ON;
     config_json::fail(path, "expected off, auto or on");
+}
+
+inline bool valid_webmail_auth_origin(std::string_view origin) {
+    if (origin.empty()) return true;
+    if (origin.substr(0, 8) == "https://") origin.remove_prefix(8);
+    else if (origin.substr(0, 7) == "http://") origin.remove_prefix(7);
+    else return false;
+    if (origin.empty()) return false;
+
+    size_t host_end;
+    if (origin.front() == '[') {
+        const auto close = origin.find(']');
+        if (close == std::string_view::npos) return false;
+        const auto address = std::string(origin.substr(1, close - 1));
+        in6_addr ipv6{};
+        if (address.find('\0') != std::string::npos || inet_pton(AF_INET6, address.c_str(), &ipv6) != 1) return false;
+        host_end = close + 1;
+    } else {
+        host_end = origin.find(':');
+        const auto host = origin.substr(0, host_end);
+        if (host.empty() || host.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-") !=
+            std::string_view::npos) return false;
+    }
+    if (host_end == std::string_view::npos || host_end == origin.size()) return true;
+    uint64_t port = 0;
+    return origin[host_end] == ':' && parse_uint(origin.substr(host_end + 1), port) && port > 0 && port <= 65535;
 }
 
 inline ListenerConfig listener_transport(const config_json::Json& json, const std::string& path) {
@@ -679,22 +708,29 @@ struct Pop3Config : MailConfig {
 
 struct WebmailConfig : MailConfig, SubmissionConfig {
     uint16_t webmail_node_id = 1;
+    bool secure_cookie = false;
+    std::string auth_origin;
 
     bool loadFromFile(const std::string& filename) override {
         return load_snapshot(*this, filename, "webmail", [](WebmailConfig& config, const Envelope& env) {
             using namespace config_json;
-            fields(env.section, "webmail", {"webmail_node_id", "outbound", "external_delivery_enabled",
-                                            "smtp_daily_send_limit", "inbound_persist_wait_timeout_ms",
-                                            "persist_max_inflight_mails", "persist_min_available_memory_mb",
-                                            "persist_min_db_available_connections"});
+            fields(env.section, "webmail", {"webmail_node_id", "secure_cookie", "auth_origin", "outbound",
+                                            "external_delivery_enabled", "smtp_daily_send_limit",
+                                            "inbound_persist_wait_timeout_ms", "persist_max_inflight_mails",
+                                            "persist_min_available_memory_mb", "persist_min_db_available_connections"});
             bounded(env.section, "webmail_node_id", "webmail", config.webmail_node_id, 0, 1023);
+            read(env.section, "secure_cookie", "webmail", config.secure_cookie);
+            read(env.section, "auth_origin", "webmail", config.auth_origin);
+            if (!config_detail::valid_webmail_auth_origin(config.auth_origin))
+                fail("webmail.auth_origin", "expected a single HTTP(S) origin without a path");
             config.load_submission(env.section, "webmail", env.base_dir);
             config.load_transport_listeners(env.listeners);
         });
     }
 
     bool validate() const override {
-        return MailConfig::validate() && inbound_persist_wait_timeout_ms != 0 && webmail_node_id <= 1023;
+        return MailConfig::validate() && inbound_persist_wait_timeout_ms != 0 && webmail_node_id <= 1023 &&
+               config_detail::valid_webmail_auth_origin(auth_origin);
     }
 
     void apply_perf_mode() {

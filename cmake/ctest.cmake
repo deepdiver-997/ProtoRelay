@@ -181,7 +181,7 @@ endif()
 # 注意：Apple 自带 clang 不带 libFuzzer 运行时（链接报 libclang_rt.fuzzer_osx.a
 # not found）。macOS 上用 Homebrew LLVM：
 #   CC=/opt/homebrew/opt/llvm/bin/clang CXX=/opt/homebrew/opt/llvm/bin/clang++ \
-#     cmake -B build-fuzz -DENABLE_FUZZING=ON -DBUILD_TESTS=OFF
+#     BUILD_FUZZ_ONLY=1 ./build.sh Release
 # Linux CI 的 clang 直接可用。
 if(ENABLE_FUZZING)
     # fuzzer + ASan/UBSan 是标准组合：光靠 segfault 抓不住 string_view 的
@@ -191,8 +191,6 @@ if(ENABLE_FUZZING)
 
     add_executable(mime_fuzz test/fuzz/mime_fuzz.cpp)
     target_include_directories(mime_fuzz PRIVATE "${PROJECT_SOURCE_DIR}/include")
-    target_compile_options(mime_fuzz PRIVATE -fsanitize=${FUZZ_SANITIZERS} -fno-sanitize=${FUZZ_NOSAN} -g -O1)
-    target_link_options(mime_fuzz PRIVATE -fsanitize=fuzzer,address,undefined)
 
     # SMTP DATA 解析核心。刻意不走 setup_mail_target：它会带进 SDK 的
     # -isystem（CURL/MySQL 的 macOS 路径），破坏 Homebrew clang 下 libc++
@@ -202,25 +200,31 @@ if(ENABLE_FUZZING)
         src/mail_system/back/algorithm/smtp_utils.cpp)
     target_include_directories(smtp_fuzz PRIVATE
         "${PROJECT_SOURCE_DIR}/include"
-        SYSTEM ${nlohmann_json_INCLUDE_DIRS}
-        SYSTEM ${Boost_INCLUDE_DIRS})
+        ${nlohmann_json_INCLUDE_DIRS}
+        ${Boost_INCLUDE_DIRS})
     target_link_libraries(smtp_fuzz PRIVATE protorelay_logging)
-    target_compile_options(smtp_fuzz PRIVATE -fsanitize=${FUZZ_SANITIZERS} -fno-sanitize=${FUZZ_NOSAN} -g -O1)
-    target_link_options(smtp_fuzz PRIVATE -fsanitize=fuzzer,address,undefined)
-    foreach(_ft mime_fuzz smtp_fuzz)
+
+    # Compile the HTTP parser into the harness so its code is instrumented too.
+    add_executable(http_auth_fuzz
+        test/fuzz/http_auth_fuzz.cpp
+        src/framework/http/http_parser.cpp)
+    target_include_directories(http_auth_fuzz PRIVATE "${PROJECT_SOURCE_DIR}/include")
+
+    set(_fuzz_targets mime_fuzz smtp_fuzz http_auth_fuzz)
+    add_custom_target(fuzz_harnesses)
+    add_dependencies(fuzz_harnesses ${_fuzz_targets})
     if(APPLE)
-        # Homebrew LLVM 的 fuzzer 运行时依赖它自带的（更新的）libc++；
-        # 不显式指过去的话 ld 会用 Xcode SDK 的旧 libc++，符号对不上。
-        # HOMEBREW_LLVM_PREFIX 可按环境覆盖。
         set(HOMEBREW_LLVM_PREFIX "/opt/homebrew/opt/llvm" CACHE PATH "Homebrew LLVM prefix")
-        # -nostdlib++ 去掉隐式 -lc++，再显式链 Homebrew 的 libc++：
-        # 隐式那个会解析到 Xcode SDK 的旧版（缺 __hash_memory 等新符号），
-        # 而 -L 搜索顺序竞争不过 SDK 路径，干脆用绝对路径
-        target_link_options(mime_fuzz PRIVATE
-            -nostdlib++
-            -Wl,-rpath,${HOMEBREW_LLVM_PREFIX}/lib/c++)
-        target_link_libraries(${_ft} PRIVATE ${HOMEBREW_LLVM_PREFIX}/lib/c++/libc++.1.dylib)
     endif()
+    foreach(_ft IN LISTS _fuzz_targets)
+        target_compile_options(${_ft} PRIVATE -fsanitize=${FUZZ_SANITIZERS} -fno-sanitize=${FUZZ_NOSAN} -g -O1)
+        target_link_options(${_ft} PRIVATE -fsanitize=fuzzer,address,undefined)
+        if(APPLE)
+            # Homebrew LLVM 的 fuzzer 运行时依赖更新的 libc++；显式指定它，
+            # 避免链接 Xcode SDK 的旧版（缺 __hash_memory 等符号）。
+            target_link_options(${_ft} PRIVATE -nostdlib++ "-Wl,-rpath,${HOMEBREW_LLVM_PREFIX}/lib/c++")
+            target_link_libraries(${_ft} PRIVATE "${HOMEBREW_LLVM_PREFIX}/lib/c++/libc++.1.dylib")
+        endif()
     endforeach()
-    message(STATUS "Fuzz harnesses enabled: mime_fuzz, smtp_fuzz")
+    message(STATUS "Fuzz harnesses enabled: ${_fuzz_targets}")
 endif()

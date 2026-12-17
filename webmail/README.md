@@ -3,28 +3,42 @@
 本仓库自建的 React / TypeScript / Vite 前端，使用 Radix Dialog、Tiptap 编辑器与
 Lucide 图标。生产构建由现有 C++ `webmailServer` 同源提供，浏览器只访问 HTTP API。
 
-## 运行
+## 构建与预检
 
-需要 Node.js >=22.12、npm，以及已配置数据库的 `webmailServer`。
-在仓库根目录执行：
+需要 Node.js >=22.12、npm 和对应版本的 `webmailServer`。在仓库根目录执行：
 
 ```bash
 npm ci --prefix webmail
 npm run --prefix webmail build
-./build-release/webmailServer config/webmailConfig.json 8081 ./build-webmail
 ```
 
-打开 `http://127.0.0.1:8081`，使用现有邮箱账号登录。`webmailServer` 默认静态目录
-已改为 `./build-webmail`；`--help` 查看参数。数据库迁移和节点配置见
-[API 契约](../docs/mail-system/architecture/webmail-api.md)。静态目录只放构建产物。
+首次准备配置时，将 `config/webmailConfig.resources.example.json` 复制到
+`config/webmailConfig.resources_local.json`（已有文件则保留），填好 DB/路由和存储路径。
+`config/webmailConfig.json` 是 v2 协议配置，默认只监听 `127.0.0.1:8081`，启用
+`webmail.secure_cookie`，并将认证来源 `webmail.auth_origin` 设为 `https://mail.scut.email`。
+在启动之前可离线预检：
 
-开发时先启动 API，再运行：
+```bash
+./build/webmailServer --check-config --check-assets config/webmailConfig.json
+```
+
+默认静态目录为 `./build-webmail`；如需指定别的目录，在配置路径后传 `0 <doc_root>`，
+以保留文件里的监听端口。预检不启动进程监听、不连接数据库；发布时应配套携带
+同版本二进制和完整的 `build-webmail/`，包括按需加载的资源。
+
+## 本地开发
+
+只走本机 HTTP 时，用独立的本地配置，把 `webmail.secure_cookie` 设为 `false`，并把
+`webmail.auth_origin` 设为浏览器实际打开的来源（例如直接访问时为 `http://127.0.0.1:8081`）。
+保持监听地址为 `127.0.0.1`，并使用隔离的测试数据库。数据库迁移和节点配置见
+[API 契约](../docs/mail-system/architecture/webmail-api.md)。也可以运行 Vite 的本地代理：
 
 ```bash
 WEBMAIL_API_URL=http://127.0.0.1:8081 npm run --prefix webmail dev
 ```
 
-Vite 将 `/api` 代理到上述地址；从 Vite 打印的地址访问页面。开发模式移除顶层
+Vite 将 `/api` 代理到上述地址；此时 `webmail.auth_origin` 要填 Vite 打印的页面来源
+（通常是 `http://127.0.0.1:5173`），而不是 `WEBMAIL_API_URL`。开发模式移除顶层
 HTML CSP，以允许 Vite 注入的刷新脚本和 WebSocket；生产构建保留 CSP。
 邮件正文 iframe 始终带独立 CSP 和空 sandbox，不受此开发设置影响。
 `npm run --prefix webmail preview` 只预览静态产物，不配置 API 代理，收发联调使用
@@ -49,7 +63,8 @@ C++ 服务或 Vite 开发代理。
 
 尚未提供附件上传、密送、服务器草稿保存、删除/移动/文件夹管理、全库搜索、邮件线程、
 回复引用/转发及联系人。列表筛选只作用于当前页；文件夹中已有的历史草稿可以阅读，
-写信内容不会自动存入草稿箱。TLS/Secure cookie 感知装配继续按后端计划推进。
+写信内容不会自动存入草稿箱。公网部署通过同源 HTTPS 入口提供页面和 `/api/`，
+后端 HTTP 监听不对公网开放；预检和上线前验收见[运维手册](../docs/build-deploy/operations.md)。
 下载要求已有独立附件文件和正确索引。当前 SMTP 仅保留完整 MIME，独立附件提取/索引
 尚未接通，所以 SMTP/IMAP 能读取的附件不保证已能在 Webmail 下载；浏览器 fixture
 预置附件文件，未覆盖这个入站衔接缺口。详情见 [API 契约](../docs/mail-system/architecture/webmail-api.md)。

@@ -9,18 +9,20 @@ React/TypeScript SPA、已读/标星、附件下载及自动保存已发送副�
 ## 启动与装配
 
 ```bash
-./build-release/webmailServer --help
-./build-release/webmailServer config/webmailConfig.json 8081 ./build-webmail
+./build/webmailServer --help
+./build/webmailServer --check-config --check-assets config/webmailConfig.json
+./build/webmailServer config/webmailConfig.json 0 ./build-webmail
 ```
 
-参数顺序为配置文件、HTTP 端口、静态根目录。`webmail_node_id` 为 0..1023
-的写节点编号，默认 1；所有写同一邮件库的节点须唯一，避开 SMTP 默认 0。
+参数顺序为配置文件、HTTP 端口、静态根目录；端口 `0` 保留配置中的监听端口。
+`webmail_node_id` 为 0..1023 的写节点编号，默认 1；所有写同一邮件库的节点须唯一，避开 SMTP 默认 0。
 生产配置 `use_database=true`，在 shard 0 应用 `migration_web_sessions.sql`；
 上一版多会话表还须停旧节点后运行 `migration_web_sessions_single_login.sql`。
 原 `webmail_submission_port` 不再读取。Webmail 自己装配配额、外域开关、存储和
 outbound 配置，须与 SMTP 一致。详见
 [共享会话与提交服务](webmail-sessions-and-submission.md)。
-TLS/Secure cookie 感知装配仍待补；静态目录不能指向邮件正文存储。
+公网应走同源 HTTPS 入口，配置 `webmail.secure_cookie: true` 和对应的 `webmail.auth_origin`；
+静态目录不能指向邮件正文存储。
 
 ## 端点
 
@@ -37,6 +39,12 @@ TLS/Secure cookie 感知装配仍待补；静态目录不能指向邮件正文�
 | `GET /api/mailboxes/{id}/messages/{mail_id}/attachments/{attachment_id}` | 鉴权后流式下载附件 |
 | `HEAD /api/mailboxes/{id}/messages/{mail_id}/attachments/{attachment_id}` | 同样鉴权，返回长度/下载头，不发送正文 |
 | `POST /api/send` | 生成 MIME，按会话身份提交共享 MailSubmissionService |
+
+登录和注销都要求 `Content-Type: application/json`（注销可送 `{}`），否则返回 415。
+请求有 `Origin` 时，必须与 `webmail.auth_origin` 精确匹配，不接受 `null` 或其他来源；
+有 `Sec-Fetch-Site` 时只接受 `same-origin`，不合规返回 403。来源配置是浏览器看到的
+`http(s)://主机[:端口]`，不含路径或末尾斜杠，不由 `Host` 或代理转发头推断。修改此配置需要重启。
+命令行等无来源头的客户端仍可用 JSON 调用；入口不要为认证路由开放 CORS。
 
 用户、邮箱、邮件、附件的 `id` 一律为十进制 **JSON 字符串**（如 `"9007199254740993"`），
 避免 JavaScript Number 丢失雪花 ID 的精度；计数、时间戳、状态仍为数字。JSON 响应

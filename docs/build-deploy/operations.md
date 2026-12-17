@@ -39,7 +39,7 @@ OutboundServer 嵌在 SMTP 和默认 DB 模式的 Webmail 进程，没有独立 
 | `transport` | 绑定地址、I/O 后端、线程和超时、TLS 证书/私钥、日志、入侵检测；指标使用 `metrics: {enabled, port, bind_address}` |
 | `listeners[]` | 每项的 `type` / `port`；只有 SMTP 能附带 `auth_policy`、`advertise_starttls`、`inbound_ack_mode`、`spool_role` |
 | `smtp` | 显式 `inbound_ack_mode`、入站认证与中继策略、配额、`outbound`、`inbound_spool`、`storage_writer` |
-| `imap` / `webmail` | `imap.idle_poll_interval_ms`；`webmail.webmail_node_id` 以及 Webmail 自己的提交和 `outbound` 设置 |
+| `imap` / `webmail` | `imap.idle_poll_interval_ms`；`webmail.webmail_node_id`、`webmail.secure_cookie`、`webmail.auth_origin` 以及 Webmail 自己的提交和 `outbound` 设置 |
 | 资源文件根 | `use_database`、`db_config_file`、`router_type` / `router_config_file`、`system_name` / `system_domain`、`storage`（包括正文读源与存储根） |
 
 `resources_file` 写成相对于协议文件的路径。TLS、日志、SMTP journal 和 DKIM 私钥的相对路径
@@ -68,6 +68,22 @@ S3 分拆和正文路由写源分别移到 `smtp.storage_writer.s3` 和 `smtp.st
 `--check-config` 校验文件、引用和静态约束，不连接数据库、不绑定监听端口、不启动服务。
 检查通过不能代替切换后的 TLS、数据库、存储与投递冒烟。将版本匹配的二进制、协议配置和资源文件成套备份、切换、回滚，
 不要把旧二进制与 v2 配置混用，也不要在原文件上试改后直接发 `SIGHUP`。
+
+### Webmail 上线前检查
+
+1. 暂存同一版本的 `webmailServer` 与完整的 `build-webmail/`（包括按需加载的 JS），不要用
+   `config/web/` 的骨架页面代替前端构建。首次部署从 `webmailConfig.resources.example.json`
+   建立独立的 `webmailConfig.resources_local.json`，并填写实际 DB/路由与存储引用。
+2. 对暂存包运行 `./webmailServer --check-config --check-assets /path/to/config/webmailConfig.json 0 /path/to/build-webmail`。
+   `--check-assets` 检查首页及其引用的本地入口 JS/CSS；`0` 保留配置里的监听。检查不启动服务，
+   也不验证 DB 权限或迁移状态。
+3. 在隔离环境验证 DB 模式。权威 shard 0 必须有新会话表；升级旧多会话表前先停旧 Webmail
+   写入节点，按[会话迁移说明](../mail-system/architecture/webmail-sessions-and-submission.md#迁移配置与验证)
+   执行对应 SQL。各写入实例的 `webmail_node_id` 不重复，且账号路由与正文/附件存储对相应节点可见。
+4. 公网入口用同一 HTTPS 来源提供页面及 `/api/`，上游 HTTP 只绑定本机回环且不对公网暴露。
+   启用 `webmail.secure_cookie`，并设置 `webmail.auth_origin` 为浏览器访问的来源（如 `https://mail.scut.email`）；
+   两项启动时生效。代理应保留 `Origin` 和 `Sec-Fetch-Site`，不要给认证路由开启 CORS。验收登录及退出的
+   `Set-Cookie` 带 `Secure`、来源不符返回 403，并实测会话、读信及受控发信；`/api/health` 只代表进程存活。
 
 ## SSH 与网络不佳时的跳板
 

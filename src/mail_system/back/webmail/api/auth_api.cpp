@@ -9,10 +9,11 @@ pr::http::HttpResponse health() {
     return json_response(200, nlohmann::json{{"status", "ok"}});
 }
 
-void logout(const pr::http::HttpRequest& req, SessionStore& sessions, const Complete& complete) {
-    sessions.erase_async(SessionStore::token_from_request(req), [complete](bool ok) {
+void logout(const pr::http::HttpRequest& req, SessionStore& sessions, bool secure_cookie,
+            const Complete& complete) {
+    sessions.erase_async(SessionStore::token_from_request(req), [complete, secure_cookie](bool ok) {
         if (!ok) { complete(error_response(503, "session store unavailable")); return; }
-        complete(json_response(200, {{"ok", true}}, SessionStore::clear_cookie_header()));
+        complete(json_response(200, {{"ok", true}}, SessionStore::clear_cookie_header(secure_cookie)));
     });
 }
 
@@ -25,7 +26,7 @@ void me(const pr::http::HttpRequest& req, SessionStore& sessions, const Complete
 }
 
 void login(const pr::http::HttpRequest& req, AuthService& auth, SessionStore& sessions,
-           const Complete& complete) {
+           bool secure_cookie, const Complete& complete) {
     // body 解析：只认 application/json 的扁平对象 {"address":..., "password":...}
     nlohmann::json body = nlohmann::json::parse(req.body, nullptr, /*allow_exceptions=*/false);
     if (body.is_discarded() || !body.is_object() ||
@@ -44,7 +45,7 @@ void login(const pr::http::HttpRequest& req, AuthService& auth, SessionStore& se
     // Production DB sessions never retain the SMTP password.
     auto submission_password = sessions.database_backed() ? nullptr : std::make_shared<SessionPassword>(password);
     auth.login_async(address, password,
-        [&sessions, complete, submission_password](AuthOutcome out) {
+        [&sessions, complete, submission_password, secure_cookie](AuthOutcome out) {
             if (out.server_error) {
                 complete(error_response(503, "database unavailable"));
                 return;
@@ -60,10 +61,10 @@ void login(const pr::http::HttpRequest& req, AuthService& auth, SessionStore& se
                 return;
             }
             sessions.put_async(token, {out.user_id, out.address, out.credential_stamp, out.shard}, submission_password,
-                [&sessions, token, out, complete](bool ok) {
+                [&sessions, token, out, complete, secure_cookie](bool ok) {
                     if (!ok) { complete(error_response(503, "session store unavailable")); return; }
                     complete(json_response(200, {{"user", {{"id", out.user_id}, {"address", out.address}}}},
-                        sessions.issue_cookie_header(token)));
+                        sessions.issue_cookie_header(token, secure_cookie)));
                 });
         });
 }

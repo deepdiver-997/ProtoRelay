@@ -57,7 +57,8 @@ WebmailServer::WebmailServer(const WebmailConfig& config,
         outbound_->start();
     }
     // 工厂把 handler 注入每个新连接的 session；须在 start() 之前设置完成
-    router_ = std::make_shared<ApiRouter>(*auth_service_, *sessions_, *mail_service_, submitter_.get(), mail_actions_.get());
+    router_ = std::make_shared<ApiRouter>(*auth_service_, *sessions_, *mail_service_, submitter_.get(),
+                                          mail_actions_.get(), config.secure_cookie, config.auth_origin);
     set_api_handler([router = router_, auth = auth_service_, sessions = sessions_,
                      mail = mail_service_, actions = mail_actions_, submitter = submitter_](const pr::http::HttpRequest& req,
                            std::function<void(pr::http::HttpResponse)> complete) {

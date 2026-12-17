@@ -192,10 +192,50 @@ void test_envelopes(const Fixture& f) {
     web["webmail"]["inbound_ack_mode"] = "after_enqueue";
     expect_true(f.rejects(webmail, web, "webmail"), "webmail rejects SMTP ACK policy");
     web["webmail"].erase("inbound_ack_mode");
+    web["webmail"]["secure_cookie"] = false;
+    expect_true(f.load(webmail, web) && !webmail.secure_cookie, "webmail allows explicit local HTTP cookies");
+    web["webmail"]["secure_cookie"] = true;
+    expect_true(f.load(webmail, web) && webmail.secure_cookie, "webmail enables Secure cookies");
+    web["webmail"]["secure_cookie"] = "true";
+    expect_true(f.rejects(webmail, web, "webmail.secure_cookie") && webmail.secure_cookie,
+                "webmail rejects non-boolean cookie policy without mutating the snapshot");
+    web["webmail"].erase("secure_cookie");
     web["webmail"]["webmail_node_id"] = 1024;
     expect_true(f.rejects(webmail, web, "webmail.webmail_node_id"), "webmail node id is bounded");
     expect_true(f.load(webmail, Fixture::server("webmail")) && webmail.webmail_node_id == 1 &&
-                webmail.outbound_static_routes.empty(), "webmail reload uses defaults, not stale optional values");
+                !webmail.secure_cookie && webmail.outbound_static_routes.empty(),
+                "webmail reload uses defaults, not stale optional values");
+}
+
+void test_webmail_auth_origin(const Fixture& f) {
+    WebmailConfig config;
+    auto input = Fixture::server("webmail");
+    auto& origin = input["webmail"]["auth_origin"];
+    origin = "";
+    expect_true(f.load(config, input) && config.auth_origin.empty(), "webmail accepts an explicit blank auth origin");
+
+    constexpr const char* https_origin = "https://mail.fixture.test";
+    constexpr const char* http_origin = "http://127.0.0.1:20606";
+    origin = https_origin;
+    expect_true(f.load(config, input) && config.auth_origin == https_origin, "webmail accepts an HTTPS auth origin");
+    origin = http_origin;
+    expect_true(f.load(config, input) && config.auth_origin == http_origin,
+                "webmail accepts an HTTP auth origin with a port");
+
+    for (const char* value : {"https://mail.fixture.test/", "https://mail.fixture.test/webmail",
+                              "https://mail.fixture.test?auth", "https://mail.fixture.test#auth",
+                              "*", "https://*.fixture.test", "ftp://mail.fixture.test", "mail.fixture.test",
+                              "https://", "https://mail.fixture.test:invalid"}) {
+        origin = value;
+        expect_true(f.rejects(config, input, "webmail.auth_origin"), value);
+    }
+    for (const auto& value : {json(true), json(123), json(nullptr), json::array(), json::object()}) {
+        origin = value;
+        expect_true(f.rejects(config, input, "webmail.auth_origin"), "webmail rejects non-string auth origins");
+    }
+    expect_true(config.auth_origin == http_origin, "invalid auth origins leave the existing snapshot unchanged");
+    expect_true(f.load(config, Fixture::server("webmail")) && config.auth_origin.empty(),
+                "omitting the auth origin on reload restores its blank default");
 }
 
 void test_resources(const Fixture& f) {
@@ -394,6 +434,7 @@ int main() {
     const Fixture fixture;
     test_framework();
     test_envelopes(fixture);
+    test_webmail_auth_origin(fixture);
     test_resources(fixture);
     test_snowflake(fixture);
     test_smtp(fixture);

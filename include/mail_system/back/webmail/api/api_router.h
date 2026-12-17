@@ -15,6 +15,7 @@
 #include "mail_system/back/webmail/api/api_util.h"
 #include "mail_system/back/webmail/api/actions_api.h"
 #include "mail_system/back/webmail/api/auth_api.h"
+#include "mail_system/back/webmail/api/auth_request_validation.h"
 #include "mail_system/back/webmail/api/mail_api.h"
 #include "mail_system/back/webmail/api/compose_api.h"
 #include "mail_system/back/webmail/mail_service.h"
@@ -22,14 +23,17 @@
 #include <cstring>
 #include <functional>
 #include <string>
+#include <utility>
 
 namespace mail_system::webmail {
 
 class ApiRouter {
 public:
     ApiRouter(AuthService& auth, SessionStore& sessions, MailService& mail,
-              ISmtpSubmitter* submitter = nullptr, MailActions* actions = nullptr)
-        : auth_(auth), sessions_(sessions), mail_(mail), submitter_(submitter), actions_(actions) {}
+              ISmtpSubmitter* submitter = nullptr, MailActions* actions = nullptr, bool secure_cookie = false,
+              std::string auth_origin = {})
+        : auth_(auth), sessions_(sessions), mail_(mail), submitter_(submitter), actions_(actions),
+          secure_cookie_(secure_cookie), auth_origin_(std::move(auth_origin)) {}
 
     using Complete = std::function<void(pr::http::HttpResponse)>;
 
@@ -47,20 +51,18 @@ public:
             complete(api::health());
             return true;
         }
-        if (req.path == "/api/login") {
+        if (req.path == "/api/login" || req.path == "/api/logout") {
             if (req.method != "POST") {
                 complete(api::error_response(405, "method not allowed"));
-                return true;
+            } else if (!api::auth_request_is_same_origin(req, auth_origin_)) {
+                complete(api::error_response(403, "request origin not allowed"));
+            } else if (!api::auth_request_is_json(req)) {
+                complete(api::error_response(415, "expected application/json"));
+            } else if (req.path == "/api/login") {
+                api::login(req, auth_, sessions_, secure_cookie_, complete);
+            } else {
+                api::logout(req, sessions_, secure_cookie_, complete);
             }
-            api::login(req, auth_, sessions_, complete);
-            return true;
-        }
-        if (req.path == "/api/logout") {
-            if (req.method != "POST") {
-                complete(api::error_response(405, "method not allowed"));
-                return true;
-            }
-            api::logout(req, sessions_, complete);
             return true;
         }
         if (req.path == "/api/me") {
@@ -77,7 +79,7 @@ public:
             } else if (!submitter_) {
                 complete(api::error_response(503, "submission service unavailable"));
             } else {
-                api::send_message(req, sessions_, *submitter_, complete);
+                api::send_message(req, sessions_, *submitter_, secure_cookie_, complete);
             }
             return true;
         }
@@ -147,6 +149,8 @@ private:
     MailService& mail_;
     ISmtpSubmitter* submitter_;
     MailActions* actions_;
+    bool secure_cookie_;
+    std::string auth_origin_;
 };
 
 } // namespace mail_system::webmail
