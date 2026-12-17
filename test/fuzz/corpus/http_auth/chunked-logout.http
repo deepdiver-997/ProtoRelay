@@ -1,0 +1,10 @@
+POST /api/logout HTTP/1.1
+Host: mail.fixture.test
+Origin: https://mail.fixture.test
+Sec-Fetch-Site: same-origin
+Content-Type: application/json
+Transfer-Encoding: chunked
+
+2
+{}
+0

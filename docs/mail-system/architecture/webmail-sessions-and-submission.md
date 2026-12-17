@@ -47,8 +47,9 @@ logout 写 DB 失败返回 503，不声称已注销。内存 SessionStore 和 Lo
 
 “多地”既可以是用户在不同设备/地域登录，也可以是多个服务节点。多个节点必须
 连接相同权威会话库并保持一致的账号路由和共享正文存储；异步只读副本不能保证
-即时撤销，本文不承诺跨地域复制/故障切换。固定 TTL、HttpOnly、SameSite=Lax；
-现有 cookie Secure/TLS 感知装配仍待补，公网应在 HTTPS 入口部署。
+即时撤销，本文不承诺跨地域复制/故障切换。会话 Cookie 固定 TTL、HttpOnly、SameSite=Lax；
+公网在同源 HTTPS 入口部署时，配置 `webmail.secure_cookie: true`，签发与清除时均添加 `Secure`。
+该策略在启动时确定，不参考客户端转发头；只在独立的本机 HTTP 开发环境关闭。
 
 ## 提交与持久化
 

@@ -19,6 +19,66 @@ def run(binary, cwd, *args, ok, expected):
         raise AssertionError(f'{binary.name} {args}: exit {proc.returncode}\n{proc.stdout}')
     if 'sensitive-test-value' in proc.stdout:
         raise AssertionError(f'{binary.name}: configuration content leaked into diagnostics')
+    return proc.stdout
+
+
+def check_webmail_templates(webmail, cwd):
+    templates = Path(__file__).resolve().parents[2] / 'config'
+    config = cwd / 'config'
+    config.mkdir()
+    for name in ('webmailConfig.json', 'webmailConfig.example.json'):
+        (config / name).write_bytes((templates / name).read_bytes())
+    (config / 'webmailConfig.resources_local.json').write_bytes(
+        (templates / 'webmailConfig.resources.example.json').read_bytes())
+    write(config / 'db_config.json', {'database': 'offline_fixture'})
+    run(webmail, cwd, '--check-config', ok=True, expected='Config OK: config/webmailConfig.json')
+    run(webmail, cwd, '--check-config', config / 'webmailConfig.example.json', ok=True, expected='Config OK:')
+
+
+def check_assets(webmail, cwd, config):
+    doc_root = cwd / 'build-webmail'
+    index = doc_root / 'index.html'
+    assets = doc_root / 'assets'
+    run(webmail, cwd, '--check-assets', ok=False, expected='doc_root')
+    assets.mkdir(parents=True)
+    run(webmail, cwd, '--check-assets', ok=False, expected='index.html: missing')
+    index.touch()
+    run(webmail, cwd, '--check-assets', ok=False, expected='index.html: empty')
+    index.write_text('<h1>Static server scaffold</h1>\n'
+                     '<!-- <script type="module" src="/assets/index-Ab12.js"></script> -->',
+                     encoding='utf-8')
+    run(webmail, cwd, '--check-assets', ok=False, expected='no Vite entry script')
+
+    vite_html = '''<!doctype html>
+    <script type="module" crossorigin src="/assets/index-Ab12.js"></script>
+    <link rel="modulepreload" crossorigin href="/assets/vendor-Cd34.js">
+    <link rel="stylesheet" crossorigin href="./assets/index-Ef56.css?v=1#style">
+    <script type="module" src="//example.invalid/assets/external.js"></script>
+    '''
+    index.write_text(vite_html, encoding='utf-8')
+    run(webmail, cwd, '--check-config', config, ok=True, expected='Config OK:')
+    run(webmail, cwd, '--check-assets', ok=False, expected='index-Ab12.js: missing')
+    (assets / 'index-Ab12.js').write_text('import "./vendor-Cd34.js";', encoding='utf-8')
+    run(webmail, cwd, '--check-assets', ok=False, expected='vendor-Cd34.js: missing')
+    (assets / 'vendor-Cd34.js').write_text('export {};', encoding='utf-8')
+    run(webmail, cwd, '--check-assets', ok=False, expected='index-Ef56.css: missing')
+    css = assets / 'index-Ef56.css'
+    css.write_text('body{}', encoding='utf-8')
+    run(webmail, cwd, '--check-assets', ok=True, expected='Assets OK:')
+    result = run(webmail, cwd, '--check-assets', '--check-config', config, 0, doc_root,
+                 ok=True, expected='Assets OK:')
+    if 'Config OK:' not in result:
+        raise AssertionError(f'combined preflight did not check config:\n{result}')
+    run(webmail, cwd, '--check-config', '--check-assets', cwd / 'missing-config.json', 0, doc_root,
+        ok=False, expected='missing-config.json')
+
+    outside = cwd / css.name
+    outside.write_text('body{}', encoding='utf-8')
+    css.unlink()
+    css.symlink_to(outside)
+    run(webmail, cwd, '--check-assets', ok=False, expected='resolves outside doc_root')
+    index.write_text(vite_html.replace('./assets/', '/%2e%2e/'), encoding='utf-8')
+    run(webmail, cwd, '--check-assets', ok=False, expected='outside doc_root asset URL')
 
 
 def main():
@@ -42,6 +102,8 @@ def main():
                         'listeners': [{'type': 'tcp', 'port': port}]}
             if role == 'smtp':
                 settings['smtp'] = {'inbound_ack_mode': 'after_persist'}
+            elif role == 'webmail':
+                settings['webmail'] = {'secure_cookie': True}
             path = write(conf / f'{role}.json', settings)
             configs[role] = path
             run(binary, cwd, '--check-config', path, ok=True, expected='Config OK:')
@@ -57,6 +119,8 @@ def main():
         run(combined, cwd, '--check-config', '-s', configs['smtp'], '-i', configs['pop3'],
             ok=False, expected='protocol')
         run(webmail, cwd, conf / 'explicitly-missing.json', ok=False, expected='explicitly-missing.json')
+        check_webmail_templates(webmail, cwd)
+        check_assets(webmail, cwd, configs['webmail'])
 
         settings = json.loads(configs['smtp'].read_text(encoding='utf-8'))
         imap_conf = json.loads(configs['imap'].read_text(encoding='utf-8'))

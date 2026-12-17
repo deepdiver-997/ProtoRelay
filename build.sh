@@ -5,7 +5,12 @@
 set -e  # 任何命令失败则停止
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-BUILD_DIR="${BUILD_DIR:-${SCRIPT_DIR}/build}"
+BUILD_FUZZ_ONLY="${BUILD_FUZZ_ONLY:-0}"
+if [ "$BUILD_FUZZ_ONLY" = "1" ]; then
+    BUILD_DIR="${BUILD_DIR:-${SCRIPT_DIR}/build-fuzz}"
+else
+    BUILD_DIR="${BUILD_DIR:-${SCRIPT_DIR}/build}"
+fi
 ARTIFACT_DIR="${ARTIFACT_DIR:-${SCRIPT_DIR}/artifacts}"
 # Resolve overrides before entering BUILD_DIR; relative paths otherwise nest on
 # each subsequent configure/build invocation.
@@ -220,6 +225,7 @@ if [ "$#" -lt 1 ]; then
     echo "  $0 Debug object-only             # 快速验证编译（需头文件，不强制链接库）"
     echo "  $0 Release cross-x64             # 交叉编译到 Linux x86_64（自动处理 sysroot）"
     echo "  $0 Release no-tests              # 跳过 test/bench 目标（重构时有用）"
+    echo "  CC=clang CXX=clang++ BUILD_FUZZ_ONLY=1 $0 Release  # 只构建 fuzz harnesses，不导出产物"
     echo "  $0 sync-sysroot                  # 从服务器同步 spdlog/fmt 头文件到本地 sysroot"
     echo ""
     echo "Env override: BUILD_JOBS=<n>, EXTRA_CMAKE_ARGS='<...>'"
@@ -268,6 +274,9 @@ fi
 
 BUILD_TYPE="$1"
 BUILD_ARGS_SUMMARY="$*"
+if [ "$BUILD_FUZZ_ONLY" = "1" ]; then
+    BUILD_ARGS_SUMMARY="BUILD_FUZZ_ONLY=1 ${BUILD_ARGS_SUMMARY}"
+fi
 CLEAN_BUILD=""
 USER_JOBS=""
 BUILD_OBJECT_ONLY="OFF"
@@ -312,6 +321,11 @@ if [ "$IN_AGENT_WORKTREE" = "1" ]; then
         print_warning "STOP sentinel present (${AGENTS_STATE_DIR}/STOP): agent builds are paused by the operator"
         exit 76
     fi
+fi
+
+if [ "$BUILD_FUZZ_ONLY" = "1" ] && { [ "$CROSS_X64_LINUX" = "ON" ] || [ "$BUILD_OBJECT_ONLY" = "ON" ]; }; then
+    print_warning "BUILD_FUZZ_ONLY=1 requires a native executable build; omit cross-x64 and object-only"
+    exit 1
 fi
 
 # 不同编译模式使用独立的构建目录，避免 host/cross 切换时互相清缓存
@@ -649,6 +663,9 @@ if [ -n "$EXTRA_CMAKE_ARGS_STR" ]; then
 fi
 
 cmake_args+=( "${SAFE_CMAKE_ARGS[@]}" )
+if [ "$BUILD_FUZZ_ONLY" = "1" ]; then
+    cmake_args+=( -DENABLE_FUZZING=ON -DBUILD_TESTS=OFF )
+fi
 
 cmake "${cmake_args[@]}"
 
@@ -681,6 +698,14 @@ fi
 if [ "$SERIAL_PER_TARGET_JOBS" -gt "$BUILD_JOBS_VALUE" ]; then
     SERIAL_PER_TARGET_JOBS="$BUILD_JOBS_VALUE"
 fi
+
+if [ "$BUILD_FUZZ_ONLY" = "1" ]; then
+    print_info "Building fuzz_harnesses (jobs=${SERIAL_PER_TARGET_JOBS})"
+    cmake --build "$BUILD_DIR" --target fuzz_harnesses -j"$SERIAL_PER_TARGET_JOBS"
+    print_success "Fuzz harnesses built in ${BUILD_DIR}"
+    exit 0
+fi
+
 print_info "Building per-target: ${SERIAL_PER_TARGET_JOBS} jobs/target (target order: lib → exe → test)"
 
 # 目标顺序：lib 先（最重并行工作），再 exe（依赖 lib + 链接器峰值），

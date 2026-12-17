@@ -7,8 +7,8 @@
   "storage": {
     "provider": "local",
     "local": {
-      "mail_path": "config/storage/mail",
-      "attachment_path": "config/storage/attachments"
+      "mail_path": "storage/mail",
+      "attachment_path": "storage/attachments"
     }
   }
 }

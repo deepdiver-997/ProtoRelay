@@ -117,7 +117,7 @@ jobs:
       - name: Build all
         run: cmake --build build -j$(nproc)
 
-  # ---- Fuzz 冒烟（MIME 解析器，30 秒有界运行，发现崩溃即红） ----
+  # ---- Fuzz 冒烟（MIME、SMTP、HTTP/auth，30 秒有界运行，发现崩溃即红） ----
   fuzz-smoke:
     runs-on: ubuntu-24.04
     steps:
@@ -131,13 +131,8 @@ jobs:
                                   libboost-system-dev libboost-thread-dev \
                                   nlohmann-json3-dev libcurl4-openssl-dev
 
-      - name: Configure (clang + libFuzzer)
-        run: |
-          CC=clang CXX=clang++ cmake -B build-fuzz \
-            -DENABLE_FUZZING=ON -DBUILD_TESTS=OFF
-
-      - name: Build fuzz harnesses
-        run: cmake --build build-fuzz --target mime_fuzz smtp_fuzz -j$(nproc)
+      - name: Build fuzz harnesses (clang + libFuzzer)
+        run: CC=clang CXX=clang++ BUILD_FUZZ_ONLY=1 ./build.sh Release
 
       - name: Fuzz smoke (30s each)
         run: |
@@ -147,6 +142,10 @@ jobs:
           ./build-fuzz/smtp_fuzz test/fuzz/corpus/smtp \
             -max_total_time=30 -rss_limit_mb=2560 -malloc_limit_mb=512 \
             -artifact_prefix=./crash-smtp-
+          UBSAN_OPTIONS=halt_on_error=1 timeout --kill-after=5s 35s \
+            ./build-fuzz/http_auth_fuzz test/fuzz/corpus/http_auth \
+            -max_total_time=30 -timeout=5 -rss_limit_mb=2560 -malloc_limit_mb=512 \
+            -artifact_prefix=./crash-http-auth-
 
   # ---- ASan+UBSan 单测（string_view 越界、空指针 UB 在这层暴露） ----
   asan-unit:

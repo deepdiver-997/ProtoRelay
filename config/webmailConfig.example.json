@@ -2,7 +2,7 @@
   "config_version": 2,
   "protocol": "webmail",
   "transport": {
-    "address": "0.0.0.0",
+    "address": "127.0.0.1",
     "maxConnections": 10000,
     "io_thread_count": 2,
     "worker_thread_count": 2,
@@ -16,9 +16,11 @@
       "port": 8081
     }
   ],
-  "resources_file": "webmailConfig.resources.example.json",
+  "resources_file": "webmailConfig.resources_local.json",
   "perf_mode": true,
   "webmail": {
-    "webmail_node_id": 1
+    "webmail_node_id": 1,
+    "secure_cookie": true,
+    "auth_origin": "https://mail.scut.email"
   }
 }

@@ -10,9 +10,9 @@
 namespace mail_system::webmail::api {
 
 void send_message(const pr::http::HttpRequest& req, SessionStore& sessions,
-                  ISmtpSubmitter& submitter, const Complete& complete) {
+                  ISmtpSubmitter& submitter, bool secure_cookie, const Complete& complete) {
     const auto token = SessionStore::token_from_request(req);
-    sessions.lookup_async(token, [req, &sessions, &submitter, complete, token](SessionStore::LookupResult session) {
+    sessions.lookup_async(token, [req, &sessions, &submitter, complete, token, secure_cookie](SessionStore::LookupResult session) {
         if (session.server_error) { complete(error_response(503, "session store unavailable")); return; }
         if (!session.found) { complete(error_response(401, "login required for submission")); return; }
         const auto& user = session.user;
@@ -67,15 +67,15 @@ void send_message(const pr::http::HttpRequest& req, SessionStore& sessions,
         submission.subject = message.subject;
         submission.message_id = message_id;
         submitter.submit_async(std::move(submission),
-            [&sessions, token, message_id, complete](SubmitResult result) {
+            [&sessions, token, message_id, complete, secure_cookie](SubmitResult result) {
                 if (result.status == SubmitStatus::Accepted) {
                     // 默认 direct 后端已确认持久化；可注入适配器决定接受边界。
                     complete(json_response(202, {{"status", "accepted"}, {"message_id", message_id}})); return;
                 }
                 if (result.status == SubmitStatus::AuthFailed) {
-                    sessions.erase_async(token, [complete](bool ok) {
+                    sessions.erase_async(token, [complete, secure_cookie](bool ok) {
                         complete(error_response(ok ? 401 : 503, ok ? "please log in again" : "session store unavailable",
-                                                ok ? SessionStore::clear_cookie_header() : ""));
+                                                ok ? SessionStore::clear_cookie_header(secure_cookie) : ""));
                     }); return;
                 }
                 const bool unknown = result.status == SubmitStatus::OutcomeUnknown;

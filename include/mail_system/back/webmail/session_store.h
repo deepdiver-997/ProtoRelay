@@ -100,17 +100,13 @@ public:
     size_t size() const { std::lock_guard lock(memory_mutex_); return cache_.size(); }
 
     // ── cookie 帮助 ─────────────────────────────────────────────
-    // 登录成功：HttpOnly + SameSite=Lax（kickoff 设计决策 6）。
-    std::string issue_cookie_header(const std::string& token) const {
-        return std::string("Set-Cookie: ") + kCookieName + "=" + token +
-               "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" +
-               std::to_string(ttl_.count()) + "\r\n";
+    std::string issue_cookie_header(const std::string& token, bool secure) const {
+        return cookie_header(token, ttl_.count(), secure);
     }
 
     // 注销：Max-Age=0 让浏览器立刻删 cookie。
-    static std::string clear_cookie_header() {
-        return std::string("Set-Cookie: ") + kCookieName +
-               "=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0\r\n";
+    static std::string clear_cookie_header(bool secure) {
+        return cookie_header({}, 0, secure);
     }
 
     // 从请求 Cookie 头里取会话 token；无 cookie / 无本会话名返回空串。
@@ -135,6 +131,12 @@ public:
     }
 
 private:
+    static std::string cookie_header(const std::string& token, std::chrono::seconds::rep max_age, bool secure) {
+        return std::string("Set-Cookie: ") + kCookieName + "=" + token +
+               "; Path=/; HttpOnly; SameSite=Lax; Max-Age=" + std::to_string(max_age) +
+               (secure ? "; Secure\r\n" : "\r\n");
+    }
+
     struct Entry {
         WebSessionInfo user;
         SessionPasswordPtr password;

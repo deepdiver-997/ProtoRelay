@@ -127,6 +127,10 @@ bool TypedMailServerBase<C>::reload_config_locked(const std::string& filename) {
         } else if constexpr (std::is_same_v<C, WebmailConfig>) {
             if (current->webmail_node_id != replacement.webmail_node_id)
                 return reload_rejected("webmail_node_id");
+            if (current->secure_cookie != replacement.secure_cookie)
+                return reload_rejected("webmail.secure_cookie");
+            if (current->auth_origin != replacement.auth_origin)
+                return reload_rejected("webmail.auth_origin");
             if (current->use_database &&
                 (!same_submission_resources(*current, replacement) ||
                  current->external_delivery_enabled != replacement.external_delivery_enabled ||
