@@ -103,6 +103,15 @@ DB schema 和 outbox 状态，再进入替换步骤。
 
 ## 本地容器构建
 
+> **2026-12-28 用户决定：以后发布一律走本节容器路线。**
+> `deploy.sh` 的主机交叉编译（cross-x64）已弃用：Homebrew `openssl@4`（`/opt/homebrew/opt/openssl`）
+> 与 sysroot boost 的 SSL 实现头不兼容（`ASN1_STRING` incomplete type，asio 翻译单元全挂），
+> build.sh 的 Homebrew 屏蔽只覆盖 spdlog/fmt，不管 openssl。
+> 当天事故实战补充：容器若继承 Docker Desktop 的全局代理配置（已失效的 127.0.0.1:7897），
+> `docker exec` 需显式 `-e http_proxy=http://host.docker.internal:<本机代理端口>`
+> 覆盖后再 apt；`smtps.finish_data_end_after_commit` 是静态成员，取 worker 池要
+> 经 `session->get_server()->m_workerThreadPool`（76118d5）。
+
 持久容器 `relay-build` 基于 `ubuntu:22.04`、`--platform linux/amd64`，源码挂载 `/src:ro`，
 成品目录可挂载 `/out`，构建目录在容器 `/build`。首次准备可用：
 
