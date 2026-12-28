@@ -50,9 +50,12 @@ if(NOT BUILD_OBJECT_ONLY AND BUILD_TESTS)
     # 测试直接 include traditional_imaps_fsm.tpp，模板在本 TU 实例化；模板体里
     # 的 build_mail_body_key 定义在 protorelay_mail_storage，必须显式链接
     # （COMMON_SRCS 路径的目标自带该 .cpp，不走那条路的目标要补这条依赖）。
+    # WORKER_SRCS：backfill 用例使用 WorkerThreadPool；STD 后端下其 stop()
+    # 定义在 .cpp，精简链接目标必须自带（BOOST 后端头文件内联会掩盖这点）。
     pr_add_unit_test(mime_parser_test
         SRCS test/unit/mime_parser_test.cpp
              src/mail_system/back/mailServer/fsm/imaps/imap_utils.cpp
+             ${WORKER_SRCS}
         LIBS protorelay_mail_storage)
 
     pr_add_unit_test(mail_body_writer_test SRCS test/unit/mail_body_writer_test.cpp
