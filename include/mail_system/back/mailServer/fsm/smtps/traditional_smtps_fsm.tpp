@@ -824,6 +824,7 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_commit(
 
     // Reuse the provider's complete RFC 5322 view for MIME preparse and DKIM.
     // Local providers mmap; remote providers reconstruct/download just once.
+    const auto worker = session->get_server()->m_workerThreadPool; // static 上下文：经 server 取池
     const bool has_body = smtp_session->get_mail() && !smtp_session->get_mail()->body_path.empty();
     const std::string body_key = has_body ? smtp_session->get_mail()->body_path : std::string{};
     const auto provider = smtp_session->body_provider_;
@@ -869,7 +870,7 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_commit(
                 } else if (!fec &&
                            local_sz > static_cast<std::uintmax_t>(cfg->inbound_mime_parse_limit_bytes)) {
                     // 超阈值大邮件：worker 池后台扫结构回填 sidecar，不占 ACK 路径
-                    schedule_mime_sidecar_backfill(m_workerThreadPool, provider, body_key,
+                    schedule_mime_sidecar_backfill(worker, provider, body_key,
                         static_cast<std::uint64_t>(local_sz), cfg->inbound_mime_backfill_limit_bytes);
                 }
             }
@@ -884,7 +885,7 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_commit(
 
     provider->async_open_read(body_key,
         [session, transition, cfg, fail_read, requires_provider, preparse, verify_dkim, trace,
-         worker = m_workerThreadPool, provider, body_key](
+         worker, provider, body_key](
             std::unique_ptr<pr::IReadStream> stream, const storage::IoError& read_err) {
             if (trace) trace->mark(diagnostics::SmtpStage::read_end);
             try {
