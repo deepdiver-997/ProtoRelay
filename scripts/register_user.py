@@ -123,7 +123,7 @@ def main():
         print(f"  用户ID:  {user_id}")
         print(f"  bcrypt:  {hashed[:7]}...")
         if mailbox_count > 0:
-            print(f"  (触发器已自动创建 {mailbox_count} 个默认邮箱: 收件箱/发件箱/垃圾箱/已删除/草稿箱)")
+            print(f"  (触发器已自动创建 {mailbox_count} 个默认邮箱: 收件箱/已发送/垃圾箱/已删除/草稿箱)")
         else:
             print("  (注意: 触发器未自动创建默认邮箱，请检查数据库)")
 

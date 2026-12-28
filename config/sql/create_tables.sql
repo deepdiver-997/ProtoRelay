@@ -281,9 +281,9 @@ BEGIN
     INSERT INTO mailboxes (user_id, name, is_system, box_type) 
     VALUES (p_user_id, '收件箱', TRUE, 1);
     
-    -- 创建发件箱
+    -- 创建已发送（box_type=2 是权威判据；名字用"已发送"以匹配客户端惯例）
     INSERT INTO mailboxes (user_id, name, is_system, box_type) 
-    VALUES (p_user_id, '发件箱', TRUE, 2);
+    VALUES (p_user_id, '已发送', TRUE, 2);
     
     -- 创建垃圾箱
     INSERT INTO mailboxes (user_id, name, is_system, box_type) 
