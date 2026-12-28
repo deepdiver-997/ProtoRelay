@@ -39,7 +39,7 @@ void TraditionalPop3Fsm<ConnectionType>::send_line(
     if (!session) return;
     std::string out = line;
     if (out.empty() || (out.back() != '\n')) out += "\r\n";
-    session->trace_append_outbound(out);
+    // do_async_write 已负责 outbound trace；此处再记会双倍输出（同 fsm_engine）
     session->do_async_write(out);
 }
 

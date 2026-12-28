@@ -1034,6 +1034,10 @@ void TraditionalImapsFsm<ConnectionType>::fetch_complete_mail_with_body(
         size_t hdr_end = body_content.find("\r\n\r\n");
         if (hdr_end != std::string::npos)
             headers = body_content.substr(0, hdr_end + 2);
+        else if (size_t lf_end = body_content.find("\n\n"); lf_end != std::string::npos)
+            // 裸 LF 行尾的历史邮件：与 mime_part_header_block 同口径回退，
+            // 否则整封正文被当 HEADER literal 发出（MailMaster 等客户端超时断连）
+            headers = body_content.substr(0, lf_end + 1);
 
         std::string label = "BODY[HEADER]";
         if (c.has_header_fields && !c.header_fields_filter.empty()) {
