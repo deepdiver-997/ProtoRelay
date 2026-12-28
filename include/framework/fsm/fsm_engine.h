@@ -448,10 +448,11 @@ private:
     void write_reply(const SessionPtr& session, const std::string& text) {
         if (!session || session->is_closed() || text.empty()) return;
         // Same wire shape as the protocols' send_line helpers: complete the
-        // line ending and record the outbound trace before queueing.
+        // line ending, then queue. Outbound trace is recorded inside
+        // do_async_write; tracing here too would double every response line
+        // in connection traces (e.g. "LOGIN OK" appearing twice).
         std::string out = text;
         if (out.empty() || out.back() != '\n') out += "\r\n";
-        session->trace_append_outbound(out);
         session->do_async_write(out, nullptr);
     }
 

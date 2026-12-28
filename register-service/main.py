@@ -166,7 +166,7 @@ def register(req: RegisterRequest, request: Request):
         cur.execute("SELECT COUNT(*) AS cnt FROM mailboxes WHERE user_id = %s", (user_id,))
         if cur.fetchone()["cnt"] == 0:
             # Manual fallback
-            for box_name in ["收件箱", "发件箱", "垃圾箱", "草稿箱", "已删除"]:
+            for box_name in ["收件箱", "已发送", "垃圾箱", "草稿箱", "已删除"]:
                 cur.execute(
                     "INSERT INTO mailboxes (user_id, name) VALUES (%s, %s)",
                     (user_id, box_name))

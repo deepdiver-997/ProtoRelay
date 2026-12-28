@@ -19,6 +19,7 @@
 #include <nlohmann/json.hpp>
 
 #include "framework/storage/mapped_file.h"
+#include "framework/thread_pool/worker_thread_pool.h"
 #include "mail_system/back/entities/mail.h"
 #include "mail_system/back/common/mime_parser.h"
 #include "mail_system/back/mailServer/fsm/imaps/traditional_imaps_fsm.h"
@@ -977,6 +978,49 @@ static void test_mmap_empty_file() {
     expect_true(!err2.empty(), "failed map fills error string");
 }
 
+// ===== SMTP 超阈值大邮件的 sidecar 异步回填（schedule_mime_sidecar_backfill）=====
+static void test_backfill_writes_sidecar() {
+    // 内容用现成 multipart 样例；"超阈值"由调用方传入的 size/limit 决定，无需真 8MB
+    const std::string path = write_temp_body("backfill.eml", kMultipartRaw);
+    expect_true(!std::filesystem::exists(path + ".mime"), "no sidecar before backfill");
+
+    auto pool = std::make_shared<WorkerThreadPool>(1);
+    pool->start();
+    schedule_mime_sidecar_backfill(pool, nullptr, path, kMultipartRaw.size(), 64ull * 1024 * 1024);
+    pool->stop(true);
+
+    auto store = local_mime_metadata_store();
+    MimePart root;
+    expect_true(load_mime_tree(store, path, root) &&
+                    root.metadata_version >= kMimeMetadataVersion,
+                "backfill wrote readable sidecar");
+    expect_str(root.type, "multipart", "backfill parsed multipart root");
+}
+
+static void test_backfill_respects_guards() {
+    const std::string path = write_temp_body("backfill_guard.eml", kMultipartRaw);
+    auto pool = std::make_shared<WorkerThreadPool>(1);
+    pool->start();
+    // 超回填上限 / size=0 / 空 key / 无 pool：一律拒绝，不起任务不写文件
+    schedule_mime_sidecar_backfill(pool, nullptr, path, 100, 50);
+    schedule_mime_sidecar_backfill(pool, nullptr, path, 0, 64);
+    schedule_mime_sidecar_backfill(pool, nullptr, "", 10, 64);
+    schedule_mime_sidecar_backfill(nullptr, nullptr, path, 10, 64);
+    pool->stop(true);
+    expect_true(!std::filesystem::exists(path + ".mime"), "guarded calls did not write sidecar");
+
+    // 正常调度一次后，重复调度应命中"已有缓存"跳过，结果保持可读
+    pool = std::make_shared<WorkerThreadPool>(1);
+    pool->start();
+    schedule_mime_sidecar_backfill(pool, nullptr, path, kMultipartRaw.size(), 64ull * 1024 * 1024);
+    pool->stop(true);
+    schedule_mime_sidecar_backfill(pool, nullptr, path, kMultipartRaw.size(), 64ull * 1024 * 1024);
+    pool->stop(true);
+    auto store = local_mime_metadata_store();
+    MimePart root;
+    expect_true(load_mime_tree(store, path, root), "repeat scheduling keeps sidecar readable");
+}
+
 int main() {
     test_single_text_plain();
     test_single_html_qp_unquoted_charset();
@@ -1007,6 +1051,8 @@ int main() {
     test_mmap_parse_matches_string_parse();
     test_mmap_malformed_fallback_does_not_write();
     test_mmap_empty_file();
+    test_backfill_writes_sidecar();
+    test_backfill_respects_guards();
 
     std::filesystem::remove_all(test_support::temp_root() / "mime_parser_test");
 

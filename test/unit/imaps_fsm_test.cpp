@@ -2167,6 +2167,87 @@ TEST(fetch_rfc822_sections) {
     std::cout << "  [PASS] fetch_rfc822_sections (MIME/HEADER/1/TEXT/2 all return data)" << std::endl;
 }
 
+// 2026-12-28 事故回归：生产 tmp01 投递的 8.3MB 分卷邮件用裸 LF 行尾，
+// FETCH 快路径只找 "\r\n\r\n"，找不到就把整封正文当 BODY[HEADER] literal
+// 发出（{8512196}），MailMaster 等客户端超时断连、刷新无限循环。
+TEST(fetch_header_lf_only_fallback) {
+    auto io = std::make_shared<pr::IOThreadPool>(1); io->start();
+    auto wk = std::make_shared<pr::WorkerThreadPool>(2); wk->start();
+    auto db = std::make_shared<test::MockDbPool>();
+    db->mock_conn()->set_deferred(false);
+    namespace st = mail_system::storage;
+    std::filesystem::create_directories(test_support::temp_path("imaps_lf_test"));
+    auto storage = std::make_shared<st::LocalFileStorageProvider>(
+        test_support::temp_path("imaps_lf_test/"), test_support::temp_path("imaps_lf_test/"));
+    auto router2 = std::make_shared<router::StaticShardRouter>(
+        std::vector<std::pair<std::string, int>>{},
+        0,
+        std::vector<std::shared_ptr<DBPool>>{db},
+        std::vector<std::shared_ptr<st::IStorageProvider>>{storage});
+    ImapConfig cfg2;
+    cfg2.perf_mode = true; cfg2.apply_perf_mode();
+    cfg2.use_database = false; cfg2.system_domain = "test.local";
+    cfg2.storage.local.mail_path = test_support::temp_path("imaps_lf_test");
+    cfg2.storage.local.attachment_path = test_support::temp_path("imaps_lf_test");
+    auto server2 = std::shared_ptr<TestServer>(new TestServer(cfg2, io, wk, router2));
+    auto fsm2 = std::make_shared<TraditionalImapsFsm<MockConnection>>(io, wk, router2);
+
+    // 与事故邮件同构：全裸 LF，头体分隔是 "\n\n"
+    const std::string lf_body =
+        "From: tmp01@scut.email\n"
+        "To: Sakura@scut.email\n"
+        "Subject: doc.tar.gz 1/10\n"
+        "MIME-Version: 1.0\n"
+        "Content-Type: multipart/mixed; boundary=\"===============B==\"\n"
+        "\n"
+        "--===============B==\n"
+        "Content-Type: text/plain; charset=\"utf-8\"\n"
+        "\n"
+        "payload-line-should-not-appear-in-header\n";
+
+    const std::string body_path = test_support::temp_path("imaps_lf_test/mail_lf");
+    { std::ofstream f(body_path, std::ios::binary); f << lf_body; }
+
+    db->mock_conn()->push_sync_result(std::make_shared<test::MockDbResult>(
+        std::vector<std::map<std::string, std::string>>{{
+            {"uid", "119"}, {"id", "88"}, {"sender", "tmp01@scut.email"}, {"recipient", "Sakura@scut.email"},
+            {"subject", "doc.tar.gz 1/10"}, {"body_path", body_path},
+            {"is_starred", "0"}, {"is_deleted", "0"}, {"is_important", "0"},
+            {"status", "1"}, {"send_time", "1766654620"}}}));
+
+    auto conn_u = std::make_unique<MockConnection>();
+    auto* conn_ptr = conn_u.get();
+    auto session = std::make_shared<ImapsSession<MockConnection>>(server2.get(), std::move(conn_u), fsm2);
+    auto* c = static_cast<ImapContext*>(session->get_context());
+    c->is_authenticated = true; c->user_id = 1; c->mailbox_selected = true;
+    c->selected_mailbox_id = 1; c->current_tag = "H1";
+    session->set_current_state(static_cast<int>(ImapState::SELECTED));
+
+    session->handle_read("H1 FETCH 1 (UID FLAGS BODY.PEEK[HEADER] RFC822.SIZE INTERNALDATE BODYSTRUCTURE)\r\n");
+    session->process_read();
+    for (int waited = 0; waited < 2000 && conn_ptr->written().find(
+            "H1 OK FETCH completed") == std::string::npos; waited += 5) {
+        conn_ptr->pump_executor();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    }
+    conn_ptr->pump_executor();
+    auto w = conn_ptr->written();
+    assert(w.find("H1 OK FETCH completed") != std::string::npos);
+
+    // 修复前这里是 {<整封大小>} 且含正文行
+    auto hdr = fetch_literal_of(w, "BODY[HEADER]");
+    assert(hdr.find("Subject: doc.tar.gz 1/10") != std::string::npos);
+    assert(hdr.find("payload-line-should-not-appear-in-header") == std::string::npos);
+    assert(hdr.size() < lf_body.size());
+    // BODYSTRUCTURE 兜底解析（无 sidecar）仍要给出结构
+    assert(w.find("BODYSTRUCTURE") != std::string::npos);
+
+    std::filesystem::remove_all(test_support::temp_path("imaps_lf_test"));
+    io->stop(); wk->stop();
+    finish_session(session);
+    std::cout << "  [PASS] fetch_header_lf_only_fallback (bare-LF header split)" << std::endl;
+}
+
 static void test_search_body_without_provider() {
     namespace fs = std::filesystem;
     test_support::TestTempRoot root;
@@ -2974,6 +3055,7 @@ int main() {
 
         // ── 2026-10-21 四缺陷回归 ──
         test_fetch_rfc822_sections(fx);
+        test_fetch_header_lf_only_fallback(fx);
         test_search_header_criteria(fx);
         test_search_missing_layout_returns_no_and_resumes(fx);
         test_append_metadata_body_path(fx);
