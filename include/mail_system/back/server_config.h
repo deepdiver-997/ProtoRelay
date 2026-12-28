@@ -566,6 +566,9 @@ struct SmtpConfig : MailConfig, SubmissionConfig {
     std::string helo_hostname;
     InboundAckMode inbound_ack_mode = InboundAckMode::AFTER_PERSIST;
     size_t inbound_mime_parse_limit_bytes = 1024 * 1024;
+    // 超过同步预解析阈值的大邮件，投递确认后由 worker 池异步扫结构回填 sidecar；
+    // 再超过本上限的极端邮件放弃回填（IMAP 端 ensure_mime_tree 仍兜底）。
+    size_t inbound_mime_backfill_limit_bytes = 64ull * 1024 * 1024;
     bool reject_unauthenticated_local_sender = true;
     bool enforce_authenticated_from_match = true;
     std::vector<std::string> trusted_relay_networks;
@@ -630,7 +633,8 @@ private:
         const auto& json = env.section;
         const std::string path = "smtp";
         fields(json, path, {"inbound_ack_mode", "inbound_spool", "storage_writer", "dnsbl_enabled", "helo_hostname",
-                            "inbound_mime_parse_limit_bytes", "reject_unauthenticated_local_sender",
+                            "inbound_mime_parse_limit_bytes", "inbound_mime_backfill_limit_bytes",
+                            "reject_unauthenticated_local_sender",
                             "enforce_authenticated_from_match", "trusted_relay_networks", "inbound_auth_policy",
                             "inbound_spf_mode", "inbound_dkim_mode", "inbound_dmarc_mode",
                             "outbound", "external_delivery_enabled", "smtp_daily_send_limit",
@@ -663,6 +667,7 @@ private:
         MAIL_READ_SMTP(dnsbl_enabled);
         MAIL_READ_SMTP(helo_hostname);
         MAIL_READ_SMTP(inbound_mime_parse_limit_bytes);
+        MAIL_READ_SMTP(inbound_mime_backfill_limit_bytes);
         MAIL_READ_SMTP(reject_unauthenticated_local_sender);
         MAIL_READ_SMTP(enforce_authenticated_from_match);
         MAIL_READ_SMTP(trusted_relay_networks);

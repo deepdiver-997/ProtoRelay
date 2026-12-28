@@ -866,6 +866,11 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_commit(
                     auto body_read = storage::MappedReadStream::open(body_key, read_err);
                     if (body_read) parse_and_save_mime_tree(session, body_read->view());
                     else LOG_FILE_IO_ERROR("Failed to open mail body for MIME parse: {}", read_err.message);
+                } else if (!fec &&
+                           local_sz > static_cast<std::uintmax_t>(cfg->inbound_mime_parse_limit_bytes)) {
+                    // 超阈值大邮件：worker 池后台扫结构回填 sidecar，不占 ACK 路径
+                    schedule_mime_sidecar_backfill(m_workerThreadPool, provider, body_key,
+                        static_cast<std::uint64_t>(local_sz), cfg->inbound_mime_backfill_limit_bytes);
                 }
             }
         } catch (const std::exception& e) {
@@ -878,7 +883,8 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_commit(
     }
 
     provider->async_open_read(body_key,
-        [session, transition, cfg, fail_read, requires_provider, preparse, verify_dkim, trace](
+        [session, transition, cfg, fail_read, requires_provider, preparse, verify_dkim, trace,
+         worker = m_workerThreadPool, provider, body_key](
             std::unique_ptr<pr::IReadStream> stream, const storage::IoError& read_err) {
             if (trace) trace->mark(diagnostics::SmtpStage::read_end);
             try {
@@ -892,6 +898,11 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_commit(
                 if (preparse && stream && !stream->empty() &&
                     static_cast<std::uint64_t>(cfg->inbound_mime_parse_limit_bytes) >= stream->size()) {
                     parse_and_save_mime_tree(session, stream->view());
+                } else if (preparse && stream && !stream->empty() &&
+                           stream->size() > static_cast<std::uint64_t>(cfg->inbound_mime_parse_limit_bytes)) {
+                    // 超阈值大邮件：worker 池后台扫结构回填 sidecar，不占 ACK 路径
+                    schedule_mime_sidecar_backfill(worker, provider, body_key, stream->size(),
+                                                   cfg->inbound_mime_backfill_limit_bytes);
                 }
             } catch (const std::exception& e) {
                 fail_read(e.what());
