@@ -418,15 +418,17 @@ bool SmtpsServer::should_reject_connection(std::string& reason, const std::strin
                 const int rc = getaddrinfo(query.c_str(), nullptr, &hints, &result);
                 uint64_t ttl;
                 if (rc == 0 && result) {
-                    char ip_str[INET_ADDRSTRLEN] = {};
-                    auto* sin = reinterpret_cast<struct sockaddr_in*>(result->ai_addr);
-                    inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str));
+                    // zen 可对同一 IP 返回多条 A 记录（多列入源 + 附加
+                    // 127.0.0.10/11 非列中标记，阿里内网 DNS 实测就是组合
+                    // 返回）：必须遍历整条 addrinfo 链，任一 127.0.0.2~7
+                    // 即 listed。只看第一条会把真列入的放过去。
+                    for (auto* ai = result; ai; ai = ai->ai_next) {
+                        if (ai->ai_family != AF_INET || !ai->ai_addr) continue;
+                        const auto* sin = reinterpret_cast<struct sockaddr_in*>(ai->ai_addr);
+                        const uint32_t n = ntohl(sin->sin_addr.s_addr);
+                        if (n >= 0x7F000002u && n <= 0x7F000007u) { listed = true; break; }
+                    }
                     freeaddrinfo(result);
-                    const std::string resolved = ip_str;
-                    unsigned last = 0;
-                    listed = (resolved.compare(0, 8, "127.0.0.") == 0 &&
-                              sscanf(resolved.c_str(), "%*u.%*u.%*u.%u", &last) == 1 &&
-                              last >= 2 && last <= 7);
                     ttl = listed ? 900 : 7200;
                 } else {
                     listed = false;
