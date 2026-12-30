@@ -164,7 +164,7 @@ SmtpsServer::SmtpsServer(const SmtpConfig& config,
         };
         m_inboundSpoolBodyBudget = std::make_shared<persist_storage::InboundSpoolBodyBudget>(body_root, journal);
         m_inboundSpool = std::make_shared<persist_storage::InboundDurableSpool>(journal, profile.journal_uuid,
-            name_space, m_domain, mail_system::repository::make_sql_persistence_repository(m_shardRouter, false, std::move(identity)),
+            name_space, typed_config_snapshot()->all_local_domains(), mail_system::repository::make_sql_persistence_repository(m_shardRouter, false, std::move(identity)),
             std::move(verify_body), persist_storage::DurablePublishQueueOptions{}, persist_storage::DurablePublishIo{},
             std::move(remove_deduplicated));
     }
@@ -193,7 +193,7 @@ SmtpsServer::SmtpsServer(const SmtpConfig& config,
         if (!m_persistentQueue) {
             m_persistentQueue = std::make_shared<persist_storage::PersistentQueue>(
                 m_shardRouter, m_workerThreadPool, std::move(repository), experiment.inline_finalizer);
-            m_persistentQueue->set_local_domain(m_domain);
+            m_persistentQueue->set_local_domains(cfg->all_local_domains());
             persist_storage::PersistentQueuePressureConfig pressure_config;
             pressure_config.max_inflight_mails = cfg->persist_max_inflight_mails;
             pressure_config.min_available_memory_mb = cfg->persist_min_available_memory_mb;
@@ -371,17 +371,33 @@ std::shared_ptr<SmtpsSession<pr::SslConnection>> SmtpsServer::make_ssl_session(
     return session;
 }
 
+namespace {
+uint64_t dnsbl_now() {
+    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::seconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count());
+}
+// zen 对列入 IP 返回 127.0.0.2~7（多列入源组合，阿里内网 DNS 实测还会附带
+// 127.0.0.10/11）。回调拿到的 addrs 里任一落在 2~7 即 listed；127.0.100.x
+// （限流）、127.255.255.x（查询错误）一律不算，否则 resolver 一限流就全网误杀。
+bool dnsbl_listed(const std::vector<std::string>& addrs) {
+    for (const auto& a : addrs) {
+        const std::string p = "127.0.0.";
+        if (a.compare(0, p.size(), p) != 0) continue;
+        const int last = atoi(a.c_str() + p.size());
+        if (last >= 2 && last <= 7) return true;
+    }
+    return false;
+}
+} // namespace
+
 bool SmtpsServer::should_reject_connection(std::string& reason, const std::string& client_ip) const {
     auto cfg = typed_config_snapshot();
+    auto state = m_dnsblState;  // shared_ptr：回调捕获它，server 析构后仍安全
 
-    // DNSBL 反垃圾检查（zen.spamhaus.org）。2026-12-30 加固：
-    //   - 结果缓存（accept 在 io 线程同步 getaddrinfo，无缓存时每个新连接
-    //     都付一次 DNS 往返，且扫描器反复换连接会持续打）
-    //   - 返回码正确分类：仅 127.0.0.2~7 算 listed；127.0.0.10/11、
-    //     127.0.100.x（限流提示）、127.255.255.x（查询错误）一律放行——
-    //     旧前缀判断把 127.0.0.10/11 误杀，将来 resolver 限流时会放大
-    //   - ip_whitelist + trusted_relay_networks 豁免：mx2 中继入站、
-    //     本机健康检查不能被 RBL 挡住
+    // DNSBL 反垃圾检查（zen.spamhaus.org）。io 线程只查缓存，miss 时
+    // fail-open 交 c-ares 异步回填：accept 路径绝不做同步 DNS（旧版每新
+    // 连接一次 getaddrinfo，扫描器换连接反复打会阻塞 io）。首次放行的连接
+    // 在结果回来前通常已处理完，但 spammer 高频重试会从第二次起被拦。
     if (!cfg->perf_mode && cfg->dnsbl_enabled && !client_ip.empty()) {
         pr::IpMatcher exempt;
         for (const auto& e : cfg->ip_whitelist) exempt.add(e);
@@ -396,56 +412,47 @@ bool SmtpsServer::should_reject_connection(std::string& reason, const std::strin
         }
 
         if (!reversed.empty()) {
-            const auto now = static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::seconds>(
-                    std::chrono::system_clock::now().time_since_epoch()).count());
+            const auto now = dnsbl_now();
             bool listed = false;
-            bool cached = false;
+            bool have = false;
+            bool start_lookup = false;
             {
-                std::lock_guard<std::mutex> lock(m_dnsblMutex);
-                auto it = m_dnsblCache.find(client_ip);
-                if (it != m_dnsblCache.end() && it->second.expires > now) {
+                std::lock_guard<std::mutex> lock(state->mutex);
+                auto it = state->cache.find(client_ip);
+                if (it != state->cache.end() && it->second.expires > now) {
                     listed = it->second.listed;
-                    cached = true;
+                    have = true;
+                } else if (state->inflight.size() < 4096 &&
+                           state->inflight.insert(client_ip).second) {
+                    start_lookup = true;  // 本线程负责发起，inflight 去重
                 }
             }
-            if (!cached) {
-                std::string query = reversed + ".zen.spamhaus.org";
-                struct addrinfo hints = {};
-                hints.ai_family = AF_INET;
-                hints.ai_socktype = SOCK_STREAM;
-                struct addrinfo* result = nullptr;
-                const int rc = getaddrinfo(query.c_str(), nullptr, &hints, &result);
-                uint64_t ttl;
-                if (rc == 0 && result) {
-                    // zen 可对同一 IP 返回多条 A 记录（多列入源 + 附加
-                    // 127.0.0.10/11 非列中标记，阿里内网 DNS 实测就是组合
-                    // 返回）：必须遍历整条 addrinfo 链，任一 127.0.0.2~7
-                    // 即 listed。只看第一条会把真列入的放过去。
-                    for (auto* ai = result; ai; ai = ai->ai_next) {
-                        if (ai->ai_family != AF_INET || !ai->ai_addr) continue;
-                        const auto* sin = reinterpret_cast<struct sockaddr_in*>(ai->ai_addr);
-                        const uint32_t n = ntohl(sin->sin_addr.s_addr);
-                        if (n >= 0x7F000002u && n <= 0x7F000007u) { listed = true; break; }
-                    }
-                    freeaddrinfo(result);
-                    ttl = listed ? 900 : 7200;
+            if (start_lookup) {
+                auto dns = get_dns_resolver();
+                if (!dns) {
+                    std::lock_guard<std::mutex> lock(state->mutex);
+                    state->inflight.erase(client_ip);
                 } else {
-                    listed = false;
-                    // EAI_NONAME = 正常"未列"；其他失败（DNS 故障）短存重试
-                    ttl = (rc == EAI_NONAME || rc == EAI_NODATA) ? 3600 : 300;
+                    dns->async_resolve_host(reversed + ".zen.spamhaus.org",
+                        [state, client_ip](std::vector<std::string> addrs) {
+                            const bool l = dnsbl_listed(addrs);
+                            const auto now2 = dnsbl_now();
+                            std::lock_guard<std::mutex> lock2(state->mutex);
+                            state->inflight.erase(client_ip);
+                            // addrs 空：NXDOMAIN（干净）或 DNS 故障，二者不可
+                            // 区分，统一 1h 后重查；非空未列入 2h；列入 15min。
+                            const uint64_t ttl = l ? 900 : 3600;
+                            if (state->cache.size() > 4096) {
+                                for (auto it = state->cache.begin(); it != state->cache.end();)
+                                    it = (it->second.expires <= now2) ? state->cache.erase(it)
+                                                                       : std::next(it);
+                                if (state->cache.size() > 4096) state->cache.clear();
+                            }
+                            state->cache[client_ip] = SmtpsServer::DnsblEntry{l, now2 + ttl};
+                        });
                 }
-                std::lock_guard<std::mutex> lock(m_dnsblMutex);
-                if (m_dnsblCache.size() > 4096) {
-                    for (auto it = m_dnsblCache.begin(); it != m_dnsblCache.end();) {
-                        if (it->second.expires <= now) it = m_dnsblCache.erase(it);
-                        else ++it;
-                    }
-                    if (m_dnsblCache.size() > 4096) m_dnsblCache.clear();  // 兜底
-                }
-                m_dnsblCache[client_ip] = DnsblEntry{listed, now + ttl};
             }
-            if (listed) {
+            if (have && listed) {
                 reason = "DNSBL listed: " + reversed + ".zen.spamhaus.org";
                 return true;
             }

@@ -185,7 +185,7 @@ struct Fixture {
     std::shared_ptr<router::StaticShardRouter> router = router_for({pool});
     std::shared_ptr<IPersistenceRepository> repository = make_sql_persistence_repository(router);
     std::shared_ptr<::mail> mail = message();
-    PersistenceRequest request{mail, {"local.test", 13, {}, 0}};
+    PersistenceRequest request{mail, {{"local.test"}, 13, {}, 0}};
     PersistenceResult output;
     int callbacks = 0;
     void start(bool require_active_lease = true) {
@@ -200,7 +200,7 @@ struct Fixture {
 void success_snapshots_and_commit_boundary() {
     Fixture f; f.mail->attachments.push_back({}); f.mail->attachments[0].filename = "probe.bin";
     f.mail->attachments[0].filepath = "opaque/attachment"; f.start();
-    f.request.options.local_domain = "changed.test"; f.request.options.max_attempts = 99;
+    f.request.options.local_domains = {"changed.test"}; f.request.options.max_attempts = 99;
     f.metadata(); assert(f.db->last_query_sql().find("INSERT INTO attachments") == 0);
     f.db->fire_execute(true); assert(f.db->last_query_sql().find("INSERT INTO mail_outbox") == 0);
     assert(f.db->last_query_sql().find(", 0, 0, 13, NOW()") != std::string::npos);
@@ -561,7 +561,7 @@ void split_recipient_copy_verifies_lost_commit_without_rolling_back_primary() {
         recipient->db->sync_commit_ok = false;
         recipient->db->sync_commit_failure = connection_lost;
         if (found) recipient->db->push_sync_result(rows({{{"id", "51"}, {"body_path", value->body_path}}}));
-        const auto results = repository->persist_recipient_copies({value, {"local.test", 8, {}, 0}}, 0);
+        const auto results = repository->persist_recipient_copies({value, {{"local.test"}, 8, {}, 0}}, 0);
         assert(results.size() == 1 && results[0].ok == found && results[0].shard == 1);
         assert(results[0].transaction == (found ? PersistenceTransaction::committed : PersistenceTransaction::commit_uncertain));
         if (found) assert(!results[0].db_failure);
@@ -581,7 +581,7 @@ void recipient_transactions_are_independent_and_cleanup_is_typed() {
         recipient->db->throw_sync_write = failure == 5 ? 2 : 0;
         recipient->db->sync_rollback_ok = failure != 5;
         if (!recipient->db->sync_rollback_ok) recipient->db->rollback_snapshot = connection_lost;
-        const auto results = repository->persist_recipient_copies({value, {"local.test", 8, {}, 0}}, 0);
+        const auto results = repository->persist_recipient_copies({value, {{"local.test"}, 8, {}, 0}}, 0);
         assert(results.size() == 1 && results[0].ok == !failure && results[0].shard == 1);
         const char* write_stages[] = {"insert_recipient_mail", "insert_recipient_relation", "insert_recipient_mailbox"};
         if (failure >= 1 && failure <= 3) expect_db_failure(results[0].db_failure, write_stages[failure - 1], deadlock);

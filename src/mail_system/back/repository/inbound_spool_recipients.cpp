@@ -28,7 +28,7 @@ bool read_positive(const std::string& text, Integer& value) {
 } // namespace
 
 InboundSpoolRecipients resolve_inbound_spool_recipients(DBPool& db, const std::string& address,
-                                                       const std::string& local_domain) {
+                                                       const std::vector<std::string>& local_domains) {
     auto lease = db.acquire_connection();
     auto* conn = lease ? lease->operator->() : nullptr;
     if (!conn || !conn->is_connected()) return {};
@@ -41,7 +41,11 @@ InboundSpoolRecipients resolve_inbound_spool_recipients(DBPool& db, const std::s
     if (rows.empty()) return {InboundSpoolLookup::unknown, {}};
     if (rows.size() > inbound_spool_max_recipients) return {InboundSpoolLookup::too_many, {}};
 
-    const auto domain = algorithm::to_lower(local_domain);
+    const auto is_local = [&](const std::string& d) {
+        for (const auto& x : local_domains)
+            if (algorithm::to_lower(x) == d) return true;
+        return false;
+    };
     std::unordered_set<uint64_t> mailboxes;
     InboundSpoolRecipients pinned{InboundSpoolLookup::found, {}};
     pinned.targets.reserve(rows.size());
@@ -53,7 +57,7 @@ InboundSpoolRecipients resolve_inbound_spool_recipients(DBPool& db, const std::s
         InboundSpoolTarget target;
         target.address = row.at("address");
         const auto at = target.address.rfind('@');
-        if (at == std::string::npos || at == 0 || algorithm::to_lower(target.address.substr(at + 1)) != domain ||
+        if (at == std::string::npos || at == 0 || !is_local(algorithm::to_lower(target.address.substr(at + 1))) ||
             !read_positive(row.at("user_id"), target.user_id) || !read_positive(row.at("mailbox_id"), target.mailbox_id) ||
             !read_positive(row.at("uidvalidity"), target.uidvalidity) || !mailboxes.insert(target.mailbox_id).second)
             return {};

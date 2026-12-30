@@ -128,9 +128,10 @@ void transaction(MySQLConnection& conn, const std::vector<mail>& messages, unsig
     };
     try {
         if (multi) {
+            const std::vector<std::string> domains{domain};
             std::vector<sql::SmtpBatchMail> rows;
             rows.reserve(count);
-            for (unsigned i = 0; i < count; ++i) rows.push_back({messages[offset + i * step], domain});
+            for (unsigned i = 0; i < count; ++i) rows.push_back({messages[offset + i * step], domains});
             exec(conn, sql::build_insert_batch_mails(rows, &conn), "mail insert failed");
             exec(conn, sql::build_insert_batch_recipients(rows, &conn), "recipient insert failed");
             insert_inbox(sql::build_insert_batch_inboxes(rows, &conn));
@@ -138,7 +139,7 @@ void transaction(MySQLConnection& conn, const std::vector<mail>& messages, unsig
             for (unsigned i = 0; i < count; ++i) {
                 const auto& m = messages[offset + i * step];
                 exec(conn, sql::build_insert_mail(m.id, m.subject, m.body_path, m.send_time, &conn), "mail insert failed");
-                exec(conn, sql::build_insert_recipients(m, domain, &conn), "recipient insert failed");
+                exec(conn, sql::build_insert_recipients(m, std::vector<std::string>{domain}, &conn), "recipient insert failed");
                 insert_inbox(sql::build_insert_mailbox_for_recipient(m.id, m.to.front(), &conn));
             }
         }

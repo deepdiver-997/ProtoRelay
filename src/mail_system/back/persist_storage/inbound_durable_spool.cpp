@@ -383,6 +383,17 @@ template <class T> T from_number(uint64_t value) {
     return static_cast<T>(value);
 }
 
+// 地址的域 ∈ 本域集合（小写）
+bool spool_domain_in(const std::vector<std::string>& domains, std::string_view address) {
+    const auto at = address.find('@');
+    if (!at || at == std::string_view::npos) return false;
+    std::string d;
+    d.reserve(address.size() - at - 1);
+    for (auto it = address.begin() + at + 1; it != address.end(); ++it)
+        d.push_back(static_cast<char>(ascii_lower(*it)));
+    return std::find(domains.begin(), domains.end(), d) != domains.end();
+}
+
 struct RecipientSet {
     void validate_id(uint64_t id) {
         if (!db_id(id) || !recipients.insert(id).second) invalid_record();
@@ -394,9 +405,9 @@ struct RecipientSet {
         if (!addresses.insert(std::move(folded)).second) invalid_record();
     }
 
-    void validate_pins(const Identity& identity, const InboundSpoolTarget& target) {
+    void validate_pins(const std::vector<std::string>& domains, const InboundSpoolTarget& target) {
         if (!db_id(target.user_id) || !db_id(target.mailbox_id) || !target.uidvalidity ||
-            !identity.local_address(target.address) || !users.insert(target.user_id).second ||
+            !spool_domain_in(domains, target.address) || !users.insert(target.user_id).second ||
             !mailboxes.insert(target.mailbox_id).second) invalid_record();
     }
 
@@ -406,8 +417,8 @@ struct RecipientSet {
 
 bool valid_attempts(uint64_t value) { return value && value <= kMaxAttempts; }
 
-void validate_relay_recipient(const Identity& identity, std::string_view address) {
-    if (!repository::inbound_spool_queueable_recipient(address) || identity.local_address(address)) invalid_record();
+void validate_relay_recipient(const std::vector<std::string>& domains, std::string_view address) {
+    if (!repository::inbound_spool_queueable_recipient(address) || spool_domain_in(domains, address)) invalid_record();
 }
 
 void encode_pins(Encoder& out, const InboundSpoolTarget& target) {
@@ -417,7 +428,8 @@ void encode_pins(Encoder& out, const InboundSpoolTarget& target) {
 }
 
 DurablePublishRecord encode_record(const ::mail& mail, const InboundSpoolEnvelope& envelope,
-                                   const Identity& identity) {
+                                   const Identity& identity,
+                                   const std::vector<std::string>& local_domains) {
     const auto& targets = envelope.targets;
     const auto& relays = envelope.relay_recipients;
     const bool legacy_local = envelope.publication == InboundSpoolPublication::local;
@@ -470,12 +482,12 @@ DurablePublishRecord encode_record(const ::mail& mail, const InboundSpoolEnvelop
         if (!legacy_local) unique.validate_address(address);
         if (target_index < targets.size() && targets[target_index].address == address) {
             const auto& target = targets[target_index++];
-            unique.validate_pins(identity, target);
+            unique.validate_pins(local_domains, target);
             if (!legacy_local) out.number<uint32_t>(kLocalRecipient);
             encode_pins(out, target);
         } else if (!legacy_local && relay_index < relays.size() && relays[relay_index] == address) {
             ++relay_index;
-            validate_relay_recipient(identity, address);
+            validate_relay_recipient(local_domains, address);
             out.number<uint32_t>(kRelayRecipient);
         } else {
             invalid_record();
@@ -504,7 +516,8 @@ struct DecodedRecord {
     InboundSpoolEnvelope envelope;
 };
 
-DecodedRecord decode_record(const DurablePublishRecord& record, const Identity& identity) {
+DecodedRecord decode_record(const DurablePublishRecord& record, const Identity& identity,
+                           const std::vector<std::string>& local_domains) {
     // Keep v1 replay byte-exact. Do not reject a previously accepted record
     // before the repository has a chance to reconcile its immutable receipt.
     const bool legacy_local = record.metadata_version == kLocalVersion;
@@ -557,12 +570,12 @@ DecodedRecord decode_record(const DurablePublishRecord& record, const Identity& 
         case kLocalRecipient: {
             if (envelope.publication == InboundSpoolPublication::relay) invalid_record();
             InboundSpoolTarget target{address, in.number<uint64_t>(), in.number<uint64_t>(), in.number<uint32_t>()};
-            unique.validate_pins(identity, target);
+            unique.validate_pins(local_domains, target);
             envelope.targets.push_back(std::move(target));
             break;
         }
         case kRelayRecipient:
-            validate_relay_recipient(identity, address);
+            validate_relay_recipient(local_domains, address);
             envelope.relay_recipients.push_back(address);
             break;
         default:
@@ -609,10 +622,11 @@ struct InboundDurableSpool::Impl : std::enable_shared_from_this<Impl> {
         bool confirmed = false;
     };
 
-    Impl(const std::filesystem::path& root, Identity identity,
+    Impl(const std::filesystem::path& root, Identity identity, std::vector<std::string> domains,
          std::shared_ptr<repository::IPersistenceRepository> repository, VerifyBody verify,
          DurablePublishQueueOptions options, DurablePublishIo io, RemoveDeduplicatedBody remove_deduplicated_body)
-        : identity(std::move(identity)), repository(std::move(repository)), verify(std::move(verify)), options(options),
+        : identity(std::move(identity)), local_domains(std::move(domains)), repository(std::move(repository)),
+          verify(std::move(verify)), options(options),
           remove_deduplicated_body(std::move(remove_deduplicated_body)) {
         if (!this->repository || !this->verify) throw std::invalid_argument("inbound spool requires repository and body verifier");
         queue = open_queue(root, this->identity, options, std::move(io));
@@ -627,7 +641,7 @@ struct InboundDurableSpool::Impl : std::enable_shared_from_this<Impl> {
             if (records.size() != page.size()) invalid_record();
             for (const auto& entry : records) {
                 if (entry.sequence != ++through) invalid_record();
-                (void)decode_record(entry.record, this->identity);
+                (void)decode_record(entry.record, this->identity, this->local_domains);
             }
         }
         queue->reclaim_published_segments();
@@ -716,7 +730,7 @@ struct InboundDurableSpool::Impl : std::enable_shared_from_this<Impl> {
             // Only retain a bounded encoding, never the producer's body, MIME
             // tree, credentials or other incidental session allocations.
             try {
-                auto record = encode_record(*message, envelope, identity);
+                auto record = encode_record(*message, envelope, identity, local_domains);
                 const auto bytes = frame_bytes(record);
                 if (!has_room(bytes)) return false;
                 // Allocate before moving the callback so allocation failure
@@ -848,9 +862,9 @@ struct InboundDurableSpool::Impl : std::enable_shared_from_this<Impl> {
     }
 
     PersistenceRequest replay_request(const DurablePublishEntry& entry) const {
-        auto decoded = decode_record(entry.record, identity);
+        auto decoded = decode_record(entry.record, identity, local_domains);
         PersistenceRequest request;
-        request.options.local_domain = identity.domain;
+        request.options.local_domains = local_domains;
         request.options.max_attempts = decoded.envelope.max_attempts;
         const auto message = decoded.message;
         request.message = std::move(decoded.message);
@@ -1042,7 +1056,26 @@ struct InboundDurableSpool::Impl : std::enable_shared_from_this<Impl> {
         }
     }
 
+    // 地址域 ∈ 本域集合（大小写不敏感）。journal identity 仍是主域，
+    // 这里判定所有本地收件域。
+    bool local_domain_match(std::string_view address) const {
+        const auto at = address.find('@');
+        if (!at || at == std::string_view::npos) return false;
+        auto rest = address.substr(at + 1);
+        for (const auto& d : local_domains) {
+            if (rest.size() != d.size()) continue;
+            size_t i = 0;
+            for (; i < rest.size(); ++i)
+                if (ascii_lower(rest[i]) != d[i]) break;
+            if (i == rest.size()) return true;
+        }
+        return false;
+    }
+
     const Identity identity;
+    // 收件域集合（小写）：journal 身份仍是主域单值（磁盘格式不动），
+    // 集合只参与运行时本地/外部判定。声明在 identity 之后，构造列表同序。
+    const std::vector<std::string> local_domains;
     const std::shared_ptr<repository::IPersistenceRepository> repository;
     const VerifyBody verify;
     const DurablePublishQueueOptions options;
@@ -1064,11 +1097,14 @@ struct InboundDurableSpool::Impl : std::enable_shared_from_this<Impl> {
 };
 
 InboundDurableSpool::InboundDurableSpool(std::filesystem::path root, std::string journal_uuid,
-                                         std::string storage_namespace, std::string local_domain,
+                                         std::string storage_namespace, std::vector<std::string> local_domains,
                                          std::shared_ptr<repository::IPersistenceRepository> repository,
                                          VerifyBody verify_body, DurablePublishQueueOptions options, DurablePublishIo io,
                                          RemoveDeduplicatedBody remove_deduplicated_body)
-    : impl_(std::make_shared<Impl>(root, Identity(std::move(journal_uuid), std::move(storage_namespace), std::move(local_domain)),
+    : impl_(std::make_shared<Impl>(root,
+                                   Identity(std::move(journal_uuid), std::move(storage_namespace),
+                                            local_domains.empty() ? std::string{} : local_domains.front()),
+                                   std::move(local_domains),
                                    std::move(repository), std::move(verify_body), options, std::move(io),
                                    std::move(remove_deduplicated_body))) {
     impl_->start();

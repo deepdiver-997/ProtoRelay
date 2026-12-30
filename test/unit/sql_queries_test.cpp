@@ -26,6 +26,12 @@ void check_contains(const char* name, const std::string& sql, const std::string&
               << "' not found in:\n  " << sql << '\n';
 }
 
+void check_eq(const char* name, const std::string& got, const std::string& want) {
+    if (got == want) return;
+    ++g_failures;
+    std::cerr << "FAIL: " << name << " — got '" << got << "' want '" << want << "'\n";
+}
+
 // ---- Mail persistence ----
 
 void test_build_insert_mail() {
@@ -46,7 +52,7 @@ void test_build_insert_recipients() {
     m.ids = {200ULL, 201ULL};
     m.source_message_id = "<msg123@example.com>";
 
-    std::string sql = mail_system::db::sql::build_insert_recipients(m, "example.com", nullptr);
+    std::string sql = mail_system::db::sql::build_insert_recipients(m, {"example.com"}, nullptr);
     check_contains("insert_rcpt_has_table", sql, "INSERT INTO mail_recipients");
     check_contains("insert_rcpt_has_mail_id", sql, "100");
     check_contains("insert_rcpt_has_sender", sql, "'alice@example.com'");
@@ -56,6 +62,24 @@ void test_build_insert_recipients() {
     check_contains("insert_rcpt_local_status", sql, ", 1, '");
     check_contains("insert_rcpt_external_status", sql, ", 2, '");
     check_contains("insert_rcpt_has_msgid", sql, "'<msg123@example.com>'");
+
+    // 多域集合（2026-12-30 local_domains）：副域 status=1，集合外仍 2；大小写归一
+    mail m2;
+    m2.id = 101ULL;
+    m2.from = "a@example.com";
+    m2.to = {"b@u.example.com", "c@EXAMPLE.COM", "d@other.test"};
+    m2.ids = {300ULL, 301ULL, 302ULL};
+    m2.source_message_id = "";
+    const std::string multi = mail_system::db::sql::build_insert_recipients(
+        m2, {"example.com", "u.example.com"}, nullptr);
+    const auto status_of = [&](const char* addr) {
+        auto pos = multi.find(addr);
+        auto comma = multi.find(',', pos);
+        return multi.substr(comma + 2, 1);
+    };
+    check_eq("insert_rcpt_subdomain_status_local", status_of("'b@u.example.com'"), std::string("1"));
+    check_eq("insert_rcpt_case_fold_status_local", status_of("'c@EXAMPLE.COM'"), std::string("1"));
+    check_eq("insert_rcpt_outside_status_external", status_of("'d@other.test'"), std::string("2"));
 }
 
 void test_build_insert_recipient_single() {

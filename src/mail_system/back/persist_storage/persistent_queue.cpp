@@ -59,16 +59,23 @@ struct InlineFinalizeGate {
     std::optional<repository::PersistenceResult> result;
 };
 
-bool is_simple_local_mail(const mail& m, const std::string& domain, router::IShardRouter* router) {
+bool is_simple_local_mail(const mail& m, const std::vector<std::string>& domains, router::IShardRouter* router) {
     if (!router || router->shard_count() != 1 || !m.id || m.to.size() != 1 || m.ids.size() != 1 || !m.ids.front() ||
         m.body_path.empty() || storage::is_versioned_mail_body_key(m.body_path) ||
         m.body_path.find("://") != std::string::npos || m.body_path.rfind("/dev/null/", 0) == 0 ||
-        !m.source_message_id.empty() || m.save_sent_copy || !m.attachments.empty() || domain.empty()) return false;
+        !m.source_message_id.empty() || m.save_sent_copy || !m.attachments.empty() || domains.empty()) return false;
     const auto& address = m.to.front();
     const auto at = address.find('@');
-    if (at == std::string::npos || at == 0 || address.find('@', at + 1) != std::string::npos ||
-        !std::equal(address.begin() + at + 1, address.end(), domain.begin(), domain.end(),
-                    [](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); })) return false;
+    if (at == std::string::npos || at == 0 || address.find('@', at + 1) != std::string::npos) return false;
+    std::string rcpt_domain;
+    for (auto it = address.begin() + at + 1; it != address.end(); ++it)
+        rcpt_domain.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*it))));
+    bool local = false;
+    for (const auto& d : domains) {
+        if (std::equal(rcpt_domain.begin(), rcpt_domain.end(), d.begin(), d.end(),
+                       [](unsigned char a, unsigned char b) { return a == std::tolower(b); })) { local = true; break; }
+    }
+    if (!local) return false;
     return router->route(address) == 0;
 }
 
@@ -155,7 +162,7 @@ SubmitOwnedMailResult PersistentQueue::submit_owned_mail(std::unique_ptr<mail> m
         else if (storage::is_pending_local_segment_key(result.rejected_mail->body_path))
             result.error = "local segment locator is not committed";
         else if (storage::is_local_segment_key(result.rejected_mail->body_path) &&
-                 outbound::has_external_recipient(*result.rejected_mail, local_domain_))
+                 outbound::has_external_recipient(*result.rejected_mail, local_domains_))
             result.error = "experimental local segments only support local recipients";
         else if (!storage_shard && storage::is_versioned_mail_body_key(result.rejected_mail->body_path))
             result.error = "missing versioned mail body storage shard";
@@ -164,7 +171,7 @@ SubmitOwnedMailResult PersistentQueue::submit_owned_mail(std::unique_ptr<mail> m
             if (!storage::can_use_mail_body_provider(provider.get(), result.rejected_mail->body_path,
                                                      result.rejected_mail->id))
                 result.error = "invalid routed mail body source";
-            else if (outbound::has_external_recipient(*result.rejected_mail, local_domain_))
+            else if (outbound::has_external_recipient(*result.rejected_mail, local_domains_))
                 result.error = "experimental routed mail bodies only support local recipients";
         }
         if (result.error.empty()) should_reject_submission(*result.rejected_mail, result.error);
@@ -253,10 +260,10 @@ void PersistentQueue::set_outbound_server(std::shared_ptr<mail_system::outbound:
     outbound_server_ = std::move(server);
 }
 
-void PersistentQueue::set_local_domain(std::string local_domain) {
+void PersistentQueue::set_local_domains(std::vector<std::string> local_domains) {
     std::lock_guard<std::mutex> lock(submission_mutex_);
-    if (!local_domain.empty()) {
-        local_domain_ = std::move(local_domain);
+    if (!local_domains.empty()) {
+        local_domains_ = std::move(local_domains);
     }
 }
 
@@ -306,7 +313,7 @@ bool PersistentQueue::process_task() {
         if (raw->trace) raw->trace->mark(SmtpStage::dequeued);
         queued_task_count_.fetch_sub(1);
         persistence_repository = repository_; outbound_snapshot = outbound_server_;
-        options.local_domain = local_domain_; options.max_attempts = max_attempts_;
+        options.local_domains = local_domains_; options.max_attempts = max_attempts_;
         options.require_confirmed_commit = raw->require_confirmed_commit;
         allow_inline = inline_local_finalizer_ && !outbound_snapshot;
     }
@@ -387,7 +394,7 @@ bool PersistentQueue::process_task() {
                             }
                         } catch (...) { LOG_PERSISTENT_QUEUE_WARN("Post-commit recipient copies failed mail_id={}", message->id); }
                         // A committed row is not a lease: only the poller may dispatch it.
-                        if (outbound_snapshot && outbound::has_external_recipient(*message, request.options.local_domain))
+                        if (outbound_snapshot && outbound::has_external_recipient(*message, request.options.local_domains))
                             outbound_snapshot->notify_outbox_ready();
                     }
                 } catch (...) { LOG_PERSISTENT_QUEUE_WARN("Post-commit handoff failed mail_id={}", message->id); }
@@ -417,7 +424,7 @@ bool PersistentQueue::process_task() {
             std::shared_ptr<InlineFinalizeGate> gate;
             if (allow_inline) {
                 try {
-                    if (is_simple_local_mail(*message, request.options.local_domain, m_shardRouter.get()))
+                    if (is_simple_local_mail(*message, request.options.local_domains, m_shardRouter.get()))
                         gate = std::make_shared<InlineFinalizeGate>();
                 } catch (...) {} // Unproven routing uses the ordinary finalizer.
             }

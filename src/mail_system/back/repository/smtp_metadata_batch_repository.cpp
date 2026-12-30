@@ -29,16 +29,14 @@ constexpr std::size_t kPendingLimit = 128;
 constexpr std::size_t kMaxRecords = 8;
 constexpr auto kCancelled = "SMTP metadata batch cancelled before BEGIN";
 
-bool is_local(std::string_view recipient, std::string_view local_domain) {
+bool is_local(std::string_view recipient, const PersistenceOptions& options) {
     const auto at = recipient.find('@');
-    if (at == 0 || at == std::string_view::npos || local_domain.empty()) return false;
-    recipient.remove_prefix(at + 1);
-    if (recipient.size() != local_domain.size()) return false;
-    for (std::size_t i = 0; i < recipient.size(); ++i) {
-        if (std::tolower(static_cast<unsigned char>(recipient[i])) !=
-            std::tolower(static_cast<unsigned char>(local_domain[i]))) return false;
-    }
-    return true;
+    if (at == 0 || at == std::string_view::npos) return false;
+    std::string domain;
+    domain.reserve(recipient.size() - at - 1);
+    for (auto it = recipient.begin() + at + 1; it != recipient.end(); ++it)
+        domain.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*it))));
+    return options.contains_domain(domain);
 }
 
 bool eligible(const PersistenceRequest& request) {
@@ -49,7 +47,7 @@ bool eligible(const PersistenceRequest& request) {
            !m->body_path.empty() && !storage::is_versioned_mail_body_key(m->body_path) &&
            m->body_path.find("://") == std::string::npos && m->body_path.rfind("/dev/null/", 0) != 0 &&
            m->source_message_id.empty() && !m->save_sent_copy && m->attachments.empty() &&
-           is_local(m->to.front(), request.options.local_domain);
+           is_local(m->to.front(), request.options);
 }
 
 struct Pending {
@@ -303,7 +301,7 @@ private:
                 rows.reserve(group.count);
                 for (const auto& record : group) {
                     if (!record.cancelled)
-                        rows.push_back({*record.request.message, record.request.options.local_domain});
+                        rows.push_back({*record.request.message, record.request.options.local_domains});
                 }
                 if (!step("insert_mail_metadata", "Failed to insert batch mail metadata", [&] {
                         return execute(db::sql::build_insert_batch_mails(rows, &conn));
@@ -320,7 +318,7 @@ private:
                     if (!step("insert_mail_metadata", "Failed to insert batch mail metadata", [&] {
                             return execute(db::sql::build_insert_mail(m.id, m.subject, m.body_path, m.send_time, &conn));
                         }) || !step("insert_mail_recipients", "Failed to insert batch mail recipients", [&] {
-                            return execute(db::sql::build_insert_recipients(m, request.options.local_domain, &conn));
+                            return execute(db::sql::build_insert_recipients(m, request.options.local_domains, &conn));
                         }) || !step("insert_recipient_mailbox", "Failed to insert batch recipient mailbox", [&] {
                             return timed_mailbox_write({&record, 1},
                                 db::sql::build_insert_mailbox_for_recipient(m.id, m.to.front(), &conn), execute);

@@ -26,12 +26,24 @@ bool is_ipv6_literal(const std::string& address) {
     return address.find(':') != std::string::npos;
 }
 
+std::string lower_copy(std::string s) {
+    for (auto& c : s)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+    return s;
+}
+
 } // namespace
 
-bool has_external_recipient(const mail& mail_data, const std::string& local_domain) {
+bool has_external_recipient(const mail& mail_data, const std::vector<std::string>& local_domains) {
+    const auto is_local = [&](const std::string& domain) {
+        const auto want = lower_copy(domain);
+        for (const auto& d : local_domains)
+            if (lower_copy(d) == want) return true;
+        return false;
+    };
     for (const auto& recipient : mail_data.to) {
         const auto domain = extract_domain(recipient);
-        if (!domain.empty() && domain != local_domain) {
+        if (!domain.empty() && !is_local(domain)) {
             LOG_OUTBOUND_DEBUG("Recipient {} is external (domain: {})", recipient, domain);
             return true;
         }

@@ -34,7 +34,7 @@ using namespace mail_system::repository;
 
 constexpr char kUuid[] = "0123456789abcdef0123456789abcdef";
 constexpr char kNamespace[] = "isolated-test-database/source";
-constexpr char kDomain[] = "stage.example";
+const std::vector<std::string> kDomain{"stage.example"};
 constexpr char kBodyBytes[] = "fixture body data must not be journaled";
 constexpr char kAttachmentContent[] = "fixture attachment payload must not be journaled";
 constexpr auto kTimeout = 10s;

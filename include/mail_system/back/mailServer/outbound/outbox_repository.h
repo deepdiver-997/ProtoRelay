@@ -43,7 +43,7 @@ public:
 
     bool enqueue_from_mail(DBPool& db,
                            const mail& mail_data,
-                           const std::string& local_domain,
+                           const std::vector<std::string>& local_domains,
                            std::vector<std::uint64_t>* outbox_ids = nullptr);
 
     std::vector<OutboxRecord> claim_batch(DBPool& db,

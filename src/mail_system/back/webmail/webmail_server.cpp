@@ -34,7 +34,7 @@ WebmailServer::WebmailServer(const WebmailConfig& config,
         m_dnsResolver = std::make_shared<outbound::CaresDnsResolver>();
         std::static_pointer_cast<outbound::CaresDnsResolver>(m_dnsResolver)->set_metrics(get_metrics());
         persist_queue_ = std::make_shared<persist_storage::PersistentQueue>(get_shard_router(), worker_pool);
-        persist_queue_->set_local_domain(config.system_domain);
+        persist_queue_->set_local_domains(config.all_local_domains());
         persist_storage::PersistentQueuePressureConfig pressure;
         pressure.max_inflight_mails = config.persist_max_inflight_mails;
         pressure.min_available_memory_mb = config.persist_min_available_memory_mb;
@@ -50,7 +50,7 @@ WebmailServer::WebmailServer(const WebmailConfig& config,
                 if (!pool) throw std::invalid_argument("submission runtime must provide executors");
                 return pool->next_executor();
             },
-            submission::SubmissionOptions{config.system_domain, config.external_delivery_enabled,
+            submission::SubmissionOptions{config.all_local_domains(), config.external_delivery_enabled,
                                           config.smtp_daily_send_limit, config.inbound_persist_wait_timeout_ms},
             submission_node_id);
         submitter_ = std::make_shared<DirectSubmitter>(std::move(service));

@@ -76,32 +76,32 @@ int main() {
 
         // 1.1: 全 internal → false
         m.to = {"alice@scut.email", "bob@scut.email"};
-        expect_true(!outbound::has_external_recipient(m, "scut.email"),
+        expect_true(!outbound::has_external_recipient(m, {"scut.email"}),
                     "1.1: all internal recipients -> not external");
 
         // 1.2: 全 external → true
         m.to = {"alice@gmail.com", "bob@qq.com"};
-        expect_true(outbound::has_external_recipient(m, "scut.email"),
+        expect_true(outbound::has_external_recipient(m, {"scut.email"}),
                     "1.2: all external -> external");
 
         // 1.3: 混合（任一外部即 true）— 实际产品：本地用户转发给外部用户
         m.to = {"alice@scut.email", "bob@gmail.com"};
-        expect_true(outbound::has_external_recipient(m, "scut.email"),
+        expect_true(outbound::has_external_recipient(m, {"scut.email"}),
                     "1.3: mixed list with one external -> external");
 
         // 1.4: 空 to 列表 → false（不投递也不视为外部）
         m.to = {};
-        expect_true(!outbound::has_external_recipient(m, "scut.email"),
+        expect_true(!outbound::has_external_recipient(m, {"scut.email"}),
                     "1.4: empty to list -> not external");
 
         // 1.5: 非法地址（无 @）→ false（无法解析域 = 不算外部）
         m.to = {"not-an-email"};
-        expect_true(!outbound::has_external_recipient(m, "scut.email"),
+        expect_true(!outbound::has_external_recipient(m, {"scut.email"}),
                     "1.5: malformed address (no @) -> not external");
 
         // 1.6: `a@` 形式（@ 后无域）→ false
         m.to = {"a@", "b@"};
-        expect_true(!outbound::has_external_recipient(m, "scut.email"),
+        expect_true(!outbound::has_external_recipient(m, {"scut.email"}),
                     "1.6: 'a@' (empty domain after @) -> not external");
     }
 

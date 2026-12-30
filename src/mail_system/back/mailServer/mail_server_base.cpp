@@ -119,8 +119,10 @@ bool TypedMailServerBase<C>::reload_config_locked(const std::string& filename) {
             return reload_rejected("database and shard router configuration");
         if (!(replacement.storage == current->storage))
             return reload_rejected("storage configuration");
-        if (replacement.system_domain != current->system_domain || replacement.perf_mode != current->perf_mode)
-            return reload_rejected("system_domain and perf_mode");
+        if (replacement.system_domain != current->system_domain ||
+            !(replacement.local_domains == current->local_domains) ||
+            replacement.perf_mode != current->perf_mode)
+            return reload_rejected("system_domain/local_domains and perf_mode");
 
         if constexpr (std::is_same_v<C, SmtpConfig>) {
             if (!smtp_reload_is_safe(*current, replacement, *m_shardRouter)) return false;

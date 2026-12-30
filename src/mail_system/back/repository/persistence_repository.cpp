@@ -396,14 +396,21 @@ bool valid_spool_payload(const PersistenceRequest& request, std::vector<size_t>&
         has_nul(message.source_message_id) || message.subject.size() > 16 * 1024 || message.body_path.empty() ||
         message.body_path.size() > 512 || has_nul(message.body_path) || storage::is_pending_local_segment_key(message.body_path) ||
         message.send_time <= 0 || message.attachments.size() > 1024 ||
-        request.options.local_domain.empty() || request.options.local_domain.size() > 255) return false;
+        request.options.local_domains.empty() ||
+        std::any_of(request.options.local_domains.begin(), request.options.local_domains.end(),
+                    [](const auto& d) { return d.empty() || d.size() > 255; })) return false;
     if ((legacy_local && !relays.empty()) || (replay.publication == SpoolPublication::relay && !targets.empty()) ||
         (!legacy_local && message.from.find_first_of("\r\n") != std::string::npos) ||
         (!relays.empty() && (!request.options.max_attempts || request.options.max_attempts > std::numeric_limits<int>::max())))
         return false;
     std::set<uint64_t> ids, users, mailboxes;
     std::set<std::string> addresses;
-    const auto local_domain = lower(request.options.local_domain);
+    // 本域集合判定：local target 域必须命中，relay 域必须不命中
+    const auto in_local_domains = [&](const std::string& d) {
+        return std::any_of(request.options.local_domains.begin(),
+                           request.options.local_domains.end(),
+                           [&](const auto& x) { return lower(x) == d; });
+    };
     size_t relay_index = 0;
     local_positions.reserve(targets.size());
     // Walk the original envelope. Replay may validate the pinned partition but
@@ -416,12 +423,12 @@ bool valid_spool_payload(const PersistenceRequest& request, std::vector<size_t>&
         if (target_index < targets.size() && targets[target_index].address == address) {
             const auto& target = targets[target_index];
             if (address.empty() || address.size() > 255 || address.front() == '@' || has_nul(address) ||
-                domain(address) != local_domain || !spool_db_id(target.user_id) || !spool_db_id(target.mailbox_id) ||
+                !in_local_domains(domain(address)) || !spool_db_id(target.user_id) || !spool_db_id(target.mailbox_id) ||
                 !target.uidvalidity || !users.insert(target.user_id).second || !mailboxes.insert(target.mailbox_id).second)
                 return false;
             local_positions.push_back(i);
         } else if (relay_index < relays.size() && relays[relay_index] == address &&
-                   inbound_spool_queueable_recipient(address) && domain(address) != local_domain) {
+                   inbound_spool_queueable_recipient(address) && !in_local_domains(domain(address))) {
             ++relay_index;
         } else {
             return false;
@@ -769,10 +776,9 @@ struct PrimaryOperation : std::enable_shared_from_this<PrimaryOperation> {
             if (pool) self->result.source_shard = shard;
             else {
                 const auto& message = *self->request.message;
-                const auto local_domain = lower(self->request.options.local_domain);
                 const bool has_outbox = std::any_of(message.to.begin(), message.to.end(), [&](const auto& recipient) {
                     const auto recipient_domain = domain(recipient);
-                    return !recipient_domain.empty() && recipient_domain != local_domain;
+                    return !recipient_domain.empty() && !self->request.options.contains_domain(recipient_domain);
                 });
                 // A cold outbox consumer must find the body on the same shard as its row.
                 self->result.source_shard = has_outbox && self->request.body_storage_shard
@@ -820,7 +826,7 @@ struct PrimaryOperation : std::enable_shared_from_this<PrimaryOperation> {
         connection()->async_execute(sql, [self](bool ok) {
             self->guard([self, ok] {
                 if (!ok) { self->fail("Failed to insert mail metadata", "insert_mail_metadata"); return; }
-                const auto sql = db::sql::build_insert_recipients(*self->request.message, self->request.options.local_domain, self->connection());
+                const auto sql = db::sql::build_insert_recipients(*self->request.message, self->request.options.local_domains, self->connection());
                 self->connection()->async_execute(sql, [self](bool ok) {
                     self->guard([self, ok] {
                         if (!ok) self->fail("Failed to insert mail recipients", "insert_mail_recipients");
@@ -854,7 +860,7 @@ struct PrimaryOperation : std::enable_shared_from_this<PrimaryOperation> {
         while (mailbox_index < message.to.size()) {
             const auto recipient = message.to[mailbox_index++];
             const auto recipient_domain = domain(recipient);
-            if (recipient_domain.empty() || recipient_domain != lower(request.options.local_domain)) continue;
+            if (recipient_domain.empty() || !request.options.contains_domain(recipient_domain)) continue;
             // A zero-row insert is valid for a recipient owned by another shard;
             // an actual insert error must roll back the mail and its UID allocation.
             // The experiment only dispatches for a single local envelope recipient.
@@ -925,7 +931,7 @@ struct PrimaryOperation : std::enable_shared_from_this<PrimaryOperation> {
         while (outbox_index < message.to.size()) {
             const auto recipient = message.to[outbox_index++];
             const auto recipient_domain = domain(recipient);
-            if (recipient_domain.empty() || recipient_domain == lower(request.options.local_domain)) continue;
+            if (recipient_domain.empty() || request.options.contains_domain(recipient_domain)) continue;
             const bool reserved = !request.options.reserve_owner.empty() && request.options.reserve_lease_seconds > 0;
             const auto sql = reserved
                 ? db::sql::build_insert_outbox_reserved(message.id, message.from, recipient, request.options.reserve_owner, request.options.reserve_lease_seconds, connection())
@@ -1061,7 +1067,7 @@ public:
         const auto& message = *request.message;
         for (size_t i = 0; i < message.to.size(); ++i) {
             const auto& recipient = message.to[i];
-            if (domain(recipient).empty() || domain(recipient) != lower(request.options.local_domain)) continue;
+            if (domain(recipient).empty() || !request.options.contains_domain(domain(recipient))) continue;
             RecipientPersistenceResult result; result.recipient = recipient;
             std::shared_ptr<DatabaseOwner> database;
             bool transaction = false;

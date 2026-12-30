@@ -274,14 +274,14 @@ void SmtpsSession<ConnectionType>::pin_inbound_spool_recipient(
     auto server = get_server();
     auto db = server->m_shardRouter->get_db_pool(0);
     auto executor = this->get_connection().executor();
-    const auto domain = server->m_domain;
+    const auto local_domains = server->typed_config_snapshot()->all_local_domains();
     auto notify = std::make_shared<std::function<void(Lookup)>>(std::move(complete));
     try {
-        server->m_workerThreadPool->post([self, db = std::move(db), executor, domain,
+        server->m_workerThreadPool->post([self, db = std::move(db), executor, local_domains,
                                           address = std::move(address), notify] {
             repository::InboundSpoolRecipients result;
             try {
-                if (db) result = repository::resolve_inbound_spool_recipients(*db, address, domain);
+                if (db) result = repository::resolve_inbound_spool_recipients(*db, address, local_domains);
             } catch (...) {} // An exception is not an unknown user.
             executor->post([self, result = std::move(result), notify]() mutable {
                 if (self->is_closed()) return;
@@ -563,7 +563,7 @@ void SmtpsSession<ConnectionType>::transfer_mail_ownership_to_outbound() {
     // null-queue 语义相同。
     auto outbound = outbound_server_;
     if (!outbound || !this->get_mail()) return;
-    const std::string local_domain = get_server()->m_domain;
+    const auto local_domains = get_server()->typed_config_snapshot()->all_local_domains();
 
     const auto owned = this->get_mail_ptr(); // 转移所有权；域外任务持有拷贝
     if (!owned) return;
@@ -572,8 +572,11 @@ void SmtpsSession<ConnectionType>::transfer_mail_ownership_to_outbound() {
     for (const auto& recipient : owned->to) {
         const auto at = recipient.rfind('@');
         if (at == std::string::npos || at + 1 >= recipient.size()) continue;
-        const std::string domain = recipient.substr(at + 1);
-        if (domain.empty() || domain == local_domain) continue;
+        auto domain = recipient.substr(at + 1);
+        for (auto& c : domain) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+        bool local = domain.empty();
+        for (const auto& d : local_domains) if (d == domain) { local = true; break; }
+        if (local) continue;
         auto task = std::make_unique<outbound::MailDeliveryTask>();
         task->mail_id = mail_id;
         task->sender = owned->from;

@@ -434,7 +434,7 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_auth_mail_from(
             const bool trusted_relay = (!smtp->uses_inbound_spool() || smtp->inbound_spool_role() == SmtpSpoolRole::trusted_relay) &&
                 ip_in_trusted_networks(session->get_client_ip(), cfg->trusted_relay_networks);
             if (cfg->reject_unauthenticated_local_sender && !ctx->is_authenticated && !trusted_relay &&
-                AccountPolicy::envelope_sender_is_local(envelope_sender, cfg->system_domain)) {
+                AccountPolicy::envelope_sender_is_local(envelope_sender, cfg->all_local_domains())) {
                 LOG_SMTP_INFO("MAIL FROM local domain sender rejected: {} (from {})",
                               envelope_sender, session->get_client_ip());
                 engine_.reply_then_settle(session,
@@ -588,8 +588,11 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_rcpt_to_rcpt_to(
         const auto cfg = smtp->get_server()->typed_config_snapshot();
         const auto role = smtp->inbound_spool_role();
         const auto at = recipient.rfind('@');
-        const bool local = at != std::string::npos &&
-            algorithm::to_lower(recipient.substr(at + 1)) == algorithm::to_lower(cfg->system_domain);
+        const bool local = at != std::string::npos && [&] {
+            const auto d = algorithm::to_lower(recipient.substr(at + 1));
+            const auto domains = cfg->all_local_domains();
+            return std::find(domains.begin(), domains.end(), d) != domains.end();
+        }();
         const bool authorized = role == SmtpSpoolRole::authenticated_submission ? ctx->is_authenticated :
             !ctx->is_authenticated && (role != SmtpSpoolRole::trusted_relay ||
                 ip_in_trusted_networks(session->get_client_ip(), cfg->trusted_relay_networks));
@@ -633,12 +636,12 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_rcpt_to_rcpt_to(
         // 外部投递开关：external_delivery_enabled=false 时拒外部域收件人。
         // 内部投递（system_domain）不受影响；未认证 25 端口 MTA 入站本来就禁中继。
         auto cfg = static_cast<SmtpsSession<ConnectionType>*>(session.get())->get_server()->typed_config_snapshot();
+        const auto local_domains = cfg->all_local_domains();
         std::string domain;
         auto at = recipient.rfind('@');
-        if (at != std::string::npos) domain = recipient.substr(at + 1);
-        const bool is_local =
-            algorithm::to_lower(algorithm::trim(domain)) == algorithm::to_lower(cfg->system_domain);
-        if (!AccountPolicy::recipient_allowed(recipient, cfg->system_domain, cfg->external_delivery_enabled)) {
+        if (at != std::string::npos) domain = algorithm::to_lower(algorithm::trim(recipient.substr(at + 1)));
+        const bool is_local = std::find(local_domains.begin(), local_domains.end(), domain) != local_domains.end();
+        if (!AccountPolicy::recipient_allowed(recipient, local_domains, cfg->external_delivery_enabled)) {
             LOG_SMTP_INFO("RCPT external delivery disabled: {}", recipient);
             engine_.reply_then_settle(session, "550 5.7.1 External delivery disabled",
                                       SmtpsState::WAIT_RCPT_TO);
@@ -689,12 +692,16 @@ void TraditionalSmtpsFsm<ConnectionType>::handle_wait_rcpt_to_rcpt_to(
         return;
     }
 
-    // 外部域名（非本系统域名）→ 拒绝中继
-    if (algorithm::to_lower(domain) != algorithm::to_lower(cfg->system_domain)) {
-        LOG_SMTP_INFO("RCPT relay denied: {} (domain {})", recipient, domain);
-        engine_.reply_then_settle(session, "550 5.7.1 Relay access denied",
-                                  SmtpsState::WAIT_RCPT_TO);
-        return;
+    // 外部域名（非本系统域名集合）→ 拒绝中继
+    {
+        const auto d = algorithm::to_lower(domain);
+        const auto domains = cfg->all_local_domains();
+        if (std::find(domains.begin(), domains.end(), d) == domains.end()) {
+            LOG_SMTP_INFO("RCPT relay denied: {} (domain {})", recipient, domain);
+            engine_.reply_then_settle(session, "550 5.7.1 Relay access denied",
+                                      SmtpsState::WAIT_RCPT_TO);
+            return;
+        }
     }
 
     // 本地域名但无本地部分 → 语法错误
@@ -1092,12 +1099,13 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
     const std::string from_value =
         inbound::InboundVerifier::extract_from_header_value(ctx->header_buffer);
 
-    // 规则 2：未认证非受信会话，From 头域名等于本域
+    // 规则 2：未认证非受信会话，From 头域名等于本域集合
+    const auto local_domains = cfg->all_local_domains();
     const bool trusted_relay = (!smtp_session->uses_inbound_spool() ||
         smtp_session->inbound_spool_role() == SmtpSpoolRole::trusted_relay) &&
         ip_in_trusted_networks(session->get_client_ip(), cfg->trusted_relay_networks);
     if (cfg->reject_unauthenticated_local_sender && !ctx->is_authenticated && !trusted_relay &&
-        AccountPolicy::from_header_is_local(from_value, cfg->system_domain)) {
+        AccountPolicy::from_header_is_local(from_value, local_domains)) {
         LOG_SMTP_INFO("DATA_END From header local domain rejected: {} (from {})",
                       from_value, session->get_client_ip());
         reject_and_close("550 5.7.1 From header rejected: local domain requires authentication\r\n");
@@ -1109,7 +1117,7 @@ void TraditionalSmtpsFsm<ConnectionType>::finish_data_end_after_read(
         const auto from_addr = AccountPolicy::from_header_address(from_value);
         const std::string auth_user = algorithm::trim(ctx->client_username);
         if (!from_addr.empty() && !AccountPolicy::from_header_matches_account(from_value, auth_user)) {
-            if (!AccountPolicy::from_header_is_local(from_value, cfg->system_domain)) {
+            if (!AccountPolicy::from_header_is_local(from_value, local_domains)) {
                 // 非本域 From 无别名语义可言，维持精确匹配拒绝
                 LOG_SMTP_INFO("DATA_END From header mismatch: from={} auth={} (from {})",
                               from_value, auth_user, session->get_client_ip());

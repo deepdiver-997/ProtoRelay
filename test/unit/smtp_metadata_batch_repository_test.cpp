@@ -201,7 +201,7 @@ struct Fixture {
                 bool require_released_lease = true, bool throw_observer = false) {
         auto reply = std::make_shared<Reply>();
         Call call{reply, reply->promise.get_future()};
-        repo->persist_async({std::move(message), {"Local.Test", 8, {}, 0}, std::move(cancelled), std::move(trace)},
+        repo->persist_async({std::move(message), {{"Local.Test"}, 8, {}, 0}, std::move(cancelled), std::move(trace)},
             [reply, pool = pool, require_released_lease, throw_observer](PersistenceResult result) {
                 assert(reply->calls.fetch_add(1) == 0);
                 if (require_released_lease) assert(!pool->active && pool->checkouts == pool->returns);
