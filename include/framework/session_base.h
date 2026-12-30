@@ -104,6 +104,7 @@ public:
                     LOG_SESSION_ERROR("Handshake failed: {} (ec={}) client={} port={}{}",
                         error.message(), error.value(), self->get_client_ip(), lport,
                         diag.empty() ? "" : (" " + diag));
+                    self->mark_session_suspicious();   // TLS 握手失败是攻击信号
                     self->handle_error(error);
                 } else {
                     LOG_SESSION_INFO("Handshake successful.");
@@ -143,6 +144,12 @@ public:
 
     // 记录一次 AUTH 失败，返回 true 表示超过上限应关闭连接
     bool record_auth_failure_and_check();
+
+    // 攻击信号（认证失败/握手失败/协议违规）：置位后本会话若未认证收尾，
+    // 计入入侵检测 failed_count。无信号的静默断开（连接池剪枝、ESP 探测）
+    // 不再计为失败——2026-12-30 MailMaster 预连接被误 BAN 事故修复。
+    void mark_session_suspicious() { session_suspicious_ = true; }
+    bool session_suspicious() const { return session_suspicious_; }
 
     // ── 5b. 错误码 ─────────────────────────────────────────────
     void              set_error(SessionError e, const std::string& detail = "");
@@ -214,6 +221,7 @@ protected:
     // （worker 回调）保持一致，实际上严格串行。
     std::atomic<bool> close_requested_{false};
     bool session_authenticated_ = false;
+    bool session_suspicious_ = false;   // 攻击信号见 mark_session_suspicious()
     int  auth_attempt_count_ = 0;
     SessionError last_error_ = SessionError::None;
     // 入站客户端连接计数标志（见 set_tracks_connection_count 注释）：accept 路径置 true，

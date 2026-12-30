@@ -304,6 +304,35 @@ int main() {
         expect_true(!d2.is_banned("7.7.7.7"), "restored ban expires by duration");
     }
 
+    // 10. (2026-12-30) 信号语义：suspicious=false 的未认证静默断开不记 failed。
+    //     回归事故：MailMaster 一次刷新开 10 条预连接后剪枝（从未认证、无失败
+    //     信号），旧逻辑全部计为攻击 → 用户手机 CGNAT IP 被 BAN 一小时。
+    {
+        pr::IntrusionDetector d;
+        d.set_enabled(true);
+        d.set_ban_threshold(3);
+        d.set_fail_window_sec(600);
+        d.set_ban_duration_sec(3600);
+
+        for (int i = 0; i < 10; i++)
+            d.record_session("183.194.173.160", false, /*suspicious=*/false);
+        auto r = d.query("183.194.173.160");
+        expect_true(r.total_connections == 10 && r.failed_count == 0,
+                    "clean unauthenticated closes never increment failed_count");
+        expect_true(!d.is_banned("183.194.173.160"), "silent prunes never ban");
+
+        for (int i = 0; i < 3; i++)
+            d.record_session("5.6.7.8", false, /*suspicious=*/true);
+        expect_true(d.is_banned("5.6.7.8"), "attack-signal closes still ban at threshold");
+
+        for (int i = 0; i < 2; i++) d.record_session("9.9.9.9", false, false);
+        for (int i = 0; i < 3; i++) d.record_session("9.9.9.9", false, true);
+        expect_true(d.is_banned("9.9.9.9"), "attack count not diluted by clean sessions");
+
+        for (int i = 0; i < 3; i++) d.record_session("13.13.13.13", false);
+        expect_true(d.is_banned("13.13.13.13"), "legacy default arg keeps old semantics");
+    }
+
     std::filesystem::remove_all(dir);
     std::printf("  pass=%d fail=%d\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

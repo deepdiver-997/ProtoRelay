@@ -491,7 +491,9 @@ private:
     }
 
     void bump_error_budget(const SessionPtr& session) {
-        if (!session || desc_.error_policy.budget <= 0) return;
+        if (!session) return;
+        session->mark_session_suspicious();   // 协议违规是攻击信号（fsm 引擎唯一入口）
+        if (desc_.error_policy.budget <= 0) return;
         if (++session->stay_times_ < desc_.error_policy.budget) return;
         // Budget exhausted: the reply above is already queued; let it flush
         // before the socket goes away.

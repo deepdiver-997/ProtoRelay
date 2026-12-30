@@ -44,7 +44,8 @@ void SessionBase<ConnectionType>::close() {
         MetricsServer::LabelMap lbls;
         lbls["auth"] = session_authenticated_ ? "yes" : "no";
         m_server->push_metric_observe("protorelay_session_duration_seconds", lbls, elapsed);
-        m_server->record_session_end(get_client_ip(), session_authenticated_);
+        m_server->record_session_end(get_client_ip(), session_authenticated_,
+                                     session_suspicious_);
         // 仅入站计数过的会话 decrement：出站/自建会话未 increment，若也 decrement，
         // 无符号 size_t 在 0 上 fetch_sub 下溢成 SIZE_MAX(≈18E18) → maxConnections 判满拒连
         //（2026-09-11 RackNerd 中继全部拒连根因）。对称性由 accept 路径 set_tracks_connection_count(true) 保证。
@@ -417,6 +418,7 @@ void SessionBase<ConnectionType>::set_authenticated(bool v) {
 template <typename ConnectionType>
 bool SessionBase<ConnectionType>::record_auth_failure_and_check() {
     auth_attempt_count_++;
+    mark_session_suspicious();   // 认证失败是攻击信号，收尾未认证时计入 failed
     size_t max_attempts = 3;
     if (m_server) {
         auto cfg = m_server->config_snapshot();
