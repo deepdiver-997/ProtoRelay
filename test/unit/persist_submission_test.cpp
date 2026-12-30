@@ -112,7 +112,7 @@ struct Fixture {
             db ? std::vector<std::shared_ptr<DBPool>>{db} : std::vector<std::shared_ptr<DBPool>>{},
             std::vector<std::shared_ptr<storage::IStorageProvider>>{provider});
         queue = std::make_shared<PersistentQueue>(router, workers);
-        queue->set_pressure_config({8, 0, 0}); queue->set_local_domain("test.local");
+        queue->set_pressure_config({8, 0, 0}); queue->set_local_domains({"test.local"});
     }
     ~Fixture() {
         queue->shutdown(); workers->stop(); queue.reset();

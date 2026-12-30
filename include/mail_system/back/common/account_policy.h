@@ -45,7 +45,8 @@ class AccountPolicy {
     static std::string submission_sender(const std::string &authenticated, const std::string &requested) {
         return authenticated.empty() ? requested : authenticated;
     }
-    static bool recipient_allowed(const std::string &address, const std::string &domain, bool external);
+    // domains = MailConfig::all_local_domains()（已小写归一，仍防御性再归一）。
+    static bool recipient_allowed(const std::string &address, const std::vector<std::string> &domains, bool external);
 
     // ===== 本域发件人边界（防伪造，2026-10-20）=====
     // 合法本域邮件只有三种入口：认证提交（465/587）、webmail MailSubmissionService
@@ -55,13 +56,16 @@ class AccountPolicy {
 
     // 信封发件人（MAIL FROM 尖括号内内容）域名是否本域；空信封 <>（退信）恒为 false。
     // 尖括号去除与 InboundVerifier::extract_domain 同口径（兜底，正常入参不带括号）。
-    static bool envelope_sender_is_local(const std::string &sender, const std::string &system_domain) {
+    static bool envelope_sender_is_local(const std::string &sender, const std::vector<std::string> &domains) {
         auto at = sender.rfind('@');
         if (at == std::string::npos) return false;   // 空信封 / 无域：不判本域
         auto domain = algorithm::trim(sender.substr(at + 1));
         if (!domain.empty() && domain.back() == '>') domain.pop_back();
         if (!domain.empty() && domain.front() == '<') domain.erase(0, 1);
-        return algorithm::to_lower(domain) == algorithm::to_lower(system_domain);
+        const auto want = algorithm::to_lower(domain);
+        for (const auto &d : domains)
+            if (algorithm::to_lower(d) == want) return true;
+        return false;
     }
 
     // From 头值（"user@d" / "Name <user@d>"）的域名（小写）；无 @ 视为无法解析，返回空。
@@ -76,9 +80,12 @@ class AccountPolicy {
     }
 
     // From 头域名是否本域；无法解析（空域名）→ false（不因本规则拒收）。
-    static bool from_header_is_local(const std::string &from_value, const std::string &system_domain) {
+    static bool from_header_is_local(const std::string &from_value, const std::vector<std::string> &domains) {
         const auto domain = from_header_domain(from_value);
-        return !domain.empty() && domain == algorithm::to_lower(system_domain);
+        if (domain.empty()) return false;
+        for (const auto &d : domains)
+            if (algorithm::to_lower(d) == domain) return true;
+        return false;
     }
 
     // 认证提交的 From 头地址与认证账号地址精确相等（大小写不敏感；只做精确匹配，

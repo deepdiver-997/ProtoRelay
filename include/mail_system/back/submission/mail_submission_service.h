@@ -13,7 +13,8 @@ namespace mail_system::persist_storage { class PersistentQueue; }
 namespace mail_system::submission {
 using ExecutorProvider = std::function<std::shared_ptr<pr::net::IExecutor>()>;
 struct SubmissionOptions {
-    std::string system_domain = "example.com";
+    // 本域集合（小写归一，MailConfig::all_local_domains 口径）
+    std::vector<std::string> local_domains{"example.com"};
     bool external_delivery_enabled = true;
     int smtp_daily_send_limit = 0;
     uint32_t inbound_persist_wait_timeout_ms = 5000;

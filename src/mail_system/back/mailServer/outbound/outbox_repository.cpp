@@ -81,7 +81,7 @@ OutboxWriteResult execute_single_row_update(IDBConnection* conn,
 // ---- enqueue_from_mail ----
 bool OutboxRepository::enqueue_from_mail(DBPool& db,
                                          const mail& mail_data,
-                                         const std::string& local_domain,
+                                         const std::vector<std::string>& local_domains,
                                          std::vector<std::uint64_t>* outbox_ids) {
     auto connection = db.acquire_connection();
     auto* conn = connection->operator->();
@@ -94,7 +94,13 @@ bool OutboxRepository::enqueue_from_mail(DBPool& db,
 
     for (const auto& recipient : mail_data.to) {
         const auto recipient_domain = extract_domain(recipient);
-        if (recipient_domain.empty() || recipient_domain == local_domain) continue;
+        bool is_local = recipient_domain.empty();
+        for (const auto& d : local_domains) {
+            std::string want = d;
+            for (auto& c : want) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+            if (want == recipient_domain) { is_local = true; break; }
+        }
+        if (is_local) continue;
 
         std::string sql = db::sql::build_insert_outbox_pending(mail_data.id, mail_data.from, recipient,
                                                                 kDefaultMaxAttempts, conn);

@@ -58,7 +58,7 @@ std::string build_insert_mail_with_status(std::uint64_t mail_id,
 
 // 插入收件人关系（批量 VALUES）
 std::string build_insert_recipients(const mail& mail_data,
-                                     const std::string& local_domain,
+                                     const std::vector<std::string>& local_domains,
                                      IDBConnection* conn);
 
 // 单个收件人的 mail_recipients 插入
@@ -78,7 +78,7 @@ std::string build_insert_mailbox_for_recipient(std::uint64_t mail_id,
 // 按输入顺序生成 SMTP 实验批次的三条语句；调用方只传非空单收件人组，并在同一事务中执行。
 struct SmtpBatchMail {
     const mail& message;
-    const std::string& local_domain;
+    const std::vector<std::string>& local_domains;   // 小写归一本域集合
 };
 std::string build_insert_batch_mails(const std::vector<SmtpBatchMail>& batch, IDBConnection* conn);
 std::string build_insert_batch_recipients(const std::vector<SmtpBatchMail>& batch, IDBConnection* conn);

@@ -83,7 +83,7 @@ struct FsmTestFixture {
         pc.min_available_memory_mb      = 0;
         pc.min_db_available_connections = 0;
         persist_q->set_pressure_config(pc);
-        persist_q->set_local_domain("test.local");
+        persist_q->set_local_domains({"test.local"});
 
         cfg.perf_mode          = true;
         cfg.apply_perf_mode();

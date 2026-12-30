@@ -59,7 +59,7 @@ public:
     // The root must already contain .protorelay-inbound-spool-id with the
     // configured journal UUID, optionally followed by one newline.
     InboundDurableSpool(std::filesystem::path root, std::string journal_uuid,
-                        std::string storage_namespace, std::string local_domain,
+                        std::string storage_namespace, std::vector<std::string> local_domains,
                         std::shared_ptr<repository::IPersistenceRepository> repository,
                         VerifyBody verify_body, DurablePublishQueueOptions options = {},
                         DurablePublishIo io = {}, RemoveDeduplicatedBody remove_deduplicated_body = {});

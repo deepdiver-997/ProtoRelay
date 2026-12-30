@@ -11,6 +11,7 @@
 #include "mail_system/back/mailServer/outbound_server.h"
 #include <mutex>
 #include <unordered_map>
+#include <unordered_set>
 
 namespace mail_system {
 
@@ -51,12 +52,17 @@ private:
     std::shared_ptr<TraditionalSmtpsFsm<pr::TcpConnection>> m_tcp_fsm;
     std::shared_ptr<TraditionalSmtpsFsm<pr::SslConnection>> m_ssl_fsm;
 
-    // DNSBL 结果缓存：should_reject_connection 在 io 线程 accept 路径同步查
-    // getaddrinfo，无缓存时每个新连接都要等 DNS（且 spammer 换连接反复打）。
-    // listed 短存、未命中长存、解析失败保守不存疑（见 smtps_server.cpp）。
+    // DNSBL：accept 在 io 线程，只做缓存查找；miss 时 fail-open 并经 c-ares
+    // 异步回填（inflight 集合合并同 IP 并发查询，防打爆 resolver 队列）。
+    // 状态放 shared_ptr：c-ares 回调可能在 server 析构后触发，捕获 shared_ptr
+    // 保证回调永远碰得到活对象。
     struct DnsblEntry { bool listed = false; uint64_t expires = 0; };
-    mutable std::mutex m_dnsblMutex;
-    mutable std::unordered_map<std::string, DnsblEntry> m_dnsblCache;
+    struct DnsblState {
+        std::mutex mutex;
+        std::unordered_map<std::string, DnsblEntry> cache;
+        std::unordered_set<std::string> inflight;
+    };
+    std::shared_ptr<DnsblState> m_dnsblState = std::make_shared<DnsblState>();
 
 public:
     std::shared_ptr<persist_storage::PersistentQueue> m_persistentQueue;

@@ -11,6 +11,7 @@
 #include "mail_system/back/storage/storage_config.h"
 
 #include <arpa/inet.h>
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -271,6 +272,31 @@ struct MailConfig : pr::ServerConfig {
     storage::StorageConfig storage;
     std::string system_name = "mail-system";
     std::string system_domain = "example.com";
+    // 多域收件：system_domain 之外的本域集合（小写归一在 all_local_domains）。
+    // 仅影响"本地域 vs 外部中继"判定；登录补域、HELO、DKIM 签名域仍用 system_domain。
+    std::vector<std::string> local_domains;
+
+    // 收件域集合：system_domain 恒在首位，local_domains 去重追加（小写）。
+    std::vector<std::string> all_local_domains() const {
+        auto norm = [](std::string s) {
+            while (!s.empty() && (s.back() == ' ' || s.back() == '\t' || s.back() == '\r' || s.back() == '\n'))
+                s.pop_back();
+            std::size_t b = 0;
+            while (b < s.size() && (s[b] == ' ' || s[b] == '\t')) ++b;
+            s.erase(0, b);
+            for (auto& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+            return s;
+        };
+        std::vector<std::string> out;
+        out.reserve(local_domains.size() + 1);
+        out.push_back(norm(system_domain));
+        for (const auto& d : local_domains) {
+            auto key = norm(d);
+            if (key.empty() || std::find(out.begin(), out.end(), key) != out.end()) continue;
+            out.push_back(std::move(key));
+        }
+        return out;
+    }
 
     // Load through the concrete C++ protocol type; a common base cannot select a protocol.
     bool loadFromFile(const std::string&) override { return false; }
@@ -427,7 +453,8 @@ private:
         if (!json.is_object()) fail(path, "expected object");
         version(json, path);
         fields(json, path, {"config_version", "use_database", "db_config_file", "router_type",
-                            "router_config_file", "storage", "system_name", "system_domain"});
+                            "router_config_file", "storage", "system_name", "system_domain",
+                            "local_domains"});
         const auto base_dir = std::filesystem::path(filename).parent_path().string();
         read(json, "use_database", path, use_database);
         std::string db_file;
@@ -463,6 +490,7 @@ private:
         if (json.contains("storage")) storage = storage::StorageConfig::from_json(json.at("storage"), base_dir);
         read(json, "system_name", path, system_name);
         read(json, "system_domain", path, system_domain);
+        read(json, "local_domains", path, local_domains);
     }
 };
 

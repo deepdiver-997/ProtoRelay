@@ -157,7 +157,7 @@ struct Fixture {
         : router(std::make_shared<router::StaticShardRouter>(
             std::vector<std::pair<std::string, int>>{}, 0, std::vector<std::shared_ptr<pr::DBPool>>{}, std::move(providers))),
           queue(std::make_unique<PersistentQueue>(router, workers, repository)) {
-        queue->set_pressure_config({0, 0, 0}); queue->set_local_domain("local.test"); queue->set_max_attempts(17);
+        queue->set_pressure_config({0, 0, 0}); queue->set_local_domains({"local.test"}); queue->set_max_attempts(17);
     }
     ~Fixture() { queue->shutdown(); workers->drain(); queue.reset(); }
     std::unique_ptr<::mail> message(bool body = true) {
@@ -216,7 +216,7 @@ void trace_reaches_sql_repository_and_classifies_retry() {
             std::vector<std::shared_ptr<pr::storage::IStorageProvider>>{});
         PersistentQueue queue(router, workers, {}, inline_local);
         queue.set_pressure_config({0, 0, 0});
-        queue.set_local_domain("local.test");
+        queue.set_local_domains({"local.test"});
         auto message = std::make_unique<::mail>();
         message->id = 501;
         message->from = "sender@local.test";
@@ -379,9 +379,9 @@ void snapshots_and_repository_replacement_do_not_change_inflight_work() {
     // The queue worker captured immutable options/repository before publishing
     // this Worker job. Later setters affect subsequent work only.
     auto replacement = std::make_shared<FakeRepository>();
-    f.queue->set_local_domain("changed.test"); f.queue->set_max_attempts(99); f.queue->set_persistence_repository(replacement);
+    f.queue->set_local_domains({"changed.test"}); f.queue->set_max_attempts(99); f.queue->set_persistence_repository(replacement);
     f.workers->drain();
-    assert(f.repository->request.options.local_domain == "local.test" && f.repository->request.options.max_attempts == 17);
+    assert(f.repository->request.options.local_domains == std::vector<std::string>{"local.test"} && f.repository->request.options.max_attempts == 17);
     assert(!replacement->persists);
     f.repository->complete(PersistenceDisposition::committed, PersistenceTransaction::committed); f.finalize();
     assert(f.repository->copies == 1 && !replacement->copies && submission.ticket.status == PersistStatus::SUCCESS);

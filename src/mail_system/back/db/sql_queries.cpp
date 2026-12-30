@@ -113,17 +113,24 @@ std::string build_insert_mail_with_status(std::uint64_t mail_id,
 
 namespace {
 void append_recipient_tuples(std::string& sql, const mail& mail_data,
-                             const std::string& local_domain, IDBConnection* conn) {
+                             const std::vector<std::string>& local_domains, IDBConnection* conn) {
     const std::string source_message_id = conn ? conn->escape_string(mail_data.source_message_id) : mail_data.source_message_id;
     const std::string escaped_sender = conn ? conn->escape_string(mail_data.from) : mail_data.from;
 
-    auto local_lower = local_domain;
-    std::transform(local_lower.begin(), local_lower.end(), local_lower.begin(),
-                   [](unsigned char ch) { return static_cast<char>(std::tolower(ch)); });
-
     for (size_t i = 0; i < mail_data.to.size(); ++i) {
         const auto domain = extract_domain_lower(mail_data.to[i]);
-        const int status = (!domain.empty() && domain == local_lower) ? 1 : 2;
+        bool local = false;
+        for (const auto& d : local_domains) {
+            if (d.size() != domain.size()) continue;
+            size_t j = 0;
+            for (; j < d.size(); ++j) {
+                char c = d[j];
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+                if (c != domain[j]) break;
+            }
+            if (j == d.size()) { local = true; break; }
+        }
+        const int status = (!domain.empty() && local) ? 1 : 2;
         const std::string escaped_rcpt = conn ? conn->escape_string(mail_data.to[i]) : mail_data.to[i];
 
         sql += " (" + std::to_string(mail_data.ids[i]) + ", " +
@@ -137,10 +144,10 @@ void append_recipient_tuples(std::string& sql, const mail& mail_data,
 } // namespace
 
 std::string build_insert_recipients(const mail& mail_data,
-                                     const std::string& local_domain,
+                                     const std::vector<std::string>& local_domains,
                                      IDBConnection* conn) {
     std::string sql = kInsertRecipients;
-    append_recipient_tuples(sql, mail_data, local_domain, conn);
+    append_recipient_tuples(sql, mail_data, local_domains, conn);
     sql.back() = ';';
     return sql;
 }
@@ -180,7 +187,7 @@ std::string build_insert_batch_mails(const std::vector<SmtpBatchMail>& batch, ID
 
 std::string build_insert_batch_recipients(const std::vector<SmtpBatchMail>& batch, IDBConnection* conn) {
     std::string sql = kInsertRecipients;
-    for (const auto& row : batch) append_recipient_tuples(sql, row.message, row.local_domain, conn);
+    for (const auto& row : batch) append_recipient_tuples(sql, row.message, row.local_domains, conn);
     sql.back() = ';';
     return sql;
 }

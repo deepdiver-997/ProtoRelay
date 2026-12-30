@@ -19,22 +19,26 @@ static void test_envelope_sender_is_local() {
     std::cout << "\n=== envelope_sender_is_local（规则 1：MAIL FROM 信封） ===" << std::endl;
 
     // 本域命中
-    assert(AccountPolicy::envelope_sender_is_local("user@scut.email", "scut.email"));
+    assert(AccountPolicy::envelope_sender_is_local("user@scut.email", {"scut.email"}));
     // 大小写不敏感（发件人侧与配置侧两个方向）
-    assert(AccountPolicy::envelope_sender_is_local("User@SCUT.Email", "scut.email"));
-    assert(AccountPolicy::envelope_sender_is_local("user@scut.email", "SCUT.EMAIL"));
+    assert(AccountPolicy::envelope_sender_is_local("User@SCUT.Email", {"scut.email"}));
+    assert(AccountPolicy::envelope_sender_is_local("user@scut.email", {"SCUT.EMAIL"}));
     // 非本域
-    assert(!AccountPolicy::envelope_sender_is_local("attacker@gmail.com", "scut.email"));
+    assert(!AccountPolicy::envelope_sender_is_local("attacker@gmail.com", {"scut.email"}));
     // 相似域不是本域（整段比较，非后缀匹配）
-    assert(!AccountPolicy::envelope_sender_is_local("user@fakescut.email", "scut.email"));
-    assert(!AccountPolicy::envelope_sender_is_local("user@scut.email.evil.com", "scut.email"));
+    assert(!AccountPolicy::envelope_sender_is_local("user@fakescut.email", {"scut.email"}));
+    assert(!AccountPolicy::envelope_sender_is_local("user@scut.email.evil.com", {"scut.email"}));
     // 空信封 <>（退信路径）恒为 false —— FSM 传入尖括号内内容，空串即退信
-    assert(!AccountPolicy::envelope_sender_is_local("", "scut.email"));
+    assert(!AccountPolicy::envelope_sender_is_local("", {"scut.email"}));
     // 无 @ 的垃圾输入不判本域
-    assert(!AccountPolicy::envelope_sender_is_local("postmaster", "scut.email"));
+    assert(!AccountPolicy::envelope_sender_is_local("postmaster", {"scut.email"}));
     // 防御性：带尖括号/空白也能解析（FSM 正常传尖括号内内容，此处兜底）
-    assert(AccountPolicy::envelope_sender_is_local("<user@scut.email>", "scut.email"));
-    assert(AccountPolicy::envelope_sender_is_local(" user@scut.email ", "scut.email"));
+    assert(AccountPolicy::envelope_sender_is_local("<user@scut.email>", {"scut.email"}));
+    assert(AccountPolicy::envelope_sender_is_local(" user@scut.email ", {"scut.email"}));
+    // 多域集合（2026-12-30 local_domains）：副域命中、集合外不命中、大小写归一
+    assert(AccountPolicy::envelope_sender_is_local("user@u.scut.email", {"scut.email", "u.scut.email"}));
+    assert(AccountPolicy::envelope_sender_is_local("User@U.Scut.Email", {"scut.email", "u.scut.email"}));
+    assert(!AccountPolicy::envelope_sender_is_local("user@x.scut.email", {"scut.email", "u.scut.email"}));
     std::cout << "  [PASS] envelope_sender_is_local" << std::endl;
 }
 
@@ -67,16 +71,19 @@ static void test_from_header_domain() {
 static void test_from_header_is_local() {
     std::cout << "\n=== from_header_is_local（规则 2：From 头域名本域判定） ===" << std::endl;
 
-    assert(AccountPolicy::from_header_is_local("user@scut.email", "scut.email"));
-    assert(AccountPolicy::from_header_is_local("Zhang San <User@Scut.Email>", "scut.email"));
+    assert(AccountPolicy::from_header_is_local("user@scut.email", {"scut.email"}));
+    assert(AccountPolicy::from_header_is_local("Zhang San <User@Scut.Email>", {"scut.email"}));
     // 配置域大小写归一
-    assert(AccountPolicy::from_header_is_local("user@scut.email", "SCUT.EMAIL"));
+    assert(AccountPolicy::from_header_is_local("user@scut.email", {"SCUT.EMAIL"}));
     // 非本域 / 相似域
-    assert(!AccountPolicy::from_header_is_local("a@gmail.com", "scut.email"));
-    assert(!AccountPolicy::from_header_is_local("a@fakescut.email", "scut.email"));
+    assert(!AccountPolicy::from_header_is_local("a@gmail.com", {"scut.email"}));
+    assert(!AccountPolicy::from_header_is_local("a@fakescut.email", {"scut.email"}));
     // From 缺失 / 无法解析 → false（不因本规则拒收）
-    assert(!AccountPolicy::from_header_is_local("", "scut.email"));
-    assert(!AccountPolicy::from_header_is_local("no-address-here", "scut.email"));
+    assert(!AccountPolicy::from_header_is_local("", {"scut.email"}));
+    assert(!AccountPolicy::from_header_is_local("no-address-here", {"scut.email"}));
+    // 多域：副域 From 头同样落"本域"（伪造防护覆盖所有本地域）
+    assert(AccountPolicy::from_header_is_local("A <a@u.scut.email>", {"scut.email", "u.scut.email"}));
+    assert(!AccountPolicy::from_header_is_local("a@evil.scut.email", {"scut.email", "u.scut.email"}));
     std::cout << "  [PASS] from_header_is_local" << std::endl;
 }
 

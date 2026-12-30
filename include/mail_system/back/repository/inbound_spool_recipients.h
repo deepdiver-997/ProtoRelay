@@ -17,6 +17,6 @@ struct InboundSpoolRecipients {
 // Run on a worker against the same MySQL writer used for publication. Keep a
 // failed lookup distinct from a confirmed missing address.
 InboundSpoolRecipients resolve_inbound_spool_recipients(DBPool& db, const std::string& address,
-                                                       const std::string& local_domain);
+                                                       const std::vector<std::string>& local_domains);
 
 } // namespace mail_system::repository

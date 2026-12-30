@@ -15,7 +15,24 @@ namespace mail_system::diagnostics { class SmtpPipelineTrace; }
 namespace mail_system::router { class IShardRouter; }
 namespace mail_system::repository {
 struct PersistenceOptions {
-    std::string local_domain = "example.com";
+    // 本域集合（小写归一，MailConfig::all_local_domains 口径）；system_domain 在首位
+    std::vector<std::string> local_domains{"example.com"};
+    // domain 须为小写；空域恒 false（无法判定 → 调用方按外部/跳过处理）。
+    // 集合元素防御性 lower（all_local_domains 已归一，此处兜住手工构造）。
+    bool contains_domain(const std::string& domain) const {
+        if (domain.empty()) return false;
+        for (const auto& d : local_domains) {
+            if (d.size() != domain.size()) continue;
+            size_t i = 0;
+            for (; i < d.size(); ++i) {
+                char c = d[i];
+                if (c >= 'A' && c <= 'Z') c = static_cast<char>(c + 32);
+                if (c != domain[i]) break;
+            }
+            if (i == d.size()) return true;
+        }
+        return false;
+    }
     // Controls PENDING rows. The legacy reserved insertion keeps its fixed 8.
     size_t max_attempts = 8;
     std::string reserve_owner;

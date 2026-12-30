@@ -64,7 +64,7 @@ struct MailSubmissionService::Operation : std::enable_shared_from_this<Operation
         }
         auto address = request.recipients[index++];
         const auto &cfg = service->config_;
-        if (!AccountPolicy::recipient_allowed(address, cfg.system_domain, cfg.external_delivery_enabled)) {
+        if (!AccountPolicy::recipient_allowed(address, cfg.local_domains, cfg.external_delivery_enabled)) {
             fail(Status::Rejected, 550, "rcpt");
             return;
         }
@@ -79,8 +79,8 @@ struct MailSubmissionService::Operation : std::enable_shared_from_this<Operation
             self->service->workers_->post([self] { self->guard([&] { self->expand_next(); }); });
         };
         auto at = address.rfind('@');
-        bool local = at != std::string::npos &&
-                     algorithm::to_lower(address.substr(at + 1)) == algorithm::to_lower(cfg.system_domain);
+        auto dom = at != std::string::npos ? algorithm::to_lower(address.substr(at + 1)) : std::string{};
+        bool local = std::find(cfg.local_domains.begin(), cfg.local_domains.end(), dom) != cfg.local_domains.end();
         if (local)
             service->policy_->alias_targets_async(address, std::move(add));
         else

@@ -55,9 +55,13 @@ void AccountPolicy::check_send_quota_async(const std::string& address, int limit
         cb(outcome == Outcome::consumed || outcome == Outcome::unavailable || outcome == Outcome::update_failed);
     });
 }
-bool AccountPolicy::recipient_allowed(const std::string& address, const std::string& domain, bool external) {
+bool AccountPolicy::recipient_allowed(const std::string& address, const std::vector<std::string>& domains, bool external) {
+    if (external) return true;
     auto at = address.rfind('@');
-    return external || (at != std::string::npos &&
-        algorithm::to_lower(algorithm::trim(address.substr(at + 1))) == algorithm::to_lower(domain));
+    if (at == std::string::npos) return false;
+    const auto want = algorithm::to_lower(algorithm::trim(address.substr(at + 1)));
+    for (const auto& d : domains)
+        if (algorithm::to_lower(d) == want) return true;
+    return false;
 }
 } // namespace mail_system

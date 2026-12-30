@@ -72,7 +72,7 @@ public:
     }
 
     void set_outbound_server(std::shared_ptr<mail_system::outbound::OutboundServer> server);
-    void set_local_domain(std::string local_domain);
+    void set_local_domains(std::vector<std::string> local_domains);
     void set_batch_pop_size(size_t batch_size);
     void set_pressure_config(PersistentQueuePressureConfig config);
     // 出站投递最大尝试次数：写进 mail_outbox.max_attempts 行（供 claim/重试/DEAD 判断）
@@ -113,7 +113,7 @@ private:
     bool inline_local_finalizer_ = false; // Only the stock repository; cleared on replacement.
     std::shared_ptr<repository::IPersistenceRepository> repository_;
     std::shared_ptr<mail_system::outbound::OutboundServer> outbound_server_;
-    std::string local_domain_{"example.com"};
+    std::vector<std::string> local_domains_{"example.com"};
     size_t max_attempts_{8};               // outbox 行 max_attempts（默认对齐 kDefaultMaxAttempts）
     PersistentQueuePressureConfig pressure_config_{};
 

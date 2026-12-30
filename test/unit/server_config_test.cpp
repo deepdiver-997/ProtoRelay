@@ -124,6 +124,7 @@ void test_envelopes(const Fixture& f) {
     baseline["listeners"][0]["type"] = "ssl";
     baseline["imap"]["idle_poll_interval_ms"] = 350;
     Fixture::write(f.resources, {{"config_version", 2}, {"system_domain", "fixture.test"},
+                  {"local_domains", {"fixture.test", " u.fixture.test ", "dup.test", "DUP.TEST"}},
                   {"storage", {{"local", {{"mail_path", "messages"}, {"commit_mode", "inline"},
                                           {"commit_threads", 3}, {"max_pending_commits", 7},
                                           {"max_pending_commit_bytes", 4096}}}}}});
@@ -131,6 +132,9 @@ void test_envelopes(const Fixture& f) {
                 imap.listeners[0].type == ListenerType::SSL && imap.idle_poll_interval_ms == 350 &&
                 imap.max_auth_attempts == 5 && imap.metrics_enabled && imap.metrics_port == 22091 &&
                 imap.certFile == (f.root / "certs/test.pem").string() && imap.system_domain == "fixture.test" &&
+                imap.local_domains.size() == 4 &&
+                // 归一化：trim + 小写 + 去重（含与 system_domain 重复项）→ 3
+                imap.all_local_domains() == std::vector<std::string>{"fixture.test", "u.fixture.test", "dup.test"} &&
                 imap.storage.local.mail_path == (f.resources.parent_path() / "messages").string() &&
                 imap.storage.local.runtime_config.commit_mode == pr::LocalCommitMode::Inline &&
                 imap.storage.local.runtime_config.max_pending_commit_bytes == 4096,
