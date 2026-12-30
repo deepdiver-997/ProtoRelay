@@ -1,6 +1,8 @@
 #include "mail_system/back/mailServer/outbound_server.h"
 #include "mail_system/back/submission/outbound_config_factory.h"
 #include "mail_system/back/mailServer/smtps_server.h"
+#include <chrono>
+#include <cstdio>
 #include "framework/connection/ssl_connection.h"
 #include "framework/connection/tcp_connection.h"
 #include "mail_system/back/mailServer/outbound/cares_dns_resolver.h"
@@ -372,34 +374,78 @@ std::shared_ptr<SmtpsSession<pr::SslConnection>> SmtpsServer::make_ssl_session(
 bool SmtpsServer::should_reject_connection(std::string& reason, const std::string& client_ip) const {
     auto cfg = typed_config_snapshot();
 
-    // DNSBL 反垃圾检查
+    // DNSBL 反垃圾检查（zen.spamhaus.org）。2026-12-30 加固：
+    //   - 结果缓存（accept 在 io 线程同步 getaddrinfo，无缓存时每个新连接
+    //     都付一次 DNS 往返，且扫描器反复换连接会持续打）
+    //   - 返回码正确分类：仅 127.0.0.2~7 算 listed；127.0.0.10/11、
+    //     127.0.100.x（限流提示）、127.255.255.x（查询错误）一律放行——
+    //     旧前缀判断把 127.0.0.10/11 误杀，将来 resolver 限流时会放大
+    //   - ip_whitelist + trusted_relay_networks 豁免：mx2 中继入站、
+    //     本机健康检查不能被 RBL 挡住
     if (!cfg->perf_mode && cfg->dnsbl_enabled && !client_ip.empty()) {
+        pr::IpMatcher exempt;
+        for (const auto& e : cfg->ip_whitelist) exempt.add(e);
+        for (const auto& e : cfg->trusted_relay_networks) exempt.add(e);
         std::string reversed;
         in_addr address{};
-        if (inet_pton(AF_INET, client_ip.c_str(), &address) == 1) {
+        if (!exempt.match(client_ip) &&
+            inet_pton(AF_INET, client_ip.c_str(), &address) == 1) {
             const auto* bytes = reinterpret_cast<const unsigned char*>(&address.s_addr);
             reversed = std::to_string(bytes[3]) + "." + std::to_string(bytes[2]) + "." +
                        std::to_string(bytes[1]) + "." + std::to_string(bytes[0]);
         }
 
         if (!reversed.empty()) {
-            std::string query = reversed + ".zen.spamhaus.org";
-            struct addrinfo hints = {};
-            hints.ai_family = AF_INET;
-            hints.ai_socktype = SOCK_STREAM;
-            struct addrinfo* result = nullptr;
-
-            if (getaddrinfo(query.c_str(), nullptr, &hints, &result) == 0 && result) {
-                char ip_str[INET_ADDRSTRLEN] = {};
-                auto* sin = reinterpret_cast<struct sockaddr_in*>(result->ai_addr);
-                inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str));
-                std::string resolved = ip_str;
-                freeaddrinfo(result);
-
-                if (resolved.compare(0, 7, "127.0.0") == 0) {
-                    reason = "DNSBL listed (" + resolved + "): " + query;
-                    return true;
+            const auto now = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::system_clock::now().time_since_epoch()).count());
+            bool listed = false;
+            bool cached = false;
+            {
+                std::lock_guard<std::mutex> lock(m_dnsblMutex);
+                auto it = m_dnsblCache.find(client_ip);
+                if (it != m_dnsblCache.end() && it->second.expires > now) {
+                    listed = it->second.listed;
+                    cached = true;
                 }
+            }
+            if (!cached) {
+                std::string query = reversed + ".zen.spamhaus.org";
+                struct addrinfo hints = {};
+                hints.ai_family = AF_INET;
+                hints.ai_socktype = SOCK_STREAM;
+                struct addrinfo* result = nullptr;
+                const int rc = getaddrinfo(query.c_str(), nullptr, &hints, &result);
+                uint64_t ttl;
+                if (rc == 0 && result) {
+                    char ip_str[INET_ADDRSTRLEN] = {};
+                    auto* sin = reinterpret_cast<struct sockaddr_in*>(result->ai_addr);
+                    inet_ntop(AF_INET, &sin->sin_addr, ip_str, sizeof(ip_str));
+                    freeaddrinfo(result);
+                    const std::string resolved = ip_str;
+                    unsigned last = 0;
+                    listed = (resolved.compare(0, 8, "127.0.0.") == 0 &&
+                              sscanf(resolved.c_str(), "%*u.%*u.%*u.%u", &last) == 1 &&
+                              last >= 2 && last <= 7);
+                    ttl = listed ? 900 : 7200;
+                } else {
+                    listed = false;
+                    // EAI_NONAME = 正常"未列"；其他失败（DNS 故障）短存重试
+                    ttl = (rc == EAI_NONAME || rc == EAI_NODATA) ? 3600 : 300;
+                }
+                std::lock_guard<std::mutex> lock(m_dnsblMutex);
+                if (m_dnsblCache.size() > 4096) {
+                    for (auto it = m_dnsblCache.begin(); it != m_dnsblCache.end();) {
+                        if (it->second.expires <= now) it = m_dnsblCache.erase(it);
+                        else ++it;
+                    }
+                    if (m_dnsblCache.size() > 4096) m_dnsblCache.clear();  // 兜底
+                }
+                m_dnsblCache[client_ip] = DnsblEntry{listed, now + ttl};
+            }
+            if (listed) {
+                reason = "DNSBL listed: " + reversed + ".zen.spamhaus.org";
+                return true;
             }
         }
     }
