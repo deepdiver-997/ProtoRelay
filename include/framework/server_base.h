@@ -92,8 +92,10 @@ public:
 
     // ── 入侵检测 ──────────────────────────────────────────────
     IntrusionDetector m_intrusionDetector;
-    void record_session_end(const std::string& ip, bool authenticated) {
-        bool just_banned = m_intrusionDetector.record_session(ip, authenticated);
+    // suspicious=false：无任何攻击信号的未认证收尾（客户端连接池剪枝等），
+    // 不进 failed_count，但仍计入 unauthenticated 观测指标。
+    void record_session_end(const std::string& ip, bool authenticated, bool suspicious = true) {
+        bool just_banned = m_intrusionDetector.record_session(ip, authenticated, suspicious);
         // 2026-08-27: 未认证会话的 suspicious 计数。push 推迟到 ServerBase 这层
         // 而非 IntrusionDetector 内部，避免动 is_banned 的 const 正确性。
         if (!authenticated) {

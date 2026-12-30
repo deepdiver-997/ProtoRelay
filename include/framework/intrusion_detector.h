@@ -175,7 +175,13 @@ public:
     }
 
     // 每个会话结束时调用。返回"本次记录是否触发封禁"（ crossing 阈值的那一次）。
-    bool record_session(const std::string& ip, bool authenticated) {
+    // suspicious=false：客户端从未认证但会话无任何攻击信号（未尝试认证就断开、
+    // 无认证失败、无握手/协议错误）——邮件客户端连接池预连接/剪枝、ESP 探测
+    // 均属此类，只记 total_connections，不累计 failed_count。
+    // 2026-12-30：旧版把这类正常掐线全部计为失败，MailMaster 一次刷新建 10 条
+    // 预连接即把用户手机 IP（CGNAT 出口）BAN 一小时；SendGrid 整池 66.132.x
+    // 也被记 4~9 次失败，正规验证邮件随时可能被误拒。
+    bool record_session(const std::string& ip, bool authenticated, bool suspicious = true) {
         if (!m_enabled.load() || ip.empty()) return false;
         {
             std::lock_guard<std::mutex> lock(m_mutex);
@@ -189,7 +195,7 @@ public:
             std::lock_guard<std::mutex> lock(m_mutex);
             auto& rec = m_records[ip];
             rec.total_connections++;
-            if (!authenticated) {
+            if (!authenticated && suspicious) {
                 if (m_fail_window_sec > 0) {
                     if (rec.window_start == 0) rec.window_start = now;
                     if (now - rec.window_start > static_cast<uint64_t>(m_fail_window_sec)) {
