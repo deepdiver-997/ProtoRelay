@@ -9,6 +9,7 @@
 #include "mail_system/back/entities/mail.h"
 #include "mail_system/back/persist_storage/persistent_queue.h"
 #include "mail_system/back/mailServer/outbound_server.h"
+#include <mutex>
 #include <unordered_map>
 
 namespace mail_system {
@@ -49,6 +50,13 @@ private:
 #endif
     std::shared_ptr<TraditionalSmtpsFsm<pr::TcpConnection>> m_tcp_fsm;
     std::shared_ptr<TraditionalSmtpsFsm<pr::SslConnection>> m_ssl_fsm;
+
+    // DNSBL 结果缓存：should_reject_connection 在 io 线程 accept 路径同步查
+    // getaddrinfo，无缓存时每个新连接都要等 DNS（且 spammer 换连接反复打）。
+    // listed 短存、未命中长存、解析失败保守不存疑（见 smtps_server.cpp）。
+    struct DnsblEntry { bool listed = false; uint64_t expires = 0; };
+    mutable std::mutex m_dnsblMutex;
+    mutable std::unordered_map<std::string, DnsblEntry> m_dnsblCache;
 
 public:
     std::shared_ptr<persist_storage::PersistentQueue> m_persistentQueue;
