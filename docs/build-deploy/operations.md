@@ -137,6 +137,10 @@ docker exec relay-build bash -lc 'cmake -S /src -B /build \
   mkdir -p /out/release && cp /build/smtpsServer /build/imapsServer /out/release/'
 ```
 
+**版本戳只在 `cmake -S`（configure）时抓取 git HEAD**：提交后只跑 `cmake --build`
+会得到 stale 的 `Commit:`（2026-12-30 实测踩坑）。发版前必须重新 configure 再 build，
+使戳与将要部署的 commit 一致。
+
 若旧容器的 `/out` 对应已被删除的宿主临时目录，不要把复制失败误判为编译失败。
 可直接从容器取成品，再核对版本/哈希：
 
