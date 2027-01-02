@@ -157,6 +157,10 @@ docker cp relay-build:/build/imapsServer artifacts/linux-release/release/
 ## 发布检查与迁移
 
 - 本地 CTest、前端构建/格式和真实浏览器 fixture 通过；发布 SMTP 内核同时检查 IMAP，避免版本漂移。
+- **推送前跑一次全量目标编译**：CI 的 `full-build` 用 `cmake --build build`（默认 all，含
+  `test/bench` 基准），而 `./build.sh Release` 只链接服务器/测试主目标，会漏编 bench。
+  2027-01 API 改名后正是 `fsm_bench` 漏改在 CI 才暴露。本地至少 `cmake -B build -DCMAKE_BUILD_TYPE=Release
+  && cmake --build build -j` 兜底（容器/CI 环境跑，别在生产机编）。
 - 对照迁移检查 subject 长度、mailbox_uidnext、mail_aliases、quota 和当前代码引用的表/列。
   只应用缺失且已审阅的迁移，备份相关表。Webmail 会话迁移只在部署 Webmail 时需要，
   多会话表迁移必须先停旧 Webmail 写入节点。
